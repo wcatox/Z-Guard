@@ -58,3 +58,6 @@ rust/HANDOFF.md
 Thumbs.db
 .vscode/
 .idea/
+
+# MkDocs локальная сборка
+site/

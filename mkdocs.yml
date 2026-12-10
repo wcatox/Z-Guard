@@ -1,0 +1,30 @@
+site_name: Z-Guard Docs
+site_url: https://wcatox.github.io/Z-Guard/
+repo_url: https://github.com/wcatox/Z-Guard
+repo_name: wcatox/Z-Guard
+
+theme:
+  name: material
+  language: ru
+  palette:
+    scheme: slate
+    primary: grey
+    accent: teal
+  features:
+    - content.code.copy
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+
+plugins:
+  - search
+
+markdown_extensions:
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+
+nav:
+  - Главная: index.md
+  - Сервер на Oracle Cloud: oracle-cloud.md
