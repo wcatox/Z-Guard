@@ -51,40 +51,42 @@ return view.extend({
 		section = map.section(form.NamedSection, 'main', 'zguard', _('Tunnel'));
 		section.addremove = false;
 
+		var o;
+
 		section.option(form.Flag, 'enabled', _('Enabled'),
 			_('Start the Z-Guard client with the settings below.'));
 
-		section.option(form.Value, 'link', _('Connection link'),
-			_('Paste the zguard:// link issued by the server. Leave empty to reuse the stored profile.'))
-			.validate = function(section_id, value) {
-				if (value === '')
-					return null;
-				if (!value.match(/^zguard:\/\/\S+$/))
-					return _('Expected a zguard:// link');
-				return null;
-			};
+		o = section.option(form.Value, 'link', _('Connection link'),
+			_('Paste the zguard:// link issued by the server. Leave empty to reuse the stored profile.'));
+		o.validate = function(section_id, value) {
+			if (value === '')
+				return true;
+			if (!value.match(/^zguard:\/\/\S+$/))
+				return _('Expected a zguard:// link');
+			return true;
+		};
 
-		section.option(form.ListValue, 'mode', _('Routing mode'),
-			_('Split routes only the listed domains, full routes everything through the tunnel.'))
-			.value('split', _('Split (listed domains)'))
-			.value('full', _('Full tunnel'));
+		o = section.option(form.ListValue, 'mode', _('Routing mode'),
+			_('Split routes only the listed domains, full routes everything through the tunnel.'));
+		o.value('split', _('Split (listed domains)'));
+		o.value('full', _('Full tunnel'));
 
-		section.option(form.ListValue, 'transport', _('Transport'),
-			_('Auto follows the profile; other values override it.'))
-			.value('auto', _('Auto (from profile)'))
-			.value('icmp_cgnat', _('ICMP + wgobfs (CGNAT)'))
-			.value('udp_wgobfs', _('UDP + wgobfs'));
+		o = section.option(form.ListValue, 'transport', _('Transport'),
+			_('Auto follows the profile; other values override it.'));
+		o.value('auto', _('Auto (from profile)'));
+		o.value('icmp_cgnat', _('ICMP + wgobfs (CGNAT)'));
+		o.value('udp_wgobfs', _('UDP + wgobfs'));
 
 		section.option(form.Flag, 'router_nat', _('Masquerade LAN clients'),
 			_('Share the tunnel with the rest of the LAN using NAT on the router.'));
 
-		section.option(form.Value, 'dns_listen', _('Local DNS listen address'),
-			_('Address and port of the built-in DNS proxy, e.g. 127.0.0.1:5353.'))
-			.validate = function(section_id, value) {
-				if (!value || !value.match(/^[^\s\[\]]+:\d{1,5}$|^\[[0-9a-fA-F:.]+\]:\d{1,5}$/))
-					return _('Expected address:port, e.g. 127.0.0.1:5353');
-				return null;
-			};
+		o = section.option(form.Value, 'dns_listen', _('Local DNS listen address'),
+			_('Address and port of the built-in DNS proxy, e.g. 127.0.0.1:5353.'));
+		o.validate = function(section_id, value) {
+			if (!value || !value.match(/^[^\s\[\]]+:\d{1,5}$|^\[[0-9a-fA-F:.]+\]:\d{1,5}$/))
+				return _('Expected address:port, e.g. 127.0.0.1:5353');
+			return true;
+		};
 
 		return Promise.all([
 			renderStatus(data[0]),
