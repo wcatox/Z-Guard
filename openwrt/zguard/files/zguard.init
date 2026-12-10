@@ -20,6 +20,9 @@ start_service() {
 	link="$(uci_get link)"
 	[ -x "$PROG" ] || { echo "zguard: $PROG is missing" >&2; return 1; }
 	[ -f "$PROFILE" ] || [ -n "$link" ] || { echo "zguard: $PROFILE or link is missing" >&2; return 1; }
+
+	# OpenWrt disables unprivileged ICMP DGRAM sockets by default (ping_group_range="1 0").
+	sysctl -w net.ipv4.ping_group_range="0 2147483647" >/dev/null 2>&1 || true
 	mode="$(uci_get mode)"; mode="${mode:-split}"
 	transport="$(uci_get transport)"; transport="${transport:-auto}"
 	ifname="$(uci_get ifname)"; ifname="${ifname:-zg0}"
