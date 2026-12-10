@@ -5,6 +5,7 @@
 **Персональный туннель и обход DPI на Rust**  
 WireGuard-совместимый протокол (`gotatun`) поверх обфусцированного UDP / ICMP CGNAT + локальный движок обхода DPI и Smart DNS
 
+[![Release](https://img.shields.io/github/v/release/wcatox/Z-Guard?label=Release&color=brightgreen)](https://github.com/wcatox/Z-Guard/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange?logo=rust&logoColor=white)](rust/Cargo.toml)
 [![Linux VPS](https://img.shields.io/badge/Server-Ubuntu%20%7C%20Debian-E95420?logo=ubuntu&logoColor=white)](#часть-1-быстрое-развёртывание-сервера-vps)
 [![Windows](https://img.shields.io/badge/Client-Windows-0078D6?logo=windows&logoColor=white)](#часть-2-подключение-с-windows)
@@ -12,6 +13,7 @@ WireGuard-совместимый протокол (`gotatun`) поверх об�
 [![Docs](https://img.shields.io/badge/Docs-MkDocs%20Material-009688?logo=materialformkdocs&logoColor=white)](https://wcatox.github.io/Z-Guard/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+[Скачать (Releases)](https://github.com/wcatox/Z-Guard/releases/latest) •
 [Возможности](#-что-это-и-как-работает) •
 [Режимы работы](#-режимы-маршрутизации-и-транспорты) •
 [Установка сервера](#часть-1-быстрое-развёртывание-сервера-vps) •
@@ -79,8 +81,8 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/ins
 
 ### Часть 2. Подключение с Windows
 
-1. Скачайте или соберите клиент `zguard-desktop.exe` (рядом должны лежать `wintun.dll`, `WinDivert.dll`, `WinDivert64.sys`).
-2. Запустите `zguard-desktop.exe` — приложение свернётся/откроется в трее и поднимет Wintun-адаптер.
+1. Скачайте **`Z-Guard-v*-windows-x64.zip`** со страницы [**Releases**](https://github.com/wcatox/Z-Guard/releases/latest) и распакуйте архив (внутри `Z-Guard.exe`, `WinDivert.dll`, `WinDivert64.sys`, `wintun.dll`).
+2. Запустите `Z-Guard.exe` — приложение откроется и поднимет Wintun-адаптер (иконка появится в трее).
 3. Скопируйте ссылку **`zguard://...`** из веб-панели (`http://10.66.66.1:8080`) или консольного меню `zguard` и импортируйте её в окне клиента.
 4. Выберите режим (**Раздельная маршрутизация** или **Весь трафик**) и нажмите **Подключить**.
 
@@ -99,7 +101,7 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/ins
 
 ### Часть 3. Подключение с Android
 
-1. Установите APK (поддерживается `arm64-v8a`, Android 8.0+ / `minSdk 26`).
+1. Скачайте **`Z-Guard-v*-android.apk`** со страницы [**Releases**](https://github.com/wcatox/Z-Guard/releases/latest) и установите на устройство (поддерживается `arm64-v8a`, Android 8.0+ / `minSdk 26`).
 2. Откройте приложение, вставьте ссылку **`zguard://...`** (или отсканируйте QR-код из веб-панели).
 3. Нажмите кнопку подключения и подтвердите системный запрос на создание VPN (`VpnService`).
 4. При необходимости выберите режим (**Умная (списки)** с Fake-IP или **Весь трафик**), транспорт (`Из профиля`, `ICMP CGNAT`, `UDP wgobfs`) и фильтр по приложениям.
@@ -217,7 +219,7 @@ cd android
 <details>
 <summary><b>Конфликт с антивирусом или другим DPI-обходом на Windows</b></summary>
 
-- Драйвер **WinDivert** и **Wintun** могут блокироваться строгими настройками антивируса — добавьте папку с `zguard-desktop.exe` в исключения.
+- Драйвер **WinDivert** и **Wintun** могут блокироваться строгими настройками антивируса — добавьте папку с `Z-Guard.exe` в исключения.
 - Не запускайте параллельно с другими утилитами на базе WinDivert (`winws`, `winws2`, `zapret` и т.п.) — перехватчики будут мешать друг другу.
 
 </details>
