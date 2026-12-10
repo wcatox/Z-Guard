@@ -171,15 +171,20 @@ pub fn remove_full_routes(ifname: &str) {
     }
 }
 
-/// Masquerade traffic leaving through `<ifname>` (`--router-nat`), so other LAN
-/// hosts can share this tunnel.
+/// Masquerade + forward/MSS rules for `<ifname>` (`--router-nat`), so LAN
+/// hosts on OpenWrt (`fw4` drops unknown forward interfaces by default) can
+/// route through the tunnel cleanly.
 #[cfg(target_os = "linux")]
 pub fn setup_nat(ifname: &str) -> Result<()> {
     teardown_nat();
     let script = format!(
-        "add table ip {NAT_TABLE}\n\
-         add chain ip {NAT_TABLE} postrouting {{ type nat hook postrouting priority 100 ; }}\n\
-         add rule ip {NAT_TABLE} postrouting oifname \"{ifname}\" masquerade\n"
+        "add table inet {NAT_TABLE}\n\
+         add chain inet {NAT_TABLE} forward {{ type filter hook forward priority -5 ; policy accept ; }}\n\
+         add rule inet {NAT_TABLE} forward iifname \"{ifname}\" accept\n\
+         add rule inet {NAT_TABLE} forward oifname \"{ifname}\" accept\n\
+         add rule inet {NAT_TABLE} forward oifname \"{ifname}\" tcp flags syn tcp option maxseg size set rt mtu\n\
+         add chain inet {NAT_TABLE} postrouting {{ type nat hook postrouting priority 100 ; }}\n\
+         add rule inet {NAT_TABLE} postrouting oifname \"{ifname}\" masquerade\n"
     );
     let mut child = Command::new("nft")
         .args(["-f", "-"])
@@ -204,6 +209,7 @@ pub fn setup_nat(ifname: &str) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 pub fn teardown_nat() {
+    let _ = run("nft", &["delete", "table", "inet", NAT_TABLE]);
     let _ = run("nft", &["delete", "table", "ip", NAT_TABLE]);
 }
 

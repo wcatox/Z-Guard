@@ -45,6 +45,7 @@ mod client {
         transport: Option<String>,
         ifname: String,
         dns_listen: SocketAddr,
+        upstream_dns: Option<Ipv4Addr>,
         lists_dir: PathBuf,
         router_nat: bool,
     }
@@ -97,6 +98,15 @@ mod client {
         }
         routes.add(server_ip, 32, "vpn-server");
         routes.add(subnet, 24, "zguard-subnet");
+        if routing == RoutingMode::Split {
+            for cidr in &profile.routing.subnets {
+                if let Some((ip, prefix)) = zguard_core::parse_cidr(cidr) {
+                    if !is_unsafe_ip(peer_ip, ip) {
+                        routes.add(ip, prefix, "profile-subnet");
+                    }
+                }
+            }
+        }
         if routing == RoutingMode::Full {
             routes::add_full_routes(&args.ifname).context("full-tunnel routes")?;
         }
@@ -124,7 +134,7 @@ mod client {
         let mut dns_task = None;
         if routing == RoutingMode::Split {
             let proxy = Arc::new(build_dns_proxy(
-                &profile, lists.clone(), peer_ip, dyn_routes, &logs,
+                &profile, lists.clone(), peer_ip, dyn_routes, &logs, args.upstream_dns,
             )?);
             let serve = proxy.clone();
             let rx = stop_rx.clone();
@@ -208,6 +218,7 @@ mod client {
         vps_ip: Ipv4Addr,
         routes: Arc<dyn RouteSink>,
         logs: &Arc<LogBuffer>,
+        upstream_dns: Option<Ipv4Addr>,
     ) -> Result<DnsProxy> {
         let vpn_dns_ip = profile.routing.vpn_dns.trim().parse::<Ipv4Addr>().ok();
         let vpn_dns = SocketAddr::from((vpn_dns_ip.unwrap_or(Ipv4Addr::new(1, 1, 1, 1)), 53));
@@ -217,7 +228,10 @@ mod client {
             }
         }
 
-        let mut config = DnsConfig::new(vpn_dns, system_dns(), vps_ip);
+        let direct_dns = upstream_dns
+            .map(|ip| SocketAddr::from((ip, 53)))
+            .unwrap_or_else(system_dns);
+        let mut config = DnsConfig::new(vpn_dns, direct_dns, vps_ip);
         config.routing_mode = RoutingMode::Split;
         DnsProxy::new(
             config,
@@ -338,6 +352,7 @@ mod client {
                 transport: None,
                 ifname: "zg0".to_string(),
                 dns_listen: "127.0.0.1:5353".parse().expect("static socket addr"),
+                upstream_dns: None,
                 lists_dir: PathBuf::from("/etc/zguard"),
                 router_nat: false,
             };
@@ -358,6 +373,16 @@ mod client {
                         args.dns_listen = value(&mut iterator, "--dns-listen")?
                             .parse()
                             .context("--dns-listen expects ip:port")?;
+                    }
+                    "--upstream-dns" => {
+                        let raw = value(&mut iterator, "--upstream-dns")?;
+                        if !raw.trim().is_empty() {
+                            args.upstream_dns = Some(
+                                raw.trim()
+                                    .parse()
+                                    .context("--upstream-dns expects IPv4 address")?,
+                            );
+                        }
                     }
                     "--lists-dir" => {
                         args.lists_dir = PathBuf::from(value(&mut iterator, "--lists-dir")?)

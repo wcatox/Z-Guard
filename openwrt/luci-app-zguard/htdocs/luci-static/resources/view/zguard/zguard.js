@@ -1,4 +1,5 @@
 'use strict';
+'require fs';
 'require rpc';
 'require uci';
 'require form';
@@ -7,6 +8,13 @@
 var callServiceList = rpc.declare({
 	object: 'service',
 	method: 'list',
+	params: [ 'name' ],
+	expect: { '': {} }
+});
+
+var callDeviceStatus = rpc.declare({
+	object: 'network.device',
+	method: 'status',
 	params: [ 'name' ],
 	expect: { '': {} }
 });
@@ -21,37 +29,60 @@ function getServiceStatus() {
 	});
 }
 
-function renderStatus(status) {
+function formatBytes(bytes) {
+	if (!bytes || bytes <= 0) return '0 B';
+	var units = ['B', 'KiB', 'MiB', 'GiB'];
+	var i = Math.floor(Math.log(bytes) / Math.log(1024));
+	return (bytes / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0) + ' ' + units[i];
+}
+
+function renderStatus(status, dev) {
 	var running = (status != null && status.running === true),
 	    enabled = (uci.get('zguard', 'main', 'enabled') === '1');
 
-	if (running)
-		return E('div', { class: 'alert-message success' }, _('Z-Guard is running.'));
+	if (running) {
+		var stats = '';
+		if (dev && dev.statistics) {
+			stats = ' | RX: ' + formatBytes(dev.statistics.rx_bytes) +
+			        ' / TX: ' + formatBytes(dev.statistics.tx_bytes);
+		}
+		return E('div', { class: 'alert-message success' },
+			_('Z-Guard is running.') + stats);
+	}
 
 	if (enabled)
-		return E('div', { class: 'alert-message warning' }, _('Z-Guard is enabled but not running. Check the profile at /etc/zguard/profile.json and the system log.'));
+		return E('div', { class: 'alert-message warning' },
+			_('Z-Guard is enabled but not running. Check the profile at /etc/zguard/profile.json and logread -e zguard.'));
 
 	return E('div', { class: 'alert-message notice' }, _('Z-Guard is disabled.'));
 }
 
 return view.extend({
 	load: function() {
-		return Promise.all([
-			getServiceStatus(),
-			uci.load('zguard')
-		]);
+		return uci.load('zguard').then(function() {
+			var ifname = uci.get('zguard', 'main', 'ifname') || 'zg0';
+			return Promise.all([
+				getServiceStatus(),
+				L.resolveDefault(callDeviceStatus(ifname), null),
+				L.resolveDefault(fs.read('/etc/zguard/vpn-domains.txt'), ''),
+				L.resolveDefault(fs.read('/etc/zguard/smart-dns-domains.txt'), '')
+			]);
+		});
 	},
 
 	render: function(data) {
-		var map, section;
+		var status = data[0],
+		    dev = data[1],
+		    vpnDomains = data[2] || '',
+		    smartDomains = data[3] || '';
+
+		var map, section, o;
 
 		map = new form.Map('zguard', _('Z-Guard'),
-			_('Routes selected domains through the obfuscated Z-Guard tunnel.'));
+			_('Routes selected domains or all traffic through the obfuscated Z-Guard tunnel.'));
 
-		section = map.section(form.NamedSection, 'main', 'zguard', _('Tunnel'));
+		section = map.section(form.NamedSection, 'main', 'zguard', _('Tunnel & Routing'));
 		section.addremove = false;
-
-		var o;
 
 		section.option(form.Flag, 'enabled', _('Enabled'),
 			_('Start the Z-Guard client with the settings below.'));
@@ -67,8 +98,8 @@ return view.extend({
 		};
 
 		o = section.option(form.ListValue, 'mode', _('Routing mode'),
-			_('Split routes only the listed domains, full routes everything through the tunnel.'));
-		o.value('split', _('Split (listed domains)'));
+			_('Split routes only VPN domains and profile subnets; Full routes all LAN/router traffic through the tunnel.'));
+		o.value('split', _('Split (listed domains + subnets)'));
 		o.value('full', _('Full tunnel'));
 
 		o = section.option(form.ListValue, 'transport', _('Transport'),
@@ -77,19 +108,61 @@ return view.extend({
 		o.value('icmp_cgnat', _('ICMP + wgobfs (CGNAT)'));
 		o.value('udp_wgobfs', _('UDP + wgobfs'));
 
-		section.option(form.Flag, 'router_nat', _('Masquerade LAN clients'),
-			_('Share the tunnel with the rest of the LAN using NAT on the router.'));
+		o = section.option(form.Flag, 'router_nat', _('Masquerade & Forward LAN'),
+			_('Allow LAN clients to route through the tunnel (nftables forward + masquerade + MSS clamp).'));
+		o.default = '1';
+
+		o = section.option(form.Flag, 'dns_redirect', _('Intercept router DNS (dnsmasq)'),
+			_('Forward dnsmasq queries to Z-Guard DNS proxy in Split mode so domain routing works automatically for LAN clients.'));
+		o.default = '1';
 
 		o = section.option(form.Value, 'dns_listen', _('Local DNS listen address'),
 			_('Address and port of the built-in DNS proxy, e.g. 127.0.0.1:5353.'));
+		o.default = '127.0.0.1:5353';
 		o.validate = function(section_id, value) {
 			if (!value || !value.match(/^[^\s\[\]]+:\d{1,5}$|^\[[0-9a-fA-F:.]+\]:\d{1,5}$/))
 				return _('Expected address:port, e.g. 127.0.0.1:5353');
 			return true;
 		};
 
+		o = section.option(form.Value, 'upstream_dns', _('Direct upstream DNS'),
+			_('Plain IPv4 DNS used for non-VPN domains in Split mode (avoids dnsmasq loops).'));
+		o.default = '77.88.8.8';
+		o.validate = function(section_id, value) {
+			if (value === '')
+				return true;
+			if (!value.match(/^\d{1,3}(\.\d{1,3}){3}$/))
+				return _('Expected IPv4 address, e.g. 77.88.8.8');
+			return true;
+		};
+
+		o = section.option(form.Value, 'ifname', _('TUN interface name'),
+			_('Linux TUN interface created by Z-Guard (default: zg0).'));
+		o.default = 'zg0';
+
+		var listsSec = map.section(form.NamedSection, 'main', 'zguard', _('Domain Lists (/etc/zguard)'));
+		listsSec.addremove = false;
+
+		o = listsSec.option(form.TextValue, '_vpn_domains', _('VPN domains (vpn-domains.txt)'),
+			_('One domain per line. In Split mode, resolved IPs are routed through the tunnel.'));
+		o.rows = 8;
+		o.cfgvalue = function() { return vpnDomains; };
+		o.write = function(section_id, formvalue) {
+			return fs.write('/etc/zguard/vpn-domains.txt', (formvalue || '').replace(/\r\n/g, '\n'));
+		};
+		o.remove = function() {};
+
+		o = listsSec.option(form.TextValue, '_smart_domains', _('Smart DNS domains (smart-dns-domains.txt)'),
+			_('One domain per line. Resolved via Smart DNS when configured in the profile.'));
+		o.rows = 6;
+		o.cfgvalue = function() { return smartDomains; };
+		o.write = function(section_id, formvalue) {
+			return fs.write('/etc/zguard/smart-dns-domains.txt', (formvalue || '').replace(/\r\n/g, '\n'));
+		};
+		o.remove = function() {};
+
 		return Promise.all([
-			renderStatus(data[0]),
+			renderStatus(status, dev),
 			map.render()
 		]).then(function(nodes) {
 			return nodes;
