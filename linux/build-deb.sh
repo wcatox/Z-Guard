@@ -143,7 +143,8 @@ trap 'rm -rf "$WORK"' EXIT
 
 ROOT="$WORK/$PACKAGE"
 mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin" "$ROOT/lib/systemd/system"
-mkdir -m 700 "$ROOT/etc/$PACKAGE"
+mkdir -p "$ROOT/etc"
+mkdir -m 700 "$ROOT/etc/zguard"
 
 install -m 755 "$BIN" "$ROOT/usr/bin/$PACKAGE"
 install -m 644 "$UNIT" "$ROOT/lib/systemd/system/$PACKAGE.service"
