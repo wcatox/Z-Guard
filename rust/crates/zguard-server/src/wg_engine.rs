@@ -95,7 +95,7 @@ impl WgEngine {
             .remove_peer(&key)
             .await
             .map_err(|e| anyhow::anyhow!("remove_peer: {e}"))?;
-        self.logs.log("[WG] -пир удалён/приостановлен".to_string());
+        self.logs.log("[WG] -пир удалён/приостановлен");
         Ok(())
     }
 
@@ -113,7 +113,8 @@ impl WgEngine {
         for p in peers {
             let pub_b64 = STANDARD.encode(p.peer.public_key.as_bytes());
             let (real_ep, tr_active) = match p
-                .peer.endpoint
+                .peer
+                .endpoint
                 .and_then(|vaddr| self.transport.describe_endpoint(vaddr))
             {
                 Some(view) => (view.real_endpoint, view.transport.to_string()),

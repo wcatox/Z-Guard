@@ -77,7 +77,11 @@ impl UdpTransportFactory for ProtectedObfsFactory {
                 let socket = Arc::new(socket);
                 let (tx, rx) = mpsc::channel(ICMP_CHANNEL_CAPACITY);
                 spawn_icmp_reader(socket.clone(), tx);
-                let local_port = if params.port == 0 { 51_821 } else { params.port };
+                let local_port = if params.port == 0 {
+                    51_821
+                } else {
+                    params.port
+                };
                 Ok((
                     AndroidSend::Icmp {
                         socket,
@@ -169,10 +173,9 @@ impl UdpRecv for AndroidRecv {
                 Ok((Packet::copy_from(payload.as_slice()), source))
             }
             Self::Icmp { rx, obfs, peer } => loop {
-                let (bytes, source) = rx
-                    .recv()
-                    .await
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "ICMP socket closed"))?;
+                let (bytes, source) = rx.recv().await.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "ICMP socket closed")
+                })?;
                 if !source.ip().is_unspecified() && source.ip() != peer.ip() {
                     continue;
                 }
@@ -219,8 +222,21 @@ fn spawn_icmp_reader(socket: Arc<Socket>, tx: mpsc::Sender<(Vec<u8>, SocketAddr)
                             io::ErrorKind::WouldBlock
                                 | io::ErrorKind::TimedOut
                                 | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(_) => break,
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        if tx.is_closed() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        if tx.is_closed() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
             }
         })

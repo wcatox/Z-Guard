@@ -12,7 +12,7 @@ use url::Url;
 use zguard_proto::{AppConfig, CloudBundle};
 
 use crate::dns::http;
-use crate::lists::{ListStore, AUTO_FILE, DIRECT_FILE, DPI_CONFIG_FILE, SMART_FILE, VPN_FILE};
+use crate::lists::{ListStore, DIRECT_FILE, DPI_CONFIG_FILE, SMART_FILE, VPN_FILE};
 use crate::log::LogBuffer;
 
 const MAX_LIST_BODY: usize = 4 * 1024 * 1024;
@@ -26,6 +26,7 @@ pub struct CloudSync {
     lists: Arc<ListStore>,
     logs: Arc<LogBuffer>,
     interval: Duration,
+    dpi_default: Option<String>,
 }
 
 impl CloudSync {
@@ -41,11 +42,19 @@ impl CloudSync {
             lists,
             logs,
             interval: Duration::from_secs(30),
+            dpi_default: None,
         }
     }
 
     pub fn with_interval(mut self, interval: Duration) -> Self {
         self.interval = interval;
+        self
+    }
+
+    /// Встроенный дефолт DPI-конфига: синхронизация не должна откатывать
+    /// изменённый локальный конфиг к дефолту, если панель отдаёт устаревший.
+    pub fn with_dpi_default(mut self, text: impl Into<String>) -> Self {
+        self.dpi_default = Some(text.into());
         self
     }
 
@@ -75,7 +84,7 @@ impl CloudSync {
                     continue;
                 }
             };
-            if body.is_empty() {
+            if body.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
             if write_if_changed(&self.dir.join(name), &body)? {
@@ -172,15 +181,11 @@ impl CloudSync {
         {
             changed = true;
         }
-        if !bundle.auto.is_empty()
-            && write_if_changed(
-                &self.dir.join(AUTO_FILE),
-                join_lines(&bundle.auto).as_bytes(),
-            )?
-        {
+        if !bundle.auto.is_empty() && self.lists.merge_auto(&bundle.auto)? {
             changed = true;
         }
         if !bundle.dpi_config.trim().is_empty()
+            && !self.is_stale_default_dpi(&bundle.dpi_config)
             && write_if_changed(
                 &self.dir.join(DPI_CONFIG_FILE),
                 bundle.dpi_config.as_bytes(),
@@ -215,6 +220,17 @@ impl CloudSync {
                 .log("[CLOUD SYNC] Правила и списки синхронизированы с сервером");
         }
         Ok(changed)
+    }
+
+    fn is_stale_default_dpi(&self, incoming: &str) -> bool {
+        let Some(default) = &self.dpi_default else {
+            return false;
+        };
+        if incoming.trim() != default.trim() {
+            return false;
+        }
+        let local = std::fs::read_to_string(self.dir.join(DPI_CONFIG_FILE)).unwrap_or_default();
+        !local.trim().is_empty() && local.trim() != default.trim()
     }
 
     async fn try_fetch(&self, url: &str) -> Result<Option<Vec<u8>>> {

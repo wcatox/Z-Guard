@@ -60,7 +60,7 @@ pub fn parse_cidr(value: &str) -> Option<Ipv4Net> {
 mod tests {
     use super::*;
 
-    const VPS: Ipv4Addr = Ipv4Addr::new(152, 70, 169, 133);
+    const VPS: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 
     #[test]
     fn vps_and_private_ranges_are_unsafe() {

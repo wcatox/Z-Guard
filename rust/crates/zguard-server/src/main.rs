@@ -109,7 +109,9 @@ fn main() -> Result<()> {
 
 async fn run_server(cli: Cli, store: Arc<Store>) -> Result<()> {
     let logs = Arc::new(LogBuffer::new(400));
-    logs.log(format!("[Z-GUARD SERVER] запуск v{CURRENT_VERSION} (Rust gotatun + Hybrid Obfs)"));
+    logs.log(format!(
+        "[Z-GUARD SERVER] запуск v{CURRENT_VERSION} (Rust gotatun + Hybrid Obfs)"
+    ));
 
     let cfg = store.snapshot();
     let wg = Arc::new(WgEngine::start(&cfg, logs.clone()).await?);
@@ -168,15 +170,21 @@ fn parse_cli() -> Result<Cli> {
             "check-update" => cli.check_update = true,
             "--source" => cli.update_source = true,
             "--listen" | "-listen" => {
-                cli.listen = it.next().ok_or_else(|| anyhow!("--listen requires value"))?;
+                cli.listen = it
+                    .next()
+                    .ok_or_else(|| anyhow!("--listen requires value"))?;
             }
             "--data" | "-data" => {
-                cli.data = PathBuf::from(it.next().ok_or_else(|| anyhow!("--data requires value"))?);
+                cli.data =
+                    PathBuf::from(it.next().ok_or_else(|| anyhow!("--data requires value"))?);
             }
             "--init-only" | "-init-only" => cli.init_only = true,
             "--print-links" => cli.print_links = true,
             "--transport" | "-transport" => {
-                cli.transport = Some(it.next().ok_or_else(|| anyhow!("--transport requires value"))?);
+                cli.transport = Some(
+                    it.next()
+                        .ok_or_else(|| anyhow!("--transport requires value"))?,
+                );
             }
             "--port" | "-port" => {
                 cli.port = Some(
@@ -186,7 +194,10 @@ fn parse_cli() -> Result<Cli> {
                 );
             }
             "--reset-password" => {
-                cli.reset_pass = Some(it.next().ok_or_else(|| anyhow!("--reset-password requires value"))?);
+                cli.reset_pass = Some(
+                    it.next()
+                        .ok_or_else(|| anyhow!("--reset-password requires value"))?,
+                );
             }
             "--repo" => {
                 cli.repo = it.next().ok_or_else(|| anyhow!("--repo requires value"))?;

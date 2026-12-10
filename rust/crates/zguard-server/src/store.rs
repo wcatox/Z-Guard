@@ -276,9 +276,8 @@ impl Store {
         });
         store.save()?;
 
-        let cred_text = format!(
-            "URL: http://{subnet}.1:{web_port}\nUser: admin\nPassword: {admin_pass}\n"
-        );
+        let cred_text =
+            format!("URL: http://{subnet}.1:{web_port}\nUser: admin\nPassword: {admin_pass}\n");
         if let Some(parent) = path.parent() {
             let _ = fs::write(parent.join("panel-credentials.txt"), &cred_text);
         }
@@ -317,7 +316,12 @@ impl Store {
         )
     }
 
-    pub fn encode_link(&self, cfg: &PanelConfig, c: &Client, forced_transport: Option<&str>) -> String {
+    pub fn encode_link(
+        &self,
+        cfg: &PanelConfig,
+        c: &Client,
+        forced_transport: Option<&str>,
+    ) -> String {
         let tr = forced_transport
             .filter(|s| *s == "icmp_cgnat" || *s == "udp_wgobfs")
             .unwrap_or_else(|| {
@@ -377,7 +381,10 @@ pub fn next_free_ip(cfg: &PanelConfig) -> Result<String> {
             return Ok(ip);
         }
     }
-    Err(anyhow!("В подсети {}.0/24 закончились свободные IP", cfg.server.subnet))
+    Err(anyhow!(
+        "В подсети {}.0/24 закончились свободные IP",
+        cfg.server.subnet
+    ))
 }
 
 pub fn gen_wg_keypair() -> (String, String) {
@@ -526,7 +533,10 @@ fn save_config_to_path(path: &Path, cfg: &PanelConfig) -> Result<()> {
 }
 
 fn detect_wan_iface() -> String {
-    if let Ok(out) = Command::new("ip").args(["route", "show", "default"]).output() {
+    if let Ok(out) = Command::new("ip")
+        .args(["route", "show", "default"])
+        .output()
+    {
         let txt = String::from_utf8_lossy(&out.stdout);
         let fields: Vec<&str> = txt.split_whitespace().collect();
         for w in fields.windows(2) {
@@ -558,17 +568,47 @@ fn detect_public_ip() -> String {
 fn default_vpn_list() -> Vec<String> {
     [
         "ifconfig.me",
-        "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com", "youtubei.googleapis.com",
-        "gemini.google.com", "bard.google.com", "aistudio.google.com", "labs.google",
-        "clients6.google.com", "googleapis.com", "googleusercontent.com", "ogs.google.com",
-        "accounts.google.com", "play.google.com", "notebooklm.google.com",
-        "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "auth0.openai.com",
-        "claude.ai", "anthropic.com",
-        "spotify.com", "scdn.co", "spotifycdn.com",
-        "instagram.com", "cdninstagram.com", "fbcdn.net",
-        "x.com", "twitter.com", "twimg.com",
+        "youtube.com",
+        "youtu.be",
+        "googlevideo.com",
+        "ytimg.com",
+        "ggpht.com",
+        "youtubei.googleapis.com",
+        "gemini.google.com",
+        "bard.google.com",
+        "aistudio.google.com",
+        "labs.google",
+        "clients6.google.com",
+        "googleapis.com",
+        "googleusercontent.com",
+        "ogs.google.com",
+        "accounts.google.com",
+        "play.google.com",
+        "notebooklm.google.com",
+        "chatgpt.com",
+        "openai.com",
+        "oaistatic.com",
+        "oaiusercontent.com",
+        "auth0.openai.com",
+        "claude.ai",
+        "anthropic.com",
+        "spotify.com",
+        "scdn.co",
+        "spotifycdn.com",
+        "instagram.com",
+        "cdninstagram.com",
+        "fbcdn.net",
+        "x.com",
+        "twitter.com",
+        "twimg.com",
         "discord.media",
-        "notion.so", "canva.com", "figma.com", "medium.com", "patreon.com", "rutracker.org", "ntc.party",
+        "notion.so",
+        "canva.com",
+        "figma.com",
+        "medium.com",
+        "patreon.com",
+        "rutracker.org",
+        "ntc.party",
     ]
     .into_iter()
     .map(str::to_string)
@@ -577,7 +617,12 @@ fn default_vpn_list() -> Vec<String> {
 
 fn default_direct_list() -> Vec<String> {
     [
-        "discord.com", "discordapp.com", "discordapp.net", "discord.gg", "discordcdn.com", "discord.co",
+        "discord.com",
+        "discordapp.com",
+        "discordapp.net",
+        "discord.gg",
+        "discordcdn.com",
+        "discord.co",
     ]
     .into_iter()
     .map(str::to_string)

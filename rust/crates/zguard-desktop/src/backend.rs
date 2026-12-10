@@ -344,11 +344,28 @@ async fn run_loop(
                                     if let Some(old) = session.take() {
                                         old.stop().await;
                                     }
-                                    if let Ok(new_s) = Session::start(prof, cfg, lists_dir.clone(), cmd_tx.clone(), logs.clone()).await {
-                                        let st = new_s.status();
-                                        session = Some(new_s);
-                                        let _ = events.send(BackendEvent::Status(st));
-                                        continue;
+                                    let endpoint = format!("{}:{}", prof.endpoint, prof.port);
+                                    let tun_ip = prof.wg.address.clone();
+                                    match Session::start(prof, cfg, lists_dir.clone(), cmd_tx.clone(), logs.clone()).await {
+                                        Ok(new_s) => {
+                                            let st = new_s.status();
+                                            session = Some(new_s);
+                                            let _ = events.send(BackendEvent::Status(st));
+                                            continue;
+                                        }
+                                        Err(error) => {
+                                            logs.log(format!("[ENGINE] переподключение не удалось: {error:#}"));
+                                            let _ = events.send(BackendEvent::Status(Status {
+                                                state: EngineState::Error(error.to_string()),
+                                                ping_ms: None,
+                                                stream_a: false,
+                                                stream_b: false,
+                                                routes: 0,
+                                                endpoint,
+                                                tun_ip,
+                                                auto_count: 0,
+                                            }));
+                                        }
                                     }
                                 }
                             }
@@ -641,16 +658,31 @@ async fn run_loop(
                                 old.stop().await;
                             }
                             tokio::time::sleep(Duration::from_millis(600)).await;
-                            if let Ok(new_session) =
-                                Session::start(prof, cfg, lists_dir.clone(), cmd_tx.clone(), logs.clone()).await
-                            {
-                                let st = new_session.status();
-                                session = Some(new_session);
-                                let _ = events.send(BackendEvent::Status(st));
-                                let _ = events.send(BackendEvent::Notice(
-                                    "Соединение автоматически восстановлено".into(),
-                                ));
-                                continue;
+                            let endpoint = format!("{}:{}", prof.endpoint, prof.port);
+                            let tun_ip = prof.wg.address.clone();
+                            match Session::start(prof, cfg, lists_dir.clone(), cmd_tx.clone(), logs.clone()).await {
+                                Ok(new_session) => {
+                                    let st = new_session.status();
+                                    session = Some(new_session);
+                                    let _ = events.send(BackendEvent::Status(st));
+                                    let _ = events.send(BackendEvent::Notice(
+                                        "Соединение автоматически восстановлено".into(),
+                                    ));
+                                    continue;
+                                }
+                                Err(error) => {
+                                    logs.log(format!("[WATCHDOG] перезапуск не удался: {error:#}"));
+                                    let _ = events.send(BackendEvent::Status(Status {
+                                        state: EngineState::Error(error.to_string()),
+                                        ping_ms: None,
+                                        stream_a: false,
+                                        stream_b: false,
+                                        routes: 0,
+                                        endpoint,
+                                        tun_ip,
+                                        auto_count: 0,
+                                    }));
+                                }
                             }
                         }
                     }
@@ -818,7 +850,7 @@ impl Session {
         let vps_ip = profile
             .endpoint
             .parse::<Ipv4Addr>()
-            .unwrap_or(Ipv4Addr::new(152, 70, 169, 133));
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
 
         if routing == RoutingMode::Split {
             for entry in &config.subnets {
@@ -904,12 +936,15 @@ impl Session {
         }
 
         let cloud = if config.cloud_sync && !profile.routing.lists_url.trim().is_empty() {
-            let sync = Arc::new(CloudSync::new(
-                profile.routing.lists_url.clone(),
-                lists_dir.clone(),
-                lists.clone(),
-                logs.clone(),
-            ));
+            let sync = Arc::new(
+                CloudSync::new(
+                    profile.routing.lists_url.clone(),
+                    lists_dir.clone(),
+                    lists.clone(),
+                    logs.clone(),
+                )
+                .with_dpi_default(DEFAULT_DPI_CONFIG_LUA),
+            );
             let cloud_stop = stop_rx.clone();
             Some(tokio::spawn(async move { sync.run(cloud_stop).await }))
         } else {

@@ -1,6 +1,6 @@
-use std::process::Command;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
+use std::process::Command;
 
 pub const DEFAULT_REPO: &str = "wcatox/z-guard";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,12 +61,7 @@ pub fn check_github(repo: &str) -> Result<UpdateCheck> {
     {
         if out.status.success() {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                latest_commit = v["sha"]
-                    .as_str()
-                    .unwrap_or("")
-                    .chars()
-                    .take(7)
-                    .collect();
+                latest_commit = v["sha"].as_str().unwrap_or("").chars().take(7).collect();
             }
         }
     }
@@ -107,8 +102,12 @@ pub fn apply_update(repo: &str, force_source: bool) -> Result<String> {
             restart_service();
             return Ok(format!(
                 "Обновлено до релиза {}",
-                info.and_then(|i| if i.latest_tag.is_empty() { None } else { Some(i.latest_tag) })
-                    .unwrap_or_else(|| "latest".into())
+                info.and_then(|i| if i.latest_tag.is_empty() {
+                    None
+                } else {
+                    Some(i.latest_tag)
+                })
+                .unwrap_or_else(|| "latest".into())
             ));
         }
     }
@@ -230,7 +229,9 @@ fn ensure_swap_for_rust() {
         if mem_kb < 1_600_000 && swap_kb < 1_000_000 && !std::path::Path::new("/swapfile").exists()
         {
             println!("[UPDATE] Создаём 2 GiB swapfile для сборки Rust на малой RAM...");
-            let _ = Command::new("fallocate").args(["-l", "2G", "/swapfile"]).status();
+            let _ = Command::new("fallocate")
+                .args(["-l", "2G", "/swapfile"])
+                .status();
             let _ = Command::new("chmod").args(["600", "/swapfile"]).status();
             let _ = Command::new("mkswap").arg("/swapfile").status();
             let _ = Command::new("swapon").arg("/swapfile").status();
@@ -239,8 +240,16 @@ fn ensure_swap_for_rust() {
 }
 
 fn find_cargo_bin() -> Option<String> {
-    for cand in ["/root/.cargo/bin/cargo", "/usr/local/cargo/bin/cargo", "cargo"] {
-        if Command::new(cand).arg("--version").output().is_ok_and(|o| o.status.success()) {
+    for cand in [
+        "/root/.cargo/bin/cargo",
+        "/usr/local/cargo/bin/cargo",
+        "cargo",
+    ] {
+        if Command::new(cand)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
             return Some(cand.to_string());
         }
     }
@@ -253,7 +262,15 @@ fn ensure_rust_toolchain() -> Result<()> {
     }
     let _ = Command::new("apt-get").args(["update", "-qq"]).status();
     let _ = Command::new("apt-get")
-        .args(["install", "-y", "-qq", "build-essential", "pkg-config", "git", "curl"])
+        .args([
+            "install",
+            "-y",
+            "-qq",
+            "build-essential",
+            "pkg-config",
+            "git",
+            "curl",
+        ])
         .status();
     let st = Command::new("bash")
         .args([

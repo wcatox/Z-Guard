@@ -486,13 +486,20 @@ function renderClients(){
           <span>${esc(st.endpoint || '—')}</span>
         </div>
       </div>
-      <div class="dev-actions">
-        <button class="btn sm primary" onclick="copyText('${escAttr(c.link)}','Ссылка zguard:// скопирована')">Копировать zguard://</button>
-        <button class="btn sm" onclick="openQrModal('${c.id}')">QR / Ссылки</button>
-        <button class="btn sm quiet" onclick="toggleClient('${c.id}')">${c.enabled ? 'Пауза' : 'Включить'}</button>
-        <button class="btn sm danger" onclick="deleteClient('${c.id}','${escAttr(c.name)}')">Удалить</button>
-      </div>
+      <div class="dev-actions"></div>
     `;
+    const actions = card.querySelector('.dev-actions');
+    const mkBtn = (cls, label, fn) => {
+      const b = document.createElement('button');
+      b.className = 'btn sm' + (cls ? ' ' + cls : '');
+      b.textContent = label;
+      b.addEventListener('click', fn);
+      actions.appendChild(b);
+    };
+    mkBtn('primary', 'Копировать zguard://', () => copyText(c.link, 'Ссылка zguard:// скопирована'));
+    mkBtn('', 'QR / Ссылки', () => openQrModal(c.id));
+    mkBtn('quiet', c.enabled ? 'Пауза' : 'Включить', () => toggleClient(c.id));
+    mkBtn('danger', 'Удалить', () => deleteClient(c.id, c.name));
     root.appendChild(card);
   }
 }

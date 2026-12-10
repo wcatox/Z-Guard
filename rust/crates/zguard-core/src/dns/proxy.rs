@@ -579,7 +579,7 @@ mod tests {
         let (vpn_addr, vpn_count) = spawn_dns([198, 51, 100, 1]).await;
         let (direct_addr, _direct_count) = spawn_dns([198, 51, 100, 4]).await;
 
-        let mut config = DnsConfig::new(vpn_addr, direct_addr, Ipv4Addr::new(152, 70, 169, 133));
+        let mut config = DnsConfig::new(vpn_addr, direct_addr, Ipv4Addr::new(203, 0, 113, 7));
         config.smart_dns = smart.map(|addr| addr.to_string());
         config.smart_dns_mode = mode;
 
@@ -658,7 +658,7 @@ mod tests {
         let (vpn_addr, vpn_count) = spawn_dns([198, 51, 100, 1]).await;
         let (smart_addr, smart_count) = spawn_dns([198, 51, 100, 2]).await;
 
-        let mut config = DnsConfig::new(vpn_addr, vpn_addr, Ipv4Addr::new(152, 70, 169, 133));
+        let mut config = DnsConfig::new(vpn_addr, vpn_addr, Ipv4Addr::new(203, 0, 113, 7));
         config.smart_dns = Some(smart_addr.to_string());
 
         let proxy = Arc::new(

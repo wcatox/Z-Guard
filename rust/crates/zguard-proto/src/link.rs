@@ -44,19 +44,22 @@ pub const LINK_PREFIX: &str = "zguard://";
 /// Default Stream A arguments, copied verbatim from the Go client.
 pub const DEFAULT_STREAM_A_ARGS: &str = concat!(
     "--filter-tcp=443 --filter-l7=tls --hostlist=direct-dpi.txt --out-range=-d10 ",
-    "--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 ",
-    "--lua-desync=multidisorder:pos=1,midsld ",
+    "--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:repeats=6 ",
+    "--lua-desync=multisplit:pos=1,midsld ",
     "--new ",
-    "--filter-udp=443 --filter-l7=quic --hostlist=direct-dpi.txt --payload=quic_initial ",
+    "--filter-tcp=2053,2083,2087,2096,8443 --filter-l7=tls --hostlist=direct-dpi.txt --out-range=-d10 ",
+    "--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:repeats=6 ",
+    "--new ",
+    "--filter-udp=443 --filter-l7=quic --hostlist=direct-dpi.txt --out-range=-d10 --payload=quic_initial ",
     "--lua-desync=fake:blob=fake_default_quic:repeats=11 ",
     "--new ",
-    "--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --out-range=-d10 ",
-    "--payload=discord_ip_discovery,stun --lua-desync=fake:blob=fake_default_quic:repeats=4 ",
+    "--filter-udp=19294-19344,50000-65535 --filter-l7=discord,stun ",
+    "--payload=discord_ip_discovery,stun --lua-desync=fake:blob=fake_default_quic:repeats=6 ",
     "--new ",
     "--filter-tcp=443 --filter-l7=tls --hostlist-exclude=direct-dpi.txt ",
     "--hostlist-exclude=vpn-domains.txt --hostlist-auto=autohostlist.txt ",
     "--hostlist-auto-fail-threshold=3 --hostlist-auto-fail-time=60 --out-range=-d10 ",
-    "--payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld"
+    "--payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld"
 );
 
 /// Tunnel transport selected by the panel.
@@ -575,10 +578,11 @@ mod tests {
     }
 
     #[test]
-    fn default_stream_a_args_contains_all_four_rules() {
-        assert_eq!(DEFAULT_STREAM_A_ARGS.matches("--new").count(), 3);
+    fn default_stream_a_args_contains_all_rules() {
+        assert_eq!(DEFAULT_STREAM_A_ARGS.matches("--new").count(), 4);
         assert!(DEFAULT_STREAM_A_ARGS.contains("tcp_seq=-10000"));
-        assert!(DEFAULT_STREAM_A_ARGS.contains("multidisorder:pos=1,midsld"));
+        assert!(DEFAULT_STREAM_A_ARGS.contains("multisplit:pos=1,midsld"));
         assert!(DEFAULT_STREAM_A_ARGS.contains("fake_default_quic:repeats=11"));
+        assert!(DEFAULT_STREAM_A_ARGS.contains("--filter-udp=19294-19344,50000-65535"));
     }
 }

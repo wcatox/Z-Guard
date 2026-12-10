@@ -51,6 +51,8 @@ class ZGuardVpnService : VpnService() {
 
     private val running = AtomicBoolean(false)
     private val nativeHandle = AtomicLong(0L)
+    // pollState и stopTunnel не должны выполняться одновременно: stopTunnel освобождает handle.
+    private val nativeLock = Any()
     private var workerThread: Thread? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -205,10 +207,11 @@ class ZGuardVpnService : VpnService() {
 
             var prevRx = 0L
             var prevTx = 0L
-            var lastSyncGen = -1L
 
             while (running.get()) {
-                val raw = ZGuardNative.pollState(handle)
+                val raw = synchronized(nativeLock) {
+                    if (running.get()) ZGuardNative.pollState(handle) else ""
+                }
                 if (raw.isNotBlank()) {
                     val st = JSONObject(raw)
                     val ok = st.optBoolean("connected", false)
@@ -233,10 +236,6 @@ class ZGuardVpnService : VpnService() {
                         val list = mutableListOf<String>()
                         for (i in 0 until sArr.length()) list += sArr.optString(i)
                         TunnelState.syncedSubnets = list
-                    }
-                    val syncGen = st.optLong("sync_gen", 0L)
-                    if (syncGen != lastSyncGen) {
-                        lastSyncGen = syncGen
                     }
                     TunnelState.notifyChanged()
 
@@ -272,9 +271,11 @@ class ZGuardVpnService : VpnService() {
         running.set(false)
         workerThread?.interrupt()
         workerThread = null
-        val h = nativeHandle.getAndSet(0L)
-        if (h != 0L) {
-            ZGuardNative.stopTunnel(h)
+        synchronized(nativeLock) {
+            val h = nativeHandle.getAndSet(0L)
+            if (h != 0L) {
+                ZGuardNative.stopTunnel(h)
+            }
         }
     }
 

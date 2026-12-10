@@ -172,12 +172,20 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_decodeProfile(
         Ok(s) => s.into(),
         Err(e) => {
             let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
-            return env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut());
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
         }
     };
     let out = match Profile::decode_link(&raw) {
         Ok(p) => {
-            let addr = p.wg.address.split('/').next().unwrap_or("10.66.66.2").to_string();
+            let addr =
+                p.wg.address
+                    .split('/')
+                    .next()
+                    .unwrap_or("10.66.66.2")
+                    .to_string();
             let transport = match p.transport_kind() {
                 Transport::UdpWgobfs => "udp_wgobfs",
                 Transport::IcmpCgnat => "icmp_cgnat",
@@ -185,7 +193,11 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_decodeProfile(
             .to_string();
             serde_json::to_string(&ProfileSummary {
                 ok: true,
-                name: if p.name.is_empty() { "Z-Guard".into() } else { p.name },
+                name: if p.name.is_empty() {
+                    "Z-Guard".into()
+                } else {
+                    p.name
+                },
                 endpoint: p.endpoint,
                 port: p.port,
                 transport,
@@ -196,11 +208,15 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_decodeProfile(
                 routing_mode: p.routing.mode,
                 mtu: p.wg.mtu.clamp(1280, 1420),
             })
-            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()}).to_string())
+            .unwrap_or_else(|e| {
+                serde_json::json!({"ok": false, "error": e.to_string()}).to_string()
+            })
         }
         Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
     };
-    env.new_string(out).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+    env.new_string(out)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -284,14 +300,22 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_syncListsNow(
     lists_url: JString,
     data_dir: JString,
 ) -> jstring {
-    let url: String = env.get_string(&lists_url).map(Into::into).unwrap_or_default();
-    let dir: String = env.get_string(&data_dir).map(Into::into).unwrap_or_default();
+    let url: String = env
+        .get_string(&lists_url)
+        .map(Into::into)
+        .unwrap_or_default();
+    let dir: String = env
+        .get_string(&data_dir)
+        .map(Into::into)
+        .unwrap_or_default();
     let res = sync_once_blocking(&url, &dir);
     let json = match res {
         Ok(v) => v.to_string(),
         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }).to_string(),
     };
-    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -300,7 +324,10 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_getListsSummary(
     _class: JClass,
     data_dir: JString,
 ) -> jstring {
-    let dir: String = env.get_string(&data_dir).map(Into::into).unwrap_or_default();
+    let dir: String = env
+        .get_string(&data_dir)
+        .map(Into::into)
+        .unwrap_or_default();
     let base = list_dir_from(&dir);
     let json = match ListStore::new(&base) {
         Ok(store) => {
@@ -322,7 +349,9 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_getListsSummary(
         }
         Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
     };
-    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -371,7 +400,9 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_pollState(
         }
     };
     let json = serde_json::to_string(&snap).unwrap_or_default();
-    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -443,7 +474,9 @@ async fn fetch_bundle_subnets(lists_url: &str) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let url = format!("{base}/bundle.json");
-    let rest = url.strip_prefix("http://").ok_or_else(|| anyhow!("non-http"))?;
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("non-http"))?;
     let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
     let path = format!("/{path}");
     let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
@@ -479,7 +512,13 @@ fn start_inner(
     let owned_fd = unsafe { OwnedFd::from_raw_fd(tun_fd) };
     let flags = unsafe { libc::fcntl(owned_fd.as_raw_fd(), libc::F_GETFL) };
     if flags >= 0 {
-        unsafe { libc::fcntl(owned_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        unsafe {
+            libc::fcntl(
+                owned_fd.as_raw_fd(),
+                libc::F_SETFL,
+                flags | libc::O_NONBLOCK,
+            )
+        };
     }
 
     let profile = Profile::decode_link(raw_link).context("decode zguard:// link")?;
@@ -514,15 +553,11 @@ fn start_inner(
         .server_ip
         .parse()
         .unwrap_or(Ipv4Addr::new(10, 66, 66, 1));
-    let client_tun_ip: Ipv4Addr = profile
-        .wg
-        .address
-        .split('/')
-        .next()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(Ipv4Addr::new(10, 66, 66, 2));
     let vpn_dns_ip: Ipv4Addr = if !opts.vpn_dns.trim().is_empty() {
-        opts.vpn_dns.trim().parse().unwrap_or(Ipv4Addr::new(1, 1, 1, 1))
+        opts.vpn_dns
+            .trim()
+            .parse()
+            .unwrap_or(Ipv4Addr::new(1, 1, 1, 1))
     } else {
         profile
             .routing
@@ -679,8 +714,12 @@ fn start_inner(
             });
         }
 
-        #[allow(deprecated)]
-        let tun_async = Arc::new(AsyncFd::new(owned_fd).context("AsyncFd(tun)")?);
+        // SAFETY: owned_fd — единственный владелец TUN fd, не зарегистрирован в другом reactor.
+        let tun_async = Arc::new(
+            unsafe { AsyncFd::register(owned_fd) }
+                .map_err(io::Error::from)
+                .context("AsyncFd(tun)")?,
+        );
         let tun_r = tun_async.clone();
         let tx_b = tx_c.clone();
         let logs_r = logs_c.clone();
@@ -729,7 +768,7 @@ fn start_inner(
                                                 tokio::spawn(async move {
                                                     if let Some(reply) = handle_dns_query(
                                                         &dns_req,
-                                                        client_tun_ip.min(src).max(src),
+                                                        src,
                                                         sport,
                                                         vpn_dns_ip,
                                                         &lists_d,
@@ -861,6 +900,7 @@ fn start_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_dns_query(
     dns_req: &[u8],
     client_ip: Ipv4Addr,
@@ -883,8 +923,11 @@ async fn handle_dns_query(
             && !lsnap.auto.matches(&q.qname)
             && lsnap.direct.matches(&q.qname));
     let is_vpn = !is_direct
-        && (custom_vpn.matches(&q.qname) || lsnap.vpn.matches(&q.qname) || lsnap.auto.matches(&q.qname));
-    let is_smart = !is_vpn && !is_direct && !smart_target.is_empty() && lsnap.smart.matches(&q.qname);
+        && (custom_vpn.matches(&q.qname)
+            || lsnap.vpn.matches(&q.qname)
+            || lsnap.auto.matches(&q.qname));
+    let is_smart =
+        !is_vpn && !is_direct && !smart_target.is_empty() && lsnap.smart.matches(&q.qname);
 
     let dns_resp = if is_vpn {
         if q.qtype == 28 {
@@ -909,18 +952,37 @@ async fn handle_dns_query(
                 SocketAddr::from(([77, 88, 8, 8], 53)),
                 SocketAddr::from(([8, 8, 8, 8], 53)),
             ];
-            match resolver.forward_smart(smart_target, dns_req, false, &boot).await {
+            match resolver
+                .forward_smart(smart_target, dns_req, false, &boot)
+                .await
+            {
                 Ok(r) => r,
-                Err(_) => udp_query(SocketAddr::from(([77, 88, 8, 8], 53)), dns_req, Some(protect)).await?,
+                Err(_) => {
+                    udp_query(
+                        SocketAddr::from(([77, 88, 8, 8], 53)),
+                        dns_req,
+                        Some(protect),
+                    )
+                    .await?
+                }
             }
         } else {
-            udp_query(SocketAddr::from(([77, 88, 8, 8], 53)), dns_req, Some(protect)).await?
+            udp_query(
+                SocketAddr::from(([77, 88, 8, 8], 53)),
+                dns_req,
+                Some(protect),
+            )
+            .await?
         }
     } else {
         // Direct domain: bypass TUN via protected socket
-        udp_query(SocketAddr::from(([77, 88, 8, 8], 53)), dns_req, Some(protect))
-            .await
-            .or(udp_query(SocketAddr::from(([8, 8, 8, 8], 53)), dns_req, Some(protect)).await)?
+        udp_query(
+            SocketAddr::from(([77, 88, 8, 8], 53)),
+            dns_req,
+            Some(protect),
+        )
+        .await
+        .or(udp_query(SocketAddr::from(([8, 8, 8, 8], 53)), dns_req, Some(protect)).await)?
     };
 
     Some(wrap_ipv4_udp(

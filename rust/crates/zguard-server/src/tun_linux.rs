@@ -65,15 +65,22 @@ mod imp {
         std::mem::forget(file);
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
-        run_cmd("ip", &["link", "set", "dev", ifname, "mtu", &mtu.to_string()])?;
+        run_cmd(
+            "ip",
+            &["link", "set", "dev", ifname, "mtu", &mtu.to_string()],
+        )?;
         run_cmd(
             "ip",
             &["addr", "replace", &format!("{subnet}.1/24"), "dev", ifname],
         )?;
         run_cmd("ip", &["link", "set", "dev", ifname, "up"])?;
 
-        #[allow(deprecated)]
-        let async_fd = Arc::new(AsyncFd::new(owned).context("AsyncFd(/dev/net/tun)")?);
+        // SAFETY: owned — только что открытый TUN fd, не зарегистрирован в другом reactor.
+        let async_fd = Arc::new(
+            unsafe { AsyncFd::register(owned) }
+                .map_err(io::Error::from)
+                .context("AsyncFd(/dev/net/tun)")?,
+        );
         Ok((
             LinuxTunTx {
                 fd: async_fd.clone(),
@@ -93,9 +100,7 @@ mod imp {
                 let mut guard = self.fd.writable().await?;
                 match guard.try_io(|inner| {
                     let fd = inner.get_ref().as_raw_fd();
-                    let n = unsafe {
-                        libc::write(fd, slice.as_ptr().cast(), slice.len())
-                    };
+                    let n = unsafe { libc::write(fd, slice.as_ptr().cast(), slice.len()) };
                     if n < 0 {
                         Err(io::Error::last_os_error())
                     } else {
@@ -119,9 +124,7 @@ mod imp {
                 let mut guard = self.fd.readable().await?;
                 match guard.try_io(|inner| {
                     let fd = inner.get_ref().as_raw_fd();
-                    let n = unsafe {
-                        libc::read(fd, buf.as_mut_ptr().cast(), buf.len())
-                    };
+                    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
                     if n < 0 {
                         Err(io::Error::last_os_error())
                     } else {
@@ -159,7 +162,9 @@ mod imp {
             ("net.core.wmem_max", "26214400"),
         ];
         for (k, v) in sysctls {
-            let _ = Command::new("sysctl").args(["-w", &format!("{k}={v}")]).output();
+            let _ = Command::new("sysctl")
+                .args(["-w", &format!("{k}={v}")])
+                .output();
         }
 
         // Убираем старые таблицы от nfqws2 / wg-quick

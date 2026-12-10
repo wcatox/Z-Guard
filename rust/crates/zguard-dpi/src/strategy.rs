@@ -11,19 +11,21 @@ pub const DEFAULT_DPI_CONFIG_LUA: &str = r#"-- Z-Guard DPI Config (zapret2 / Lua
 zguard = {
   autohostlist = {
     enabled = true,
-    fail_threshold = 2,
+    fail_threshold = 3,
     fail_time = 60,
     stall_timeout_secs = 5,
   },
 
   zapret2 = [[
---filter-tcp=443 --filter-l7=tls --hostlist=direct-dpi.txt --out-range=-d10 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 --lua-desync=multidisorder:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --hostlist=direct-dpi.txt --out-range=-d10 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:repeats=6 --lua-desync=multisplit:pos=1,midsld
+--new
+--filter-tcp=2053,2083,2087,2096,8443 --filter-l7=tls --hostlist=direct-dpi.txt --out-range=-d10 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:repeats=6
 --new
 --filter-udp=443 --filter-l7=quic --hostlist=direct-dpi.txt --out-range=-d10 --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=11
 --new
---filter-udp=19294-19344,50000-65535 --filter-l7=discord,stun --out-range=-d10 --payload=discord_ip_discovery,stun --lua-desync=fake:blob=fake_default_quic:repeats=4
+--filter-udp=19294-19344,50000-65535 --filter-l7=discord,stun --payload=discord_ip_discovery,stun --lua-desync=fake:blob=fake_default_quic:repeats=6
 --new
---filter-tcp=443 --filter-l7=tls --hostlist-exclude=direct-dpi.txt --hostlist-exclude=vpn-domains.txt --hostlist-auto=autohostlist.txt --hostlist-auto-fail-threshold=2 --hostlist-auto-fail-time=60 --out-range=-d10 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --hostlist-exclude=direct-dpi.txt --hostlist-exclude=vpn-domains.txt --hostlist-auto=autohostlist.txt --hostlist-auto-fail-threshold=3 --hostlist-auto-fail-time=60 --out-range=-d10 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld
   ]]
 }
 "#;
@@ -42,9 +44,9 @@ zguard = {
 --new
 --filter-udp=443 --filter-l7=quic --hostlist=direct-dpi.txt --out-range=-d10 --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=12
 --new
---filter-udp=19294-19344,50000-65535 --filter-l7=discord,stun --out-range=-d10 --payload=discord_ip_discovery,stun --lua-desync=fake:blob=fake_default_quic:repeats=6
+--filter-udp=19294-19344,50000-65535 --filter-l7=discord,stun --payload=discord_ip_discovery,stun --lua-desync=fake:blob=fake_default_quic:repeats=6
 --new
---filter-tcp=443 --filter-l7=tls --hostlist-exclude=direct-dpi.txt --hostlist-exclude=vpn-domains.txt --hostlist-auto=autohostlist.txt --hostlist-auto-fail-threshold=2 --hostlist-auto-fail-time=60 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:badsum:tcp_seq=-10000 --lua-desync=multidisorder:pos=1,sniext+1,midsld
+--filter-tcp=443 --filter-l7=tls --hostlist-exclude=direct-dpi.txt --hostlist-exclude=vpn-domains.txt --hostlist-auto=autohostlist.txt --hostlist-auto-fail-threshold=3 --hostlist-auto-fail-time=60 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:badsum:tcp_seq=-10000 --lua-desync=multidisorder:pos=1,sniext+1,midsld
   ]]
 }
 "#;
@@ -59,9 +61,9 @@ zguard = {
   },
 
   zapret2 = [[
---filter-tcp=443 --filter-l7=tls --hostlist=direct-dpi.txt --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld
+--filter-tcp=443,2053,2083,2087,2096,8443 --filter-l7=tls --hostlist=direct-dpi.txt --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld
 --new
---filter-udp=19294-19344,50000-65535 --filter-l7=discord,stun --out-range=-d10 --payload=discord_ip_discovery,stun --lua-desync=fake:blob=fake_default_quic:repeats=4
+--filter-udp=19294-19344,50000-65535 --filter-l7=discord,stun --payload=discord_ip_discovery,stun --lua-desync=fake:blob=fake_default_quic:repeats=6
 --new
 --filter-tcp=443 --filter-l7=tls --hostlist-exclude=direct-dpi.txt --hostlist-exclude=vpn-domains.txt --hostlist-auto=autohostlist.txt --hostlist-auto-fail-threshold=3 --hostlist-auto-fail-time=60 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld
   ]]
@@ -69,13 +71,15 @@ zguard = {
 "#;
 
 pub const PRESET_RAW_CLI: &str = r#"# Чистый формат аргументов zapret2 / winws2 (можно вставлять прямо из сообщества)
---filter-tcp=443 --filter-l7=tls --hostlist=direct-dpi.txt --out-range=-d10 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 --lua-desync=multidisorder:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --hostlist=direct-dpi.txt --out-range=-d10 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:repeats=6 --lua-desync=multisplit:pos=1,midsld
+--new
+--filter-tcp=2053,2083,2087,2096,8443 --filter-l7=tls --hostlist=direct-dpi.txt --out-range=-d10 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:repeats=6
 --new
 --filter-udp=443 --filter-l7=quic --hostlist=direct-dpi.txt --out-range=-d10 --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=11
 --new
---filter-udp=19294-19344,50000-65535 --filter-l7=discord,stun --out-range=-d10 --payload=discord_ip_discovery,stun --lua-desync=fake:blob=fake_default_quic:repeats=4
+--filter-udp=19294-19344,50000-65535 --filter-l7=discord,stun --payload=discord_ip_discovery,stun --lua-desync=fake:blob=fake_default_quic:repeats=6
 --new
---filter-tcp=443 --filter-l7=tls --hostlist-exclude=direct-dpi.txt --hostlist-exclude=vpn-domains.txt --hostlist-auto=autohostlist.txt --hostlist-auto-fail-threshold=2 --hostlist-auto-fail-time=60 --out-range=-d10 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld
+--filter-tcp=443 --filter-l7=tls --hostlist-exclude=direct-dpi.txt --hostlist-exclude=vpn-domains.txt --hostlist-auto=autohostlist.txt --hostlist-auto-fail-threshold=3 --hostlist-auto-fail-time=60 --out-range=-d10 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +100,13 @@ pub enum SplitOrder {
 pub enum UdpFakeKind {
     QuicInitial,
     DiscordStun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UdpFakeBlob {
+    QuicInitial,
+    DiscordDiscovery,
+    Stun,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +130,7 @@ impl Default for AutoLearnConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TcpRule {
+    pub port_ranges: Vec<(u16, u16)>,
     pub match_direct: bool,
     pub match_auto: bool,
     pub exclude_direct: bool,
@@ -129,6 +141,7 @@ pub struct TcpRule {
     pub fake_badsum: bool,
     pub fake_md5: bool,
     pub fake_seq_offset: i32,
+    pub fake_ts_offset: Option<i32>,
     pub split_order: Option<SplitOrder>,
     pub split_positions: Vec<SplitPos>,
 }
@@ -136,6 +149,7 @@ pub struct TcpRule {
 impl Default for TcpRule {
     fn default() -> Self {
         Self {
+            port_ranges: Vec::new(),
             match_direct: false,
             match_auto: false,
             exclude_direct: false,
@@ -146,6 +160,7 @@ impl Default for TcpRule {
             fake_badsum: false,
             fake_md5: true,
             fake_seq_offset: -10_000,
+            fake_ts_offset: None,
             split_order: Some(SplitOrder::Disorder),
             split_positions: vec![SplitPos::Midsld],
         }
@@ -156,8 +171,9 @@ impl Default for TcpRule {
 pub struct UdpRule {
     pub port_ranges: Vec<(u16, u16)>,
     pub repeats: u8,
-    pub out_limit: u8,
+    pub out_limit: Option<u8>,
     pub payload_kind: UdpFakeKind,
+    pub fake_blob: UdpFakeBlob,
     pub badsum: bool,
 }
 
@@ -452,9 +468,10 @@ fn parse_rule_group(
         ..TcpRule::default()
     };
     let mut udp_repeats: u8 = 0;
-    let mut udp_out_limit: u8 = 10;
+    let mut udp_out_limit: Option<u8> = None;
     let mut udp_kind = UdpFakeKind::QuicInitial;
-    let mut udp_badsum = true;
+    let mut udp_blob: Option<UdpFakeBlob> = None;
+    let mut udp_badsum = false;
     let mut has_hostlist = false;
 
     for arg in args {
@@ -465,6 +482,9 @@ fn parse_rule_group(
         match key {
             "--filter-tcp" => {
                 is_tcp = true;
+                if let Some(v) = val {
+                    tcp.port_ranges.extend(parse_port_ranges(v)?);
+                }
             }
             "--filter-udp" => {
                 if let Some(v) = val {
@@ -522,7 +542,7 @@ fn parse_rule_group(
                         spec,
                         &mut tcp,
                         &mut udp_repeats,
-                        &mut udp_kind,
+                        &mut udp_blob,
                         &mut udp_badsum,
                     );
                 }
@@ -551,6 +571,9 @@ fn parse_rule_group(
                     if lower.contains("badseq") {
                         tcp.fake_seq_offset = -10_000;
                     }
+                    if lower.split(',').any(|p| p.trim() == "ts") {
+                        tcp.fake_ts_offset = Some(-600_000);
+                    }
                 }
             }
             "--dpi-desync-ttl" => {
@@ -574,10 +597,20 @@ fn parse_rule_group(
                         .collect();
                     d.parse::<u8>().ok()
                 }) {
-                    udp_out_limit = n.clamp(1, 64);
+                    udp_out_limit = Some(n.clamp(1, 64));
                 }
             }
-            "--filter-l7" | "--in-range" | "--wf-tcp" | "--wf-udp" => {}
+            "--filter-l7" => {
+                if let Some(v) = val {
+                    let lower = v.to_ascii_lowercase();
+                    if lower.contains("discord") || lower.contains("stun") {
+                        udp_kind = UdpFakeKind::DiscordStun;
+                    } else if lower.contains("quic") {
+                        udp_kind = UdpFakeKind::QuicInitial;
+                    }
+                }
+            }
+            "--in-range" | "--wf-tcp" | "--wf-udp" => {}
             other => {
                 if other.starts_with("--") {
                     warnings.push(format!("Игнорируется флаг {other}"));
@@ -605,11 +638,16 @@ fn parse_rule_group(
         } else {
             4
         });
+        let fake_blob = udp_blob.unwrap_or(match udp_kind {
+            UdpFakeKind::QuicInitial => UdpFakeBlob::QuicInitial,
+            UdpFakeKind::DiscordStun => UdpFakeBlob::DiscordDiscovery,
+        });
         udp_rules.push(UdpRule {
             port_ranges: udp_ranges,
             repeats,
             out_limit: udp_out_limit,
             payload_kind: udp_kind,
+            fake_blob,
             badsum: udp_badsum,
         });
     }
@@ -621,7 +659,7 @@ fn apply_lua_desync(
     spec: &str,
     tcp: &mut TcpRule,
     udp_repeats: &mut u8,
-    udp_kind: &mut UdpFakeKind,
+    udp_blob: &mut Option<UdpFakeBlob>,
     udp_badsum: &mut bool,
 ) {
     let mut parts = spec.split(':');
@@ -648,9 +686,11 @@ fn apply_lua_desync(
             "blob" => {
                 let vl = v.to_ascii_lowercase();
                 if vl.contains("quic") {
-                    *udp_kind = UdpFakeKind::QuicInitial;
-                } else if vl.contains("discord") || vl.contains("stun") {
-                    *udp_kind = UdpFakeKind::DiscordStun;
+                    *udp_blob = Some(UdpFakeBlob::QuicInitial);
+                } else if vl.contains("stun") {
+                    *udp_blob = Some(UdpFakeBlob::Stun);
+                } else if vl.contains("discord") {
+                    *udp_blob = Some(UdpFakeBlob::DiscordDiscovery);
                 }
             }
             "tcp_md5" | "md5sig" => tcp.fake_md5 = true,
@@ -661,6 +701,11 @@ fn apply_lua_desync(
             "tcp_seq" => {
                 if let Ok(off) = v.parse::<i32>() {
                     tcp.fake_seq_offset = off;
+                }
+            }
+            "tcp_ts" => {
+                if let Ok(off) = v.parse::<i32>() {
+                    tcp.fake_ts_offset = Some(off);
                 }
             }
             "ip_ttl" | "ttl" => {
@@ -684,9 +729,15 @@ fn apply_lua_desync(
         }
     }
 
-    if tcp.use_fake && !tcp.fake_badsum && tcp.fake_ttl.is_none() {
-        // По умолчанию при fake безопаснее помечать пакет неверной контрольной суммой,
-        // чтобы сервер точно отбросил фейк, а DPI успел его прочитать.
+    if tcp.use_fake
+        && !tcp.fake_badsum
+        && tcp.fake_ttl.is_none()
+        && !tcp.fake_md5
+        && tcp.fake_seq_offset == 0
+        && tcp.fake_ts_offset.is_none()
+    {
+        // Если не задан ни один другой способ отсечения фейка (md5, badseq, ts, ttl),
+        // используем неверную контрольную сумму.
         tcp.fake_badsum = true;
     }
 }
@@ -784,6 +835,20 @@ mod tests {
         assert!(parsed.tcp_rules[0].fake_md5);
         assert!(parsed.tcp_rules[0].fake_badsum);
         assert_eq!(parsed.tcp_rules[0].split_order, Some(SplitOrder::Split));
+    }
+
+    #[test]
+    fn preserves_discord_payload_matcher_with_quic_fake_blob() {
+        let parsed = DpiStrategy::parse(DEFAULT_DPI_CONFIG_LUA).expect("default parses");
+        let discord_rule = parsed
+            .udp_rules
+            .iter()
+            .find(|r| r.payload_kind == UdpFakeKind::DiscordStun)
+            .expect("discord udp rule");
+        assert_eq!(discord_rule.fake_blob, UdpFakeBlob::QuicInitial);
+        assert_eq!(discord_rule.repeats, 6);
+        assert_eq!(discord_rule.out_limit, None);
+        assert!(!discord_rule.badsum);
     }
 
     #[test]

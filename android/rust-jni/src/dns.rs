@@ -9,7 +9,6 @@ const FLOW_MAX: usize = 8192;
 pub struct DnsQuestion {
     pub qname: String,
     pub qtype: u16,
-    pub qclass: u16,
     pub q_end: usize,
 }
 
@@ -67,11 +66,9 @@ pub fn parse_question(pkt: &[u8]) -> Option<DnsQuestion> {
         return None;
     }
     let qtype = u16::from_be_bytes([pkt[qname_end], pkt[qname_end + 1]]);
-    let qclass = u16::from_be_bytes([pkt[qname_end + 2], pkt[qname_end + 3]]);
     Some(DnsQuestion {
         qname: labels.join("."),
         qtype,
-        qclass,
         q_end: qname_end + 4,
     })
 }
@@ -231,7 +228,11 @@ fn udp_ipv4_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp: &[u8]) -> u16 {
     acc += udp.len() as u32;
     acc = ones_sum(udp, acc);
     let c = finish_csum(acc);
-    if c == 0 { 0xFFFF } else { c }
+    if c == 0 {
+        0xFFFF
+    } else {
+        c
+    }
 }
 
 /// RFC 1624 incremental checksum update when replacing an IPv4 address.
@@ -315,7 +316,8 @@ impl FakeIpNat {
             let sport = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
             let now = Instant::now();
             if self.flows.len() >= FLOW_MAX {
-                self.flows.retain(|_, (_, ts)| now.duration_since(*ts) < FLOW_TTL);
+                self.flows
+                    .retain(|_, (_, ts)| now.duration_since(*ts) < FLOW_TTL);
             }
             self.flows.insert((proto, sport, real), (dst, now));
         }

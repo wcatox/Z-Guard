@@ -40,16 +40,25 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/clients/{id}/conf", get(client_conf_handler))
         .route("/api/clients/{id}/toggle", post(client_toggle_handler))
         .route("/api/clients/{id}/rename", post(client_rename_handler))
-        .route("/api/clients/{id}/transport", post(client_transport_handler))
+        .route(
+            "/api/clients/{id}/transport",
+            post(client_transport_handler),
+        )
         .route("/api/clients/{id}", delete(client_delete_handler))
-        .route("/api/lists", get(get_lists_handler).post(save_lists_handler))
+        .route(
+            "/api/lists",
+            get(get_lists_handler).post(save_lists_handler),
+        )
         .route("/api/discord-voice", post(toggle_discord_voice_handler))
         .route("/api/transport", post(set_transport_handler))
         .route("/api/password", post(set_password_handler))
         .route("/api/logs", get(logs_handler))
         .route("/api/update/check", get(update_check_handler))
         .route("/api/update/apply", post(update_apply_handler))
-        .route("/sub/{token}/{file}", get(sub_get_handler).post(sub_post_handler))
+        .route(
+            "/sub/{token}/{file}",
+            get(sub_get_handler).post(sub_post_handler),
+        )
         .with_state(state)
         .layer(Extension(Arc::new(Mutex::new((0u32, 0i64)))))
         .layer(middleware::from_fn(security_headers))
@@ -59,9 +68,15 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let mut res = next.run(req).await;
     let h = res.headers_mut();
-    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     h.insert(
         header::HeaderName::from_static("cross-origin-opener-policy"),
         HeaderValue::from_static("same-origin"),
@@ -471,7 +486,8 @@ async fn save_lists_handler(
     });
     match saved {
         Ok(lists) => {
-            st.logs.log("[PANEL] списки маршрутизации и dpi-config сохранены");
+            st.logs
+                .log("[PANEL] списки маршрутизации и dpi-config сохранены");
             Json(json!({ "lists": lists, "dpi_summary": dpi_summary })).into_response()
         }
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -509,7 +525,11 @@ async fn toggle_discord_voice_handler(
         Ok(lists) => {
             st.logs.log(format!(
                 "[PANEL] голос Discord (discord.media) -> {}",
-                if req.via_vpn { "WireGuard VPN" } else { "Direct + DPI" }
+                if req.via_vpn {
+                    "WireGuard VPN"
+                } else {
+                    "Direct + DPI"
+                }
             ));
             Json(json!({ "ok": true, "via_vpn": req.via_vpn, "lists": lists })).into_response()
         }
@@ -615,10 +635,10 @@ async fn sub_get_handler(
     }
     match file.as_str() {
         "bundle.json" => Json(cfg.lists).into_response(),
-        "vpn-domains.txt" => plain(cfg.lists.vpn.join("\n") + "\n"),
-        "direct-dpi.txt" => plain(cfg.lists.direct.join("\n") + "\n"),
-        "smart-dns-domains.txt" => plain(cfg.lists.smart.join("\n") + "\n"),
-        "autohostlist.txt" => plain(cfg.lists.auto.join("\n") + "\n"),
+        "vpn-domains.txt" => plain_list(&cfg.lists.vpn),
+        "direct-dpi.txt" => plain_list(&cfg.lists.direct),
+        "smart-dns-domains.txt" => plain_list(&cfg.lists.smart),
+        "autohostlist.txt" => plain_list(&cfg.lists.auto),
         _ => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }
@@ -636,6 +656,11 @@ async fn sub_post_handler(
         return (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response();
     }
     let dpi_trimmed = req.dpi_config.trim().to_string();
+    if !dpi_trimmed.is_empty() {
+        if let Err(err) = DpiStrategy::parse(&dpi_trimmed) {
+            return json_err(StatusCode::BAD_REQUEST, format!("DPI конфиг: {err}"));
+        }
+    }
     let res = st.store.write(|c| {
         c.lists.vpn = clean_lines(&req.vpn);
         c.lists.direct = clean_lines(&req.direct);
@@ -659,6 +684,14 @@ fn plain(s: String) -> Response {
         s,
     )
         .into_response()
+}
+
+fn plain_list(items: &[String]) -> Response {
+    if items.is_empty() {
+        plain(String::new())
+    } else {
+        plain(items.join("\n") + "\n")
+    }
 }
 
 fn get_host_metrics() -> (u64, u64, u64) {

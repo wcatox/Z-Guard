@@ -153,11 +153,11 @@ impl DomainLists {
         if mode == RoutingMode::Full {
             return true;
         }
-        if self.auto.matches(host) {
-            return true;
-        }
         if self.direct.matches(host) {
             return false;
+        }
+        if self.auto.matches(host) {
+            return true;
         }
         self.vpn.matches(host)
     }
@@ -295,7 +295,10 @@ impl ListStore {
 
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snap = self.snapshot();
-        if snap.vpn.matches(&normalized) || snap.auto.matches(&normalized) {
+        if snap.direct.matches(&normalized)
+            || snap.vpn.matches(&normalized)
+            || snap.auto.matches(&normalized)
+        {
             return Ok(false);
         }
 
@@ -311,6 +314,40 @@ impl ListStore {
         fs::write(&tmp, content.as_bytes())?;
         fs::rename(&tmp, &path)?;
 
+        self.reload();
+        self.auto_generation.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Объединяет входящий автосписок с локальным, не удаляя локальные записи.
+    pub fn merge_auto(&self, incoming: &[String]) -> io::Result<bool> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.dir.join(AUTO_FILE);
+        let mut content = fs::read_to_string(&path).unwrap_or_default();
+        let mut existing: HashSet<String> = content
+            .lines()
+            .map(normalize_domain)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut added = false;
+        for item in incoming {
+            let normalized = normalize_domain(item);
+            if normalized.is_empty() || !existing.insert(normalized.clone()) {
+                continue;
+            }
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&normalized);
+            content.push('\n');
+            added = true;
+        }
+        if !added {
+            return Ok(false);
+        }
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, content.as_bytes())?;
+        fs::rename(&tmp, &path)?;
         self.reload();
         self.auto_generation.fetch_add(1, Ordering::Relaxed);
         Ok(true)
@@ -425,8 +462,8 @@ mod tests {
         assert!(store
             .snapshot()
             .is_vpn("sub.blocked.example", RoutingMode::Split));
-        assert!(store.append_auto("discord.com").unwrap());
-        assert!(store
+        assert!(!store.append_auto("discord.com").unwrap());
+        assert!(!store
             .snapshot()
             .is_vpn("cdn.discord.com", RoutingMode::Split));
     }
@@ -434,7 +471,7 @@ mod tests {
     #[test]
     fn dns_ip_cache_roundtrip() {
         let cache = DnsIpCache::new();
-        let ip = Ipv4Addr::new(104, 18, 2, 10);
+        let ip = Ipv4Addr::new(203, 0, 113, 10);
         cache.record("Example.COM.", &[ip, Ipv4Addr::LOCALHOST]);
         assert_eq!(cache.lookup(ip).as_deref(), Some("example.com"));
         assert_eq!(cache.lookup(Ipv4Addr::LOCALHOST), None);
