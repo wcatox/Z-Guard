@@ -1,0 +1,78 @@
+# Example Z-Guard deployment: one obfuscated tunnel node and one client runtime.
+#
+#   docker compose up -d zguard-server          # node
+#   docker compose --profile client up -d       # client (usually a different machine)
+#
+# Every address, port and credential comes from the environment or from the files
+# inside the named volumes — nothing secret belongs in this file. Put the values in
+# a sibling .env (git-ignored) or export them before running compose.
+#
+# First run of the client, importing a link from your node:
+#   docker compose run --rm zguard-client \
+#     --link 'zguard://...' --profile /etc/zguard/profile.json --lists-dir /etc/zguard
+# The panel password lands in /opt/zguard/panel-credentials.txt on the volume.
+
+name: zguard
+
+services:
+  zguard-server:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.server
+    image: zguard-server:local
+    restart: unless-stopped
+    # Tunnel device, nftables and route programming.
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "0"
+      net.ipv4.conf.all.forwarding: "1"
+    ports:
+      - "${ZGUARD_PANEL_PORT:-8080}:8080"
+      - "${ZGUARD_TUNNEL_PORT:-51820}:${ZGUARD_TUNNEL_PORT:-51820}/udp"
+    volumes:
+      - zguard-server-data:/opt/zguard
+    command:
+      - --listen
+      - 0.0.0.0:${ZGUARD_PANEL_PORT:-8080}
+      - --data
+      - /opt/zguard/panel.json
+      - --transport
+      - ${ZGUARD_TRANSPORT:-hybrid}
+      - --port
+      - ${ZGUARD_TUNNEL_PORT:-51820}
+
+  zguard-client:
+    profiles: ["client"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.client
+    image: zguard-client:local
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "0"
+    # Drop this for network_mode: host when the container must route a whole LAN.
+    # network_mode: host
+    volumes:
+      - zguard-client-conf:/etc/zguard
+    command:
+      - --profile
+      - /etc/zguard/profile.json
+      - --lists-dir
+      - /etc/zguard
+      - --mode
+      - ${ZGUARD_CLIENT_MODE:-split}
+
+volumes:
+  zguard-server-data:
+  zguard-client-conf:

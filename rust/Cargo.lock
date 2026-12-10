@@ -6269,6 +6269,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zguard-linux"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "gotatun",
+ "libc",
+ "tokio",
+ "zguard-core",
+ "zguard-proto",
+]
+
+[[package]]
 name = "zguard-proto"
 version = "0.2.0"
 dependencies = [

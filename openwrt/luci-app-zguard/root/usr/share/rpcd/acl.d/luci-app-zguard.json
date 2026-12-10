@@ -1,0 +1,46 @@
+{
+	"luci-zguard": {
+		"description": "LuCI: read and write the Z-Guard configuration, control the zguard service",
+		"read": {
+			"uci": [
+				"zguard"
+			],
+			"file": {
+				"/etc/zguard/*": [
+					"read"
+				]
+			},
+			"ubus": {
+				"service": [
+					"list"
+				],
+				"init": [
+					"status"
+				]
+			}
+		},
+		"write": {
+			"uci": [
+				"zguard"
+			],
+			"ubus": {
+				"uci": [
+					"apply",
+					"commit",
+					"reload_config"
+				],
+				"service": [
+					"set"
+				],
+				"init": [
+					"start",
+					"stop",
+					"restart",
+					"reload",
+					"enable",
+					"disable"
+				]
+			}
+		}
+	}
+}

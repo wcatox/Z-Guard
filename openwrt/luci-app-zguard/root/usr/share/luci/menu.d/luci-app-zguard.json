@@ -1,0 +1,16 @@
+{
+	"admin/vpn/zguard": {
+		"order": 90,
+		"title": "Z-Guard",
+		"leaf": true,
+		"action": {
+			"type": "view",
+			"path": "zguard/zguard"
+		},
+		"depends": {
+			"acl": [
+				"luci-zguard"
+			]
+		}
+	}
+}

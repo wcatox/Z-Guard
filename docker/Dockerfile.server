@@ -1,0 +1,40 @@
+# Z-Guard server: unified Rust tunnel node (gotatun + hybrid obfs + web panel).
+#
+#   docker build -f docker/Dockerfile.server -t zguard-server .
+#   docker run -d --name zguard-server --cap-add NET_ADMIN \
+#     --device /dev/net/tun:/dev/net/tun -v zguard-data:/opt/zguard zguard-server
+#
+# Build context must be the repository root.
+
+FROM rust:bookworm AS build
+WORKDIR /build
+
+COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/crates ./crates
+
+# Static-ish release build; the workspace keeps LTO on and strips symbols.
+RUN cargo build --release --locked -p zguard-server
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        nftables \
+        iproute2 \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /build/target/release/zguard-server /usr/local/bin/zguard-server
+
+# panel.json, secret.key and panel-credentials.txt live here (mount a volume).
+RUN mkdir -p /opt/zguard && chmod 700 /opt/zguard
+
+VOLUME ["/opt/zguard"]
+
+# 8080 web panel, 51820/udp tunnel.
+EXPOSE 8080
+EXPOSE 51820/udp
+
+ENTRYPOINT ["/usr/local/bin/zguard-server"]
+CMD ["--listen", "0.0.0.0:8080", "--data", "/opt/zguard/panel.json"]

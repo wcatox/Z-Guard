@@ -4,6 +4,7 @@ members = [
     "crates/zguard-proto",
     "crates/zguard-core",
     "crates/zguard-cli",
+    "crates/zguard-linux",
     "crates/zguard-dpi",
     "crates/zguard-windows",
     "crates/zguard-desktop",

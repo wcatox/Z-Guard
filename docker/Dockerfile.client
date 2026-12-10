@@ -1,0 +1,35 @@
+# Z-Guard client: Linux runtime (TUN, ip-route/nftables routing, local DNS proxy).
+#
+#   docker build -f docker/Dockerfile.client -t zguard-client .
+#   docker run -d --name zguard-client --cap-add NET_ADMIN \
+#     --device /dev/net/tun:/dev/net/tun -v zguard-conf:/etc/zguard zguard-client
+#
+# Build context must be the repository root.
+
+FROM rust:bookworm AS build
+WORKDIR /build
+
+COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/crates ./crates
+
+RUN cargo build --release --locked -p zguard-linux
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        nftables \
+        iproute2 \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# bin/zguard-client comes from the zguard-linux crate.
+COPY --from=build /build/target/release/zguard-client /usr/local/bin/zguard-client
+
+# profile.json plus the downloaded domain lists (mount a volume here).
+RUN mkdir -p /etc/zguard && chmod 700 /etc/zguard
+
+VOLUME ["/etc/zguard"]
+
+ENTRYPOINT ["/usr/local/bin/zguard-client"]
+CMD ["--profile", "/etc/zguard/profile.json", "--lists-dir", "/etc/zguard"]

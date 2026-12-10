@@ -1,4 +1,4 @@
-name: Build & Upload Server Binaries
+name: Build & Upload Release Binaries
 
 on:
   push:
@@ -22,10 +22,8 @@ jobs:
         include:
           - arch: amd64
             os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
           - arch: arm64
             os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
       - name: Resolve tag
@@ -47,16 +45,147 @@ jobs:
         working-directory: rust
         run: cargo build --release -p zguard-server
 
-      - name: Prepare artifact
-        run: |
-          cp rust/target/release/zguard-server "zguard-server-linux-${{ matrix.arch }}"
-          chmod +x "zguard-server-linux-${{ matrix.arch }}"
-
-      - name: Upload binary to Release
+      - name: Upload zguard-server to Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           FILE="zguard-server-linux-${{ matrix.arch }}"
+          cp rust/target/release/zguard-server "$FILE"
+          chmod +x "$FILE"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
           gh release upload "$TAG" "$FILE" --clobber
+
+  build-linux-client:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Resolve tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build zguard-client (${{ matrix.arch }})
+        working-directory: rust
+        run: cargo build --release -p zguard-linux
+
+      - name: Package .deb and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${TAG#v}"
+          BIN="zguard-client-linux-${{ matrix.arch }}"
+          cp rust/target/release/zguard-client "$BIN"
+          chmod +x "$BIN"
+          bash linux/build-deb.sh -v "$VER" -a "${{ matrix.arch }}" -b "$BIN" -o out-deb
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
+          gh release upload "$TAG" "$BIN" out-deb/*.deb --clobber
+
+  build-openwrt:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf
+
+      - name: Install zig and cargo-zigbuild
+        run: |
+          pip3 install --user ziglang cargo-zigbuild
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build static musl binaries for OpenWrt
+        working-directory: rust
+        run: |
+          mkdir -p ../openwrt-bins
+          for pair in \
+            "x86_64-unknown-linux-musl:x86_64" \
+            "aarch64-unknown-linux-musl:aarch64_cortex-a53" \
+            "armv7-unknown-linux-musleabihf:arm_cortex-a7_neon-vfpv4"; do
+            TARGET="${pair%%:*}"
+            ARCH="${pair##*:}"
+            cargo zigbuild --release -p zguard-linux --target "$TARGET"
+            cp "target/$TARGET/release/zguard-client" "../openwrt-bins/zguard-client-$ARCH"
+          done
+          cp ../openwrt-bins/zguard-client-aarch64_cortex-a53 ../openwrt-bins/zguard-client-aarch64_generic
+          cp ../openwrt-bins/zguard-client-arm_cortex-a7_neon-vfpv4 ../openwrt-bins/zguard-client-arm_cortex-a9
+
+      - name: Build MIPS musl binaries for OpenWrt (best-effort)
+        continue-on-error: true
+        working-directory: rust
+        run: |
+          rustup toolchain install nightly --profile minimal -c rust-src
+          for pair in \
+            "mipsel-unknown-linux-musl:mipsel_24kc" \
+            "mips-unknown-linux-musl:mips_24kc"; do
+            TARGET="${pair%%:*}"
+            ARCH="${pair##*:}"
+            cargo +nightly zigbuild --release -p zguard-linux -Z build-std=std,panic_abort --target "$TARGET"
+            cp "target/$TARGET/release/zguard-client" "../openwrt-bins/zguard-client-$ARCH"
+          done
+
+      - name: Package .ipk (OpenWrt 23.05 / 24.10)
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${TAG#v}"
+          mkdir -p out-openwrt
+          sh openwrt/build-ipk.sh -l -v "$VER" -o out-openwrt
+          for f in openwrt-bins/zguard-client-*; do
+            ARCH="${f##*zguard-client-}"
+            sh openwrt/build-ipk.sh -z -v "$VER" -a "$ARCH" -b "$f" -o out-openwrt
+          done
+
+      - name: Package .apk (OpenWrt 25.x / snapshot)
+        continue-on-error: true
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${TAG#v}"
+          docker run --rm -v "$PWD:/work" -w /work alpine:edge sh -c '
+            set -e
+            apk add --no-cache bash apk-tools >/dev/null
+            apk mkpkg --help >/dev/null 2>&1 || exit 1
+            bash openwrt/build-apk.sh "'"$VER"'" all - out-openwrt
+            for f in openwrt-bins/zguard-client-*; do
+              ARCH="${f##*zguard-client-}"
+              bash openwrt/build-apk.sh "'"$VER"'" "$ARCH" "$f" out-openwrt
+            done
+          '
+
+      - name: Upload OpenWrt .ipk and .apk packages to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
+          FILES=$(ls out-openwrt/*.ipk out-openwrt/*.apk 2>/dev/null || true)
+          [ -n "$FILES" ] && gh release upload "$TAG" $FILES --clobber

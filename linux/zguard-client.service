@@ -1,0 +1,20 @@
+[Unit]
+Description=Z-Guard Linux client (obfuscated tunnel, routing and local DNS proxy)
+Documentation=https://github.com/wcatox/Z-Guard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/zguard-client --profile /etc/zguard/profile.json --lists-dir /etc/zguard
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+LimitNOFILE=65535
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=zguard-client
+
+[Install]
+WantedBy=multi-user.target

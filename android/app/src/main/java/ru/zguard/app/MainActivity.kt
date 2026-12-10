@@ -2,6 +2,7 @@ package ru.zguard.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.UiModeManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -9,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
@@ -44,6 +46,7 @@ object ZColors {
     val ELEVATED = Color.parseColor("#1B1E24")
     val INPUT = Color.parseColor("#0E0F13")
     val LOG_BG = Color.parseColor("#090A0D")
+    val TEAL = Color.parseColor("#14B8A6")
     val GREEN = Color.parseColor("#1AAD68")
     val GREEN_DARK = Color.parseColor("#189259")
     val GREEN_BRIGHT = Color.parseColor("#00E676")
@@ -230,6 +233,36 @@ class MainActivity : AppCompatActivity() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
+    private fun isTvMode(): Boolean {
+        val um = getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
+        return um.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    }
+
+    private fun makeDpadFocusable(view: View): View {
+        view.isFocusable = true
+        view.isFocusableInTouchMode = true
+        view.onFocusChangeListener = View.OnFocusChangeListener { v, hasFocus ->
+            if (hasFocus) {
+                v.foreground = boxBg(Color.TRANSPARENT, ZColors.TEAL, 2, 12)
+                v.elevation = dp(6).toFloat()
+            } else {
+                v.foreground = null
+                v.elevation = 0f
+            }
+        }
+        return view
+    }
+
+    private fun linkHorizontalFocus(vararg views: View) {
+        for (i in views.indices) {
+            if (views[i].id == View.NO_ID) views[i].id = View.generateViewId()
+        }
+        for (i in views.indices) {
+            if (i > 0) views[i].nextFocusLeftId = views[i - 1].id
+            if (i < views.size - 1) views[i].nextFocusRightId = views[i + 1].id
+        }
+    }
+
     private fun boxBg(
         fill: Int,
         strokeColor: Int = ZColors.BORDER,
@@ -309,6 +342,7 @@ class MainActivity : AppCompatActivity() {
         isClickable = true
         isFocusable = true
         setOnClickListener { onClick() }
+        makeDpadFocusable(this)
     }
 
     private fun lpMatch(topDp: Int = 0, bottomDp: Int = 0): LinearLayout.LayoutParams =
@@ -397,6 +431,7 @@ class MainActivity : AppCompatActivity() {
                 isClickable = true
                 isFocusable = true
                 setOnClickListener { selectTab(idx) }
+                makeDpadFocusable(this)
             }
             val iv = ImageView(this).apply {
                 setImageResource(iconRes)
@@ -413,6 +448,7 @@ class MainActivity : AppCompatActivity() {
             navItems += Triple(btn, iv, tv)
             nav.addView(btn)
         }
+        linkHorizontalFocus(*navItems.map { it.first }.toTypedArray())
         return nav
     }
 
@@ -483,6 +519,7 @@ class MainActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
             setOnClickListener { onConnectToggle() }
+            makeDpadFocusable(this)
         }
         connectBtnIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_power)
@@ -532,6 +569,7 @@ class MainActivity : AppCompatActivity() {
         val trOpts = listOf("" to "Из профиля", "icmp_cgnat" to "ICMP CGNAT", "udp_wgobfs" to "UDP wgobfs")
         trOpts.forEach { (key, label) ->
             val b = TextView(this).apply {
+                id = View.generateViewId()
                 text = label
                 textSize = 12f
                 gravity = Gravity.CENTER
@@ -545,11 +583,14 @@ class MainActivity : AppCompatActivity() {
                         toast("Транспорт изменён — переподключитесь для применения")
                     }
                 }
+                makeDpadFocusable(this)
             }
             transportButtons += b
             trSegWrap.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
         trCard.addView(trSegWrap)
+        linkHorizontalFocus(*transportButtons.toTypedArray())
+        connectBtn.nextFocusDownId = transportButtons[0].id
         transportHint = TextView(this).apply {
             text = "Гибридный сервер Z-Guard принимает ICMP и UDP одновременно — можно переключать прямо в клиенте."
             textSize = 11.5f
@@ -576,6 +617,7 @@ class MainActivity : AppCompatActivity() {
         val saveBtn = actionButton("Сохранить профиль", true) { saveProfileFromInput() }
         btnRow.addView(pasteBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
         btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
+        linkHorizontalFocus(pasteBtn, saveBtn)
         profCard.addView(btnRow)
 
         col.addView(profCard)

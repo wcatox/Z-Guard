@@ -1,0 +1,401 @@
+//! `zguard-client`: the Linux client runtime.
+//!
+//! ```text
+//! sudo zguard-client --link 'zguard://...' --mode split
+//! sudo zguard-client --profile /etc/zguard/profile.json --mode full --router-nat
+//! ```
+
+use anyhow::Result;
+
+#[cfg(target_os = "linux")]
+mod routes;
+#[cfg(target_os = "linux")]
+mod tun;
+
+#[cfg(target_os = "linux")]
+mod client {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use anyhow::{anyhow, bail, Context, Result};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use gotatun::device::{Device, DeviceBuilder, Peer};
+    use gotatun::x25519::{PublicKey, StaticSecret};
+    use tokio::sync::watch;
+    use tokio::time::timeout;
+
+    use zguard_core::sync::CloudSync;
+    use zguard_core::{
+        is_unsafe_ip, DnsConfig, DnsMetrics, DnsProxy, ListStore, LogBuffer, ObfsTransportFactory,
+        RouteSink, RoutingMode, TransportMode,
+    };
+    use zguard_proto::{Profile, Transport};
+
+    use crate::routes::{self, LinuxRouteSink};
+    use crate::tun;
+
+    type ClientDevice = Device<(ObfsTransportFactory, tun::ClientTunTx, tun::ClientTunRx)>;
+
+    pub struct Args {
+        profile: PathBuf,
+        link: Option<String>,
+        mode: Option<String>,
+        transport: Option<String>,
+        ifname: String,
+        dns_listen: SocketAddr,
+        lists_dir: PathBuf,
+        router_nat: bool,
+    }
+
+    pub fn main() -> Result<()> {
+        let args = Args::parse()?;
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(run(args))
+    }
+
+    async fn run(args: Args) -> Result<()> {
+        let logs = Arc::new(LogBuffer::new(500));
+        let profile = load_profile(&args)?;
+        let mode = select_transport(&args, &profile)?;
+        let routing = select_routing(&args, &profile)?;
+        let lists = Arc::new(ListStore::new(args.lists_dir.clone()).context("list store")?);
+
+        let client_ip = profile
+            .wg
+            .address
+            .split('/')
+            .next()
+            .and_then(|value| value.parse::<Ipv4Addr>().ok())
+            .unwrap_or(Ipv4Addr::new(10, 66, 66, 2));
+        let server_ip = profile
+            .wg
+            .server_ip
+            .parse::<Ipv4Addr>()
+            .unwrap_or(Ipv4Addr::new(10, 66, 66, 1));
+        let subnet = Ipv4Addr::from(u32::from(client_ip) & 0xffff_ff00);
+        let peer_ip = resolve_ipv4(&profile.endpoint, profile.port).await?;
+        let endpoint = SocketAddr::from((peer_ip, profile.port));
+
+        println!(
+            "{}: {client_ip} -> {endpoint} via {mode:?}, {routing:?} on {}",
+            profile.name, args.ifname
+        );
+
+        let (tun_tx, tun_rx) =
+            tun::open_tun(&args.ifname, &format!("{client_ip}/24"), profile.wg.mtu)?;
+        let routes = Arc::new(LinuxRouteSink::new(args.ifname.clone(), logs.clone()));
+        let dyn_routes: Arc<dyn RouteSink> = routes.clone();
+
+        // The VPS has to stay reachable through the physical gateway, otherwise
+        // the tunnel routes would swallow its own datagrams.
+        if let Err(error) = routes::add_bypass_route(peer_ip) {
+            println!("warning: no VPS bypass route: {error:#}");
+        }
+        routes.add(server_ip, 32, "vpn-server");
+        routes.add(subnet, 24, "zguard-subnet");
+        if routing == RoutingMode::Full {
+            routes::add_full_routes(&args.ifname).context("full-tunnel routes")?;
+        }
+        if args.router_nat {
+            routes::setup_nat(&args.ifname).context("nftables masquerade")?;
+        }
+
+        let device = match build_device(&profile, mode, endpoint, tun_tx, tun_rx).await {
+            Ok(device) => device,
+            Err(error) => {
+                cleanup(&args, &routes, routing, peer_ip);
+                return Err(error);
+            }
+        };
+
+        let server_pub = PublicKey::from(decode_key(&profile.wg.server_pub)?);
+        if let Err(error) = handshake(&device, &server_pub).await {
+            device.stop().await;
+            cleanup(&args, &routes, routing, peer_ip);
+            return Err(error);
+        }
+        println!("handshake ok ({client_ip} -> {server_ip})");
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut dns_task = None;
+        if routing == RoutingMode::Split {
+            let proxy = Arc::new(build_dns_proxy(
+                &profile, lists.clone(), peer_ip, dyn_routes, &logs,
+            )?);
+            let serve = proxy.clone();
+            let rx = stop_rx.clone();
+            let listen = args.dns_listen;
+            dns_task = Some(tokio::spawn(async move {
+                let udp = serve.clone().serve_udp(listen, rx.clone());
+                let tcp = serve.serve_tcp(listen, rx);
+                tokio::select! {
+                    result = udp => result,
+                    result = tcp => result,
+                }
+            }));
+            println!("dns proxy listening on {listen}");
+        }
+
+        if !profile.routing.lists_url.trim().is_empty() {
+            let sync = Arc::new(CloudSync::new(
+                profile.routing.lists_url.clone(),
+                args.lists_dir.clone(),
+                lists,
+                logs.clone(),
+            ));
+            tokio::spawn(async move { sync.run(stop_rx).await });
+        }
+
+        let signal = wait_for_signal().await?;
+        println!("{signal}: shutting down");
+        let _ = stop_tx.send(true);
+        if let Some(task) = dns_task {
+            let _ = timeout(Duration::from_secs(2), task).await;
+        }
+        device.stop().await;
+        cleanup(&args, &routes, routing, peer_ip);
+        Ok(())
+    }
+
+    fn load_profile(args: &Args) -> Result<Profile> {
+        if let Some(link) = &args.link {
+            let profile = Profile::decode_link(link).map_err(|error| anyhow!("--link: {error}"))?;
+            if let Some(parent) = args.profile.parent().filter(|path| !path.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
+            }
+            profile
+                .save(&args.profile)
+                .map_err(|error| anyhow!("save {}: {error}", args.profile.display()))?;
+            println!("saved {}", args.profile.display());
+            Ok(profile)
+        } else {
+            Profile::load(&args.profile)
+                .map_err(|error| anyhow!("load {}: {error}", args.profile.display()))
+        }
+    }
+
+    fn select_transport(args: &Args, profile: &Profile) -> Result<TransportMode> {
+        match args.transport.as_deref() {
+            Some("udp_wgobfs") => Ok(TransportMode::UdpWgobfs),
+            Some("icmp_cgnat") => Ok(TransportMode::IcmpCgnat),
+            Some(other) => bail!("unknown transport {other:?} (use udp_wgobfs or icmp_cgnat)"),
+            None => match profile.transport_kind() {
+                Transport::UdpWgobfs => Ok(TransportMode::UdpWgobfs),
+                Transport::IcmpCgnat => Ok(TransportMode::IcmpCgnat),
+            },
+        }
+    }
+
+    fn select_routing(args: &Args, profile: &Profile) -> Result<RoutingMode> {
+        match args.mode.as_deref() {
+            Some("full") => Ok(RoutingMode::Full),
+            Some("split") => Ok(RoutingMode::Split),
+            Some(other) => bail!("unknown mode {other:?} (use split or full)"),
+            None => Ok(RoutingMode::from_config(&profile.routing.mode)),
+        }
+    }
+
+    /// Split routing: local DNS proxy that answers VPN domains through the
+    /// tunnel and injects the resolved `/32` routes.
+    fn build_dns_proxy(
+        profile: &Profile,
+        lists: Arc<ListStore>,
+        vps_ip: Ipv4Addr,
+        routes: Arc<dyn RouteSink>,
+        logs: &Arc<LogBuffer>,
+    ) -> Result<DnsProxy> {
+        let vpn_dns_ip = profile.routing.vpn_dns.trim().parse::<Ipv4Addr>().ok();
+        let vpn_dns = SocketAddr::from((vpn_dns_ip.unwrap_or(Ipv4Addr::new(1, 1, 1, 1)), 53));
+        if let Some(ip) = vpn_dns_ip {
+            if !is_unsafe_ip(vps_ip, ip) {
+                routes.add_route(ip, 32, "vpn-dns");
+            }
+        }
+
+        let mut config = DnsConfig::new(vpn_dns, system_dns(), vps_ip);
+        config.routing_mode = RoutingMode::Split;
+        DnsProxy::new(
+            config,
+            lists,
+            routes,
+            logs.clone(),
+            Arc::new(DnsMetrics::default()),
+        )
+    }
+
+    /// First non-loopback IPv4 nameserver from `resolv.conf`, falling back to
+    /// the same public resolver the core DNS proxy uses.
+    fn system_dns() -> SocketAddr {
+        let fallback: SocketAddr = "77.88.8.8:53".parse().expect("static socket addr");
+        let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") else {
+            return fallback;
+        };
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            if fields.next() != Some("nameserver") {
+                continue;
+            }
+            let Some(IpAddr::V4(ip)) = fields.next().and_then(|value| value.parse().ok()) else {
+                continue;
+            };
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                return SocketAddr::from((ip, 53));
+            }
+        }
+        fallback
+    }
+
+    async fn build_device(
+        profile: &Profile,
+        mode: TransportMode,
+        endpoint: SocketAddr,
+        tun_tx: tun::ClientTunTx,
+        tun_rx: tun::ClientTunRx,
+    ) -> Result<ClientDevice> {
+        let client_secret = StaticSecret::from(decode_key(&profile.wg.client_priv)?);
+        let server_pub = PublicKey::from(decode_key(&profile.wg.server_pub)?);
+        let mut peer = Peer::new(server_pub)
+            .with_endpoint(endpoint)
+            .with_allowed_ip("0.0.0.0/0".parse().context("parse AllowedIPs")?);
+        peer.keepalive = Some(profile.wg.keepalive.max(1));
+
+        let factory = ObfsTransportFactory::new(mode, profile.secret.clone(), endpoint)?;
+        DeviceBuilder::new()
+            .with_udp(factory)
+            .with_private_key(client_secret)
+            .with_peer(peer)
+            .with_ip_pair(tun_tx, tun_rx)
+            .build()
+            .await
+            .context("build WireGuard device")
+    }
+
+    async fn handshake(device: &ClientDevice, server_pub: &PublicKey) -> Result<()> {
+        timeout(Duration::from_secs(15), device.force_handshake(server_pub))
+            .await
+            .map_err(|_| anyhow!("WireGuard handshake timeout (check secret/transport/VPS)"))?
+            .context("WireGuard handshake")?;
+        Ok(())
+    }
+
+    fn decode_key(value: &str) -> Result<[u8; 32]> {
+        let bytes = STANDARD
+            .decode(value.trim())
+            .context("base64 WireGuard key")?;
+        bytes
+            .try_into()
+            .map_err(|_| anyhow!("WireGuard key must be 32 bytes"))
+    }
+
+    async fn resolve_ipv4(host: &str, port: u16) -> Result<Ipv4Addr> {
+        if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            return Ok(ip);
+        }
+        let mut resolved = tokio::net::lookup_host((host, port))
+            .await
+            .with_context(|| format!("resolve {host}:{port}"))?;
+        resolved
+            .find_map(|addr| match addr.ip() {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            })
+            .ok_or_else(|| anyhow!("no IPv4 address for {host}"))
+    }
+
+    async fn wait_for_signal() -> Result<&'static str> {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut interrupt = signal(SignalKind::interrupt()).context("listen for SIGINT")?;
+        let mut terminate = signal(SignalKind::terminate()).context("listen for SIGTERM")?;
+        tokio::select! {
+            _ = interrupt.recv() => Ok("SIGINT"),
+            _ = terminate.recv() => Ok("SIGTERM"),
+        }
+    }
+
+    fn cleanup(args: &Args, routes: &LinuxRouteSink, routing: RoutingMode, endpoint_ip: Ipv4Addr) {
+        routes.cleanup();
+        if routing == RoutingMode::Full {
+            routes::remove_full_routes(&args.ifname);
+        }
+        let _ = routes::remove_bypass_route(endpoint_ip);
+        if args.router_nat {
+            routes::teardown_nat();
+        }
+    }
+
+    impl Args {
+        fn parse() -> Result<Self> {
+            let mut args = Args {
+                profile: PathBuf::from("/etc/zguard/profile.json"),
+                link: None,
+                mode: None,
+                transport: None,
+                ifname: "zg0".to_string(),
+                dns_listen: "127.0.0.1:5353".parse().expect("static socket addr"),
+                lists_dir: PathBuf::from("/etc/zguard"),
+                router_nat: false,
+            };
+
+            let mut iterator = std::env::args().skip(1);
+            while let Some(arg) = iterator.next() {
+                match arg.as_str() {
+                    "--profile" => {
+                        args.profile = PathBuf::from(value(&mut iterator, "--profile")?)
+                    }
+                    "--link" => args.link = Some(value(&mut iterator, "--link")?),
+                    "--mode" => args.mode = Some(value(&mut iterator, "--mode")?),
+                    "--transport" => {
+                        args.transport = Some(value(&mut iterator, "--transport")?);
+                    }
+                    "--ifname" => args.ifname = value(&mut iterator, "--ifname")?,
+                    "--dns-listen" => {
+                        args.dns_listen = value(&mut iterator, "--dns-listen")?
+                            .parse()
+                            .context("--dns-listen expects ip:port")?;
+                    }
+                    "--lists-dir" => {
+                        args.lists_dir = PathBuf::from(value(&mut iterator, "--lists-dir")?)
+                    }
+                    "--router-nat" => args.router_nat = true,
+                    "--help" | "-h" => {
+                        println!(
+                            "zguard-client [--profile <path> | --link <zguard://...>] \
+                             [--mode split|full] [--transport icmp_cgnat|udp_wgobfs] \
+                             [--ifname zg0] [--dns-listen 127.0.0.1:5353] \
+                             [--lists-dir /etc/zguard] [--router-nat]"
+                        );
+                        std::process::exit(0);
+                    }
+                    other => bail!("unknown argument {other:?}"),
+                }
+            }
+
+            if args.ifname.is_empty() || args.ifname.len() > 15 {
+                bail!("--ifname must be 1..=15 characters");
+            }
+            Ok(args)
+        }
+    }
+
+    fn value(iterator: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
+        iterator
+            .next()
+            .ok_or_else(|| anyhow!("{flag} requires a value"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> Result<()> {
+    client::main()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> Result<()> {
+    anyhow::bail!("zguard-client only runs on Linux")
+}
