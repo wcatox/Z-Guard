@@ -1,0 +1,28 @@
+[package]
+name = "zguard-server"
+description = "Unified Z-Guard Rust server: gotatun WireGuard + hybrid ICMP/UDP wgobfs + web panel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "zguard-server"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+gotatun.workspace = true
+hex.workspace = true
+hmac.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+tokio = { workspace = true, features = ["fs", "process", "signal"] }
+zguard-core = { path = "../zguard-core" }
+zguard-dpi = { path = "../zguard-dpi" }
+zguard-proto = { path = "../zguard-proto" }

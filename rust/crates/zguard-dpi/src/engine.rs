@@ -1,0 +1,1361 @@
+//! Blocking WinDivert engine for Stream A with live strategy execution and autohostlist learning.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{c_void, CString};
+use std::fmt;
+use std::io;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Context, Result};
+use windivert_sys::address::WINDIVERT_ADDRESS;
+use windivert_sys::{
+    WinDivertClose, WinDivertFlags, WinDivertLayer, WinDivertOpen, WinDivertRecv, WinDivertSend,
+    WinDivertShutdown, WinDivertShutdownMode,
+};
+use windows::Win32::Foundation::HANDLE;
+
+use zguard_core::lists::{is_cis_tld, normalize_domain, ListStore};
+use zguard_core::{is_unsafe_ip, DnsIpCache, LogBuffer, RouteSink};
+
+use crate::assets;
+use crate::checksum::fix_ipv4_checksums;
+use crate::strategy::{AutoLearnConfig, DpiStrategy, SplitOrder, SplitPos, TcpRule, UdpFakeKind};
+use crate::tls::ClientHello;
+
+const WINDIVERT_SYS: &[u8] = include_bytes!("../../../assets/windivert/WinDivert64.sys");
+const MAX_PACKET: usize = 65_575;
+const TLS_PORT: u16 = 443;
+
+pub type RawFailHook = Arc<dyn Fn(u16, Ipv4Addr, u16, &str) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct DpiConfig {
+    pub wg_if_index: u32,
+    pub vps_ip: Ipv4Addr,
+    pub lists_dir: PathBuf,
+    pub strategy_text: String,
+    pub list_store: Option<Arc<ListStore>>,
+    pub routes: Option<Arc<dyn RouteSink>>,
+    pub ip_cache: Option<Arc<DnsIpCache>>,
+    pub on_raw_fail: Option<RawFailHook>,
+}
+
+impl Default for DpiConfig {
+    fn default() -> Self {
+        Self {
+            wg_if_index: 65_535,
+            vps_ip: Ipv4Addr::UNSPECIFIED,
+            lists_dir: PathBuf::new(),
+            strategy_text: String::new(),
+            list_store: None,
+            routes: None,
+            ip_cache: None,
+            on_raw_fail: None,
+        }
+    }
+}
+
+impl fmt::Debug for DpiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DpiConfig")
+            .field("wg_if_index", &self.wg_if_index)
+            .field("vps_ip", &self.vps_ip)
+            .field("lists_dir", &self.lists_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Divert {
+    handle: HANDLE,
+}
+
+unsafe impl Send for Divert {}
+unsafe impl Sync for Divert {}
+
+impl Divert {
+    fn open(filter: &str) -> Result<Self> {
+        let filter = CString::new(filter).context("WinDivert filter contains NUL")?;
+        let handle = unsafe {
+            WinDivertOpen(
+                filter.as_ptr(),
+                WinDivertLayer::Network,
+                0,
+                WinDivertFlags::new(),
+            )
+        };
+        if handle.is_invalid() {
+            return Err(anyhow!(
+                "WinDivert open failed (administrator required?): {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { handle })
+    }
+
+    fn recv(&self, buffer: &mut [u8]) -> io::Result<(u32, WINDIVERT_ADDRESS)> {
+        let mut length = 0u32;
+        let mut address = WINDIVERT_ADDRESS::default();
+        let result = unsafe {
+            WinDivertRecv(
+                self.handle,
+                buffer.as_mut_ptr() as *mut c_void,
+                buffer.len() as u32,
+                &mut length,
+                &mut address,
+            )
+        };
+        if !result.as_bool() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((length, address))
+    }
+
+    fn send(&self, data: &[u8], address: &WINDIVERT_ADDRESS) -> io::Result<()> {
+        let mut sent = 0u32;
+        let result = unsafe {
+            WinDivertSend(
+                self.handle,
+                data.as_ptr() as *const c_void,
+                data.len() as u32,
+                &mut sent,
+                address,
+            )
+        };
+        if !result.as_bool() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        unsafe { WinDivertShutdown(self.handle, WinDivertShutdownMode::Both) };
+    }
+}
+
+impl Drop for Divert {
+    fn drop(&mut self) {
+        unsafe { WinDivertClose(self.handle) };
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FlowKey {
+    local_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FlowTarget {
+    Domain(String),
+    RawIp,
+}
+
+struct PendingFlow {
+    target: FlowTarget,
+    started: Instant,
+    syn_seq: Option<u32>,
+    hello_seq: Option<u32>,
+}
+
+struct ActiveFlow {
+    target: FlowTarget,
+    started: Instant,
+    last_seen: Instant,
+    last_outbound_seq: u32,
+    last_outbound_len: usize,
+    retransmit_count: u8,
+    last_retransmit: Option<Instant>,
+}
+
+struct HelloFrag {
+    buf: Vec<u8>,
+    base_seq: u32,
+    updated: Instant,
+}
+
+struct UdpFlowState {
+    out_packets: u32,
+    stun_count: u8,
+    first_stun: Option<Instant>,
+    last_inbound: Option<Instant>,
+    last_seen: Instant,
+    reported: bool,
+}
+
+struct AutoLearnState {
+    pending: HashMap<FlowKey, PendingFlow>,
+    active: HashMap<FlowKey, ActiveFlow>,
+    failures: HashMap<String, Vec<Instant>>,
+}
+
+struct AutoLearn {
+    cfg: AutoLearnConfig,
+    vps_ip: Ipv4Addr,
+    lists: Arc<ListStore>,
+    routes: Option<Arc<dyn RouteSink>>,
+    ip_cache: Option<Arc<DnsIpCache>>,
+    on_raw_fail: Option<RawFailHook>,
+    logs: Arc<LogBuffer>,
+    state: Mutex<AutoLearnState>,
+}
+
+fn learn_domain_name(domain: &str) -> String {
+    let d = normalize_domain(domain);
+    if d == "discord.media" || d.ends_with(".discord.media") {
+        return "discord.media".to_string();
+    }
+    if d == "discord.gg" || d.ends_with(".discord.gg") {
+        return "discord.gg".to_string();
+    }
+    d
+}
+
+impl AutoLearn {
+    fn new(
+        cfg: AutoLearnConfig,
+        vps_ip: Ipv4Addr,
+        lists: Arc<ListStore>,
+        routes: Option<Arc<dyn RouteSink>>,
+        ip_cache: Option<Arc<DnsIpCache>>,
+        on_raw_fail: Option<RawFailHook>,
+        logs: Arc<LogBuffer>,
+    ) -> Self {
+        Self {
+            cfg,
+            vps_ip,
+            lists,
+            routes,
+            ip_cache,
+            on_raw_fail,
+            logs,
+            state: Mutex::new(AutoLearnState {
+                pending: HashMap::new(),
+                active: HashMap::new(),
+                failures: HashMap::new(),
+            }),
+        }
+    }
+
+    fn is_eligible(&self, domain: &str) -> bool {
+        let domain = learn_domain_name(domain);
+        if !self.cfg.enabled || domain.is_empty() || is_cis_tld(&domain) {
+            return false;
+        }
+        let snap = self.lists.snapshot();
+        !snap.vpn.matches(&domain) && !snap.auto.matches(&domain)
+    }
+
+    fn resolve_target(&self, remote_ip: Ipv4Addr) -> Option<FlowTarget> {
+        if is_unsafe_ip(self.vps_ip, remote_ip) {
+            return None;
+        }
+        if let Some(domain) = self.ip_cache.as_ref().and_then(|c| c.lookup(remote_ip)) {
+            let domain = learn_domain_name(&domain);
+            if !self.is_eligible(&domain) {
+                return None;
+            }
+            return Some(FlowTarget::Domain(domain));
+        }
+        if self.lists.snapshot().has_auto_ip(remote_ip) {
+            return None;
+        }
+        Some(FlowTarget::RawIp)
+    }
+
+    fn on_syn(&self, key: FlowKey, seq: u32) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let Some(target) = self.resolve_target(key.remote_ip) else {
+            return;
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = st.pending.get(&key) {
+            if prev.syn_seq == Some(seq) {
+                if prev.started.elapsed() >= Duration::from_millis(250) {
+                    let target = prev.target.clone();
+                    st.pending.remove(&key);
+                    drop(st);
+                    self.record_target_failure(target, key, "SYN retransmit");
+                }
+                return;
+            }
+        }
+        if st.pending.len() > 2048 {
+            st.pending.clear();
+        }
+        st.pending.insert(
+            key,
+            PendingFlow {
+                target,
+                started: Instant::now(),
+                syn_seq: Some(seq),
+                hello_seq: None,
+            },
+        );
+    }
+
+    fn on_client_hello(&self, key: FlowKey, domain: &str, seq: u32) {
+        let domain = learn_domain_name(domain);
+        if !self.is_eligible(&domain) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending.remove(&key);
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = st.pending.get_mut(&key) {
+            if prev.hello_seq == Some(seq) {
+                if prev.started.elapsed() >= Duration::from_millis(250) {
+                    st.pending.remove(&key);
+                    drop(st);
+                    self.record_failure(&domain, key.remote_ip, "TLS retransmit");
+                }
+                return;
+            }
+            prev.target = FlowTarget::Domain(domain);
+            prev.hello_seq = Some(seq);
+            prev.started = Instant::now();
+            return;
+        }
+        if st.pending.len() > 2048 {
+            st.pending.clear();
+        }
+        st.pending.insert(
+            key,
+            PendingFlow {
+                target: FlowTarget::Domain(domain),
+                started: Instant::now(),
+                syn_seq: None,
+                hello_seq: Some(seq),
+            },
+        );
+    }
+
+    fn on_tls_retransmit(&self, key: FlowKey, seq: u32) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(prev) = st.pending.get(&key) else {
+            return;
+        };
+        if prev.hello_seq == Some(seq) && prev.started.elapsed() >= Duration::from_millis(250) {
+            let target = prev.target.clone();
+            drop(st);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending.remove(&key);
+            drop(st);
+            self.record_target_failure(target, key, "TLS retransmit");
+        }
+    }
+
+    fn on_non_tls_payload(&self, key: FlowKey, seq: u32) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = st.pending.get(&key) {
+            if prev.hello_seq == Some(seq) {
+                if prev.started.elapsed() >= Duration::from_millis(250) {
+                    let target = prev.target.clone();
+                    st.pending.remove(&key);
+                    drop(st);
+                    self.record_target_failure(target, key, "retransmit");
+                }
+                return;
+            }
+        }
+        if let Some(target) = self.resolve_target(key.remote_ip) {
+            if st.pending.len() > 2048 {
+                st.pending.clear();
+            }
+            st.pending.insert(
+                key,
+                PendingFlow {
+                    target,
+                    started: Instant::now(),
+                    syn_seq: None,
+                    hello_seq: Some(seq),
+                },
+            );
+        }
+    }
+
+    fn on_established_and_track(&self, key: FlowKey, seq: u32, payload_len: usize, is_close: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pending_target = st.pending.remove(&key).map(|p| p.target);
+        if is_close {
+            st.active.remove(&key);
+            return;
+        }
+        if let Some(flow) = st.active.get_mut(&key) {
+            let now = Instant::now();
+            if seq == flow.last_outbound_seq
+                && payload_len == flow.last_outbound_len
+                && payload_len >= 64
+            {
+                if flow.last_seen.elapsed() >= Duration::from_millis(250)
+                    && flow
+                        .last_retransmit
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                {
+                    flow.retransmit_count = flow.retransmit_count.saturating_add(1);
+                    flow.last_retransmit = Some(now);
+                    if flow.retransmit_count >= 2 {
+                        let target = flow.target.clone();
+                        st.active.remove(&key);
+                        drop(st);
+                        self.record_target_failure(target, key, "обрыв передачи данных");
+                    }
+                }
+            } else if seq != flow.last_outbound_seq {
+                flow.last_outbound_seq = seq;
+                flow.last_outbound_len = payload_len;
+                flow.retransmit_count = 0;
+                flow.last_retransmit = None;
+                flow.last_seen = now;
+            }
+            return;
+        }
+        if let Some(target) = pending_target.or_else(|| self.resolve_target(key.remote_ip)) {
+            if st.active.len() > 2048 {
+                st.active.clear();
+            }
+            let now = Instant::now();
+            st.active.insert(
+                key,
+                ActiveFlow {
+                    target,
+                    started: now,
+                    last_seen: now,
+                    last_outbound_seq: seq,
+                    last_outbound_len: payload_len,
+                    retransmit_count: 0,
+                    last_retransmit: None,
+                },
+            );
+        }
+    }
+
+    fn on_close(&self, key: FlowKey) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending.remove(&key);
+        st.active.remove(&key);
+    }
+
+    fn on_inbound_rst(&self, key: FlowKey) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let found = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = st
+                .pending
+                .remove(&key)
+                .filter(|f| f.started.elapsed() <= Duration::from_secs(10))
+            {
+                Some(pending.target)
+            } else if let Some(active) = st.active.remove(&key) {
+                let ok = active.last_seen.elapsed() <= Duration::from_secs(4)
+                    && (active.started.elapsed() <= Duration::from_secs(12)
+                        || active.retransmit_count >= 1);
+                ok.then_some(active.target)
+            } else {
+                None
+            }
+        };
+        if let Some(target) = found {
+            self.record_target_failure(target, key, "TCP RST");
+        }
+    }
+
+    fn on_udp_stun_fail(&self, key: FlowKey) {
+        if !self.cfg.enabled {
+            return;
+        }
+        if let Some(target) = self.resolve_target(key.remote_ip) {
+            self.record_target_failure(target, key, "UDP/STUN таймаут");
+        }
+    }
+
+    fn sweep_stalls(&self) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let stall_dur = Duration::from_secs(self.cfg.stall_timeout_secs.max(2));
+        let mut stalled = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<FlowKey> = st
+                .pending
+                .iter()
+                .filter_map(|(k, v)| (v.started.elapsed() >= stall_dur).then_some(*k))
+                .collect();
+            for k in keys {
+                if let Some(v) = st.pending.remove(&k) {
+                    stalled.push((v.target, k));
+                }
+            }
+            st.active
+                .retain(|_, flow| flow.last_seen.elapsed() <= Duration::from_secs(120));
+        }
+        for (target, key) in stalled {
+            self.record_target_failure(target, key, "таймаут соединения");
+        }
+    }
+
+    fn record_target_failure(&self, target: FlowTarget, key: FlowKey, reason: &str) {
+        match target {
+            FlowTarget::Domain(domain) => self.record_failure(&domain, key.remote_ip, reason),
+            FlowTarget::RawIp => self.record_raw_ip(key, reason),
+        }
+    }
+
+    fn record_failure(&self, domain: &str, remote_ip: Ipv4Addr, reason: &str) {
+        let domain = learn_domain_name(domain);
+        let domain = domain.as_str();
+        if !self.is_eligible(domain) {
+            return;
+        }
+        let window = Duration::from_secs(self.cfg.fail_time_secs.max(10));
+        let threshold = self.cfg.fail_threshold.max(1) as usize;
+        let now = Instant::now();
+        let reached = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let list = st.failures.entry(domain.to_string()).or_default();
+            list.retain(|t| now.saturating_duration_since(*t) <= window);
+            list.push(now);
+            let hit = list.len() >= threshold;
+            if hit {
+                st.failures.remove(domain);
+            }
+            hit
+        };
+        if !reached {
+            return;
+        }
+        if self.lists.append_auto(domain).unwrap_or(false) {
+            self.logs.log(format!(
+                "[AUTO] +{domain} ({reason}) → autohostlist.txt (WireGuard)"
+            ));
+        }
+        if let Some(routes) = &self.routes {
+            if !is_unsafe_ip(self.vps_ip, remote_ip) {
+                routes.add_route(remote_ip, 32, &format!("auto:{domain}"));
+            }
+        }
+    }
+
+    fn record_raw_ip(&self, flow: FlowKey, reason: &str) {
+        if !self.cfg.enabled
+            || is_unsafe_ip(self.vps_ip, flow.remote_ip)
+            || self.lists.snapshot().has_auto_ip(flow.remote_ip)
+        {
+            return;
+        }
+        let key = format!("ip:{}", flow.remote_ip);
+        let window = Duration::from_secs(self.cfg.fail_time_secs.max(10));
+        let threshold = self.cfg.fail_threshold.max(1) as usize;
+        let now = Instant::now();
+        let reached = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let list = st.failures.entry(key.clone()).or_default();
+            list.retain(|t| now.saturating_duration_since(*t) <= window);
+            list.push(now);
+            let hit = list.len() >= threshold;
+            if hit {
+                st.failures.remove(&key);
+            }
+            hit
+        };
+        if !reached {
+            return;
+        }
+        if self.lists.append_auto_ip(flow.remote_ip).unwrap_or(false) {
+            self.logs.log(format!(
+                "[AUTO] +{} ({reason}) → autohostlist.txt (WireGuard)",
+                flow.remote_ip
+            ));
+        }
+        if let Some(routes) = &self.routes {
+            routes.add_route(flow.remote_ip, 32, "auto-ip");
+        }
+        if let Some(hook) = &self.on_raw_fail {
+            hook(flow.local_port, flow.remote_ip, flow.remote_port, reason);
+        }
+    }
+}
+
+pub struct DpiEngine {
+    divert: Arc<Divert>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    monitor: Option<JoinHandle<()>>,
+}
+
+struct WorkerCtx {
+    divert: Arc<Divert>,
+    strategy: DpiStrategy,
+    list_store: Arc<ListStore>,
+    ip_cache: Option<Arc<DnsIpCache>>,
+    auto: Arc<AutoLearn>,
+    logs: Arc<LogBuffer>,
+    seen: HashSet<String>,
+    hello_frags: HashMap<FlowKey, HelloFrag>,
+    udp_flows: HashMap<FlowKey, UdpFlowState>,
+}
+
+impl DpiEngine {
+    pub fn start(config: DpiConfig, logs: Arc<LogBuffer>) -> Result<Self> {
+        ensure_driver().context("install WinDivert driver file")?;
+        let strategy = if config.strategy_text.trim().is_empty() {
+            DpiStrategy::default()
+        } else {
+            DpiStrategy::parse(&config.strategy_text).map_err(|e| anyhow!("DPI config: {e}"))?
+        };
+        for w in &strategy.warnings {
+            logs.log(format!("[DPI] {w}"));
+        }
+        let list_store = match config.list_store.clone() {
+            Some(store) => store,
+            None => Arc::new(ListStore::new(&config.lists_dir)?),
+        };
+        let snap = list_store.snapshot();
+        let filter = build_filter(&config, &strategy);
+        logs.log(format!("[DPI] WinDivert filter: {filter}"));
+        logs.log(format!("[DPI] стратегия: {}", strategy.summary()));
+        logs.log(format!(
+            "[DPI] списки: direct={} vpn={} auto={}",
+            snap.direct.len(),
+            snap.vpn.len(),
+            snap.auto.len()
+        ));
+
+        let auto = Arc::new(AutoLearn::new(
+            strategy.autohostlist.clone(),
+            config.vps_ip,
+            list_store.clone(),
+            config.routes.clone(),
+            config.ip_cache.clone(),
+            config.on_raw_fail.clone(),
+            logs.clone(),
+        ));
+        let divert = Arc::new(Divert::open(&filter)?);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut ctx = WorkerCtx {
+            divert: divert.clone(),
+            strategy,
+            list_store,
+            ip_cache: config.ip_cache.clone(),
+            auto: auto.clone(),
+            logs: logs.clone(),
+            seen: HashSet::new(),
+            hello_frags: HashMap::new(),
+            udp_flows: HashMap::new(),
+        };
+
+        let worker_stop = stop.clone();
+        let worker = std::thread::Builder::new()
+            .name("zguard-dpi".to_string())
+            .spawn(move || {
+                let mut buffer = vec![0u8; MAX_PACKET];
+                while !worker_stop.load(Ordering::Relaxed) {
+                    match ctx.divert.recv(&mut buffer) {
+                        Ok((length, address)) => {
+                            if let Err(error) =
+                                handle_packet(&mut ctx, &buffer[..length as usize], &address)
+                            {
+                                ctx.logs.log(format!("[DPI] packet error: {error:#}"));
+                            }
+                        }
+                        Err(error) => {
+                            if !worker_stop.load(Ordering::Relaxed) {
+                                ctx.logs.log(format!("[DPI] recv stopped: {error}"));
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("spawn DPI thread")?;
+
+        let mon_stop = stop.clone();
+        let monitor = std::thread::Builder::new()
+            .name("zguard-dpi-auto".to_string())
+            .spawn(move || {
+                while !mon_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if !mon_stop.load(Ordering::Relaxed) {
+                        auto.sweep_stalls();
+                    }
+                }
+            })
+            .context("spawn DPI autohostlist monitor")?;
+
+        Ok(Self {
+            divert,
+            stop,
+            worker: Some(worker),
+            monitor: Some(monitor),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.divert.shutdown();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(monitor) = self.monitor.take() {
+            let _ = monitor.join();
+        }
+    }
+}
+
+impl Drop for DpiEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn build_filter(config: &DpiConfig, strategy: &DpiStrategy) -> String {
+    let mut out_terms = vec!["tcp.DstPort == 443".to_string()];
+    let mut ranges: Vec<(u16, u16)> = strategy
+        .udp_rules
+        .iter()
+        .flat_map(|r| r.port_ranges.iter().copied())
+        .collect();
+    if ranges.is_empty() {
+        ranges = vec![(443, 443), (19294, 19344), (50000, 65535)];
+    }
+    let mut udp_in_terms = Vec::new();
+    for (start, end) in ranges {
+        if start == end {
+            out_terms.push(format!("udp.DstPort == {start}"));
+            if start != 443 {
+                udp_in_terms.push(format!("udp.SrcPort == {start}"));
+            }
+        } else {
+            out_terms.push(format!("(udp.DstPort >= {start} and udp.DstPort <= {end})"));
+            udp_in_terms.push(format!("(udp.SrcPort >= {start} and udp.SrcPort <= {end})"));
+        }
+    }
+    let out_expr = out_terms.join(" or ");
+    let in_expr = if udp_in_terms.is_empty() {
+        "tcp.SrcPort == 443 and tcp.Rst".to_string()
+    } else {
+        format!(
+            "(tcp.SrcPort == 443 and tcp.Rst) or (ip.Length <= 228 and ({}))",
+            udp_in_terms.join(" or ")
+        )
+    };
+    format!(
+        "(ifIdx != {wg} and subIfIdx = 0 and ip.DstAddr != {vps} and ip.SrcAddr != {vps} \
+         and ((outbound and ({out_expr})) or (inbound and ({in_expr}))))",
+        wg = config.wg_if_index,
+        vps = config.vps_ip,
+    )
+}
+
+fn handle_packet(ctx: &mut WorkerCtx, data: &[u8], address: &WINDIVERT_ADDRESS) -> Result<()> {
+    let Some(ip) = parse_ipv4(data) else {
+        return send_original(&ctx.divert, data, address);
+    };
+    match ip.protocol {
+        6 => handle_tcp(ctx, data, address, &ip),
+        17 => handle_udp(ctx, data, address, &ip),
+        _ => send_original(&ctx.divert, data, address),
+    }
+}
+
+fn handle_tcp(
+    ctx: &mut WorkerCtx,
+    data: &[u8],
+    address: &WINDIVERT_ADDRESS,
+    ip: &Ipv4View,
+) -> Result<()> {
+    let Some(tcp) = parse_tcp(data, ip.header_len) else {
+        return send_original(&ctx.divert, data, address);
+    };
+    if !address.outbound() && ip.src_port == TLS_PORT && tcp.is_rst() {
+        let key = FlowKey {
+            local_port: ip.dst_port,
+            remote_ip: ip.src_ip,
+            remote_port: ip.src_port,
+        };
+        ctx.auto.on_inbound_rst(key);
+        ctx.hello_frags.remove(&key);
+        return send_original(&ctx.divert, data, address);
+    }
+    if !address.outbound() || ip.dst_port != TLS_PORT {
+        return send_original(&ctx.divert, data, address);
+    }
+
+    let key = FlowKey {
+        local_port: ip.src_port,
+        remote_ip: ip.dst_ip,
+        remote_port: ip.dst_port,
+    };
+    if tcp.payload.is_empty() {
+        if tcp.is_syn_only() {
+            ctx.auto.on_syn(key, tcp.seq);
+        } else if tcp.is_fin_or_rst() {
+            ctx.auto.on_close(key);
+            ctx.hello_frags.remove(&key);
+        }
+        return send_original(&ctx.divert, data, address);
+    }
+
+    let Some(hello) = ClientHello::parse(tcp.payload) else {
+        if let Some(full) = try_reassemble_hello(&mut ctx.hello_frags, key, tcp.seq, tcp.payload) {
+            ctx.auto.on_client_hello(key, &full.sni, tcp.seq);
+            log_sni_once(ctx, &full.sni, true);
+            return send_original(&ctx.divert, data, address);
+        }
+        if tcp.payload.first() == Some(&0x16) {
+            ctx.auto.on_tls_retransmit(key, tcp.seq);
+        } else if tcp.payload.first() == Some(&0x17) {
+            ctx.hello_frags.remove(&key);
+            ctx.auto
+                .on_established_and_track(key, tcp.seq, tcp.payload.len(), tcp.is_fin_or_rst());
+        } else {
+            ctx.auto.on_non_tls_payload(key, tcp.seq);
+        }
+        return send_original(&ctx.divert, data, address);
+    };
+
+    ctx.hello_frags.remove(&key);
+    ctx.auto.on_client_hello(key, &hello.sni, tcp.seq);
+    let matched = log_sni_once(ctx, &hello.sni, false);
+    let Some(ref rule) = matched else {
+        return send_original(&ctx.divert, data, address);
+    };
+
+    if rule.use_fake {
+        let fake_seq = tcp.seq.wrapping_add_signed(rule.fake_seq_offset);
+        for _ in 0..rule.fake_repeats.max(1) {
+            if let Some(mut fake) = build_tcp_packet(
+                data,
+                ip.header_len,
+                &tcp,
+                assets::TLS_CLIENT_HELLO,
+                fake_seq,
+                rule.fake_md5,
+                rule.fake_ttl,
+            ) {
+                if rule.fake_badsum {
+                    fake[ip.header_len + 16..ip.header_len + 18].copy_from_slice(&[0, 1]);
+                }
+                send_injected(&ctx.divert, address, fake)?;
+            }
+        }
+    }
+
+    let Some(order) = rule.split_order else {
+        return send_original(&ctx.divert, data, address);
+    };
+    let segments = split_segments(tcp.payload, &hello, &rule.split_positions, order);
+    if segments.is_empty() {
+        return send_original(&ctx.divert, data, address);
+    }
+    for (offset, chunk) in segments {
+        if let Some(segment) = build_tcp_packet(
+            data,
+            ip.header_len,
+            &tcp,
+            chunk,
+            tcp.seq.wrapping_add(offset as u32),
+            false,
+            None,
+        ) {
+            send_injected(&ctx.divert, address, segment)?;
+        }
+    }
+    Ok(())
+}
+
+fn log_sni_once(ctx: &mut WorkerCtx, sni: &str, frag: bool) -> Option<TcpRule> {
+    let snap = ctx.list_store.snapshot();
+    let matched = select_tcp_rule(
+        &ctx.strategy.tcp_rules,
+        snap.direct.matches(sni),
+        snap.vpn.matches(sni),
+        snap.auto.matches(sni),
+    );
+    if ctx.seen.insert(sni.to_string()) {
+        if ctx.seen.len() > 2048 {
+            ctx.seen.clear();
+        }
+        let tag = match (matched, frag) {
+            (Some(r), true) if r.use_fake => "fake+split (frag)",
+            (Some(_), true) => "split (frag)",
+            (None, true) => "pass (frag)",
+            (Some(r), false) if r.use_fake => "fake+split",
+            (Some(_), false) => "split",
+            (None, false) => "pass",
+        };
+        ctx.logs.log(format!("[DPI] tls {sni} -> {tag}"));
+    }
+    matched.cloned()
+}
+
+fn try_reassemble_hello(
+    frags: &mut HashMap<FlowKey, HelloFrag>,
+    key: FlowKey,
+    seq: u32,
+    payload: &[u8],
+) -> Option<ClientHello> {
+    let now = Instant::now();
+    if payload.starts_with(&[0x16, 0x03]) {
+        if frags.len() > 512 {
+            frags.retain(|_, f| f.updated.elapsed() < Duration::from_secs(5));
+        }
+        frags.insert(
+            key,
+            HelloFrag {
+                buf: payload.to_vec(),
+                base_seq: seq,
+                updated: now,
+            },
+        );
+        return None;
+    }
+    let frag = frags.get_mut(&key)?;
+    if seq == frag.base_seq.wrapping_add(frag.buf.len() as u32)
+        && frag.buf.len() + payload.len() <= 4096
+    {
+        frag.buf.extend_from_slice(payload);
+        frag.updated = now;
+        if let Some(parsed) = ClientHello::parse(&frag.buf) {
+            frags.remove(&key);
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn select_tcp_rule(
+    rules: &[TcpRule],
+    is_direct: bool,
+    is_vpn: bool,
+    is_auto: bool,
+) -> Option<&TcpRule> {
+    if is_vpn {
+        return None;
+    }
+    for rule in rules {
+        if rule.exclude_direct && is_direct {
+            continue;
+        }
+        if rule.exclude_vpn && is_vpn {
+            continue;
+        }
+        if rule.match_direct && is_direct {
+            return Some(rule);
+        }
+        if rule.match_auto && is_auto {
+            return Some(rule);
+        }
+        if !rule.match_direct && !rule.match_auto {
+            return Some(rule);
+        }
+    }
+    None
+}
+
+fn is_quic_initial(p: &[u8]) -> bool {
+    p.len() >= 1200 && (p[0] & 0x80) != 0 && p[1..5] != [0, 0, 0, 0]
+}
+
+fn is_discord_or_stun(p: &[u8]) -> bool {
+    let is_disc = p.len() == 74 && p[0] == 0x00 && p[1] == 0x01 && p[2] == 0x00 && p[3] == 0x46;
+    let is_stun = p.len() >= 20
+        && p.len() <= 256
+        && p[4..8] == [0x21, 0x12, 0xa4, 0x42]
+        && (p[0] & 0xc0) == 0;
+    is_disc || is_stun
+}
+
+fn handle_udp(
+    ctx: &mut WorkerCtx,
+    data: &[u8],
+    address: &WINDIVERT_ADDRESS,
+    ip: &Ipv4View,
+) -> Result<()> {
+    if data.len() < ip.header_len + 8 {
+        return send_original(&ctx.divert, data, address);
+    }
+    if !address.outbound() {
+        let key = FlowKey {
+            local_port: ip.dst_port,
+            remote_ip: ip.src_ip,
+            remote_port: ip.src_port,
+        };
+        if let Some(flow) = ctx.udp_flows.get_mut(&key) {
+            flow.last_inbound = Some(Instant::now());
+        }
+        return send_original(&ctx.divert, data, address);
+    }
+
+    let key = FlowKey {
+        local_port: ip.src_port,
+        remote_ip: ip.dst_ip,
+        remote_port: ip.dst_port,
+    };
+    if ctx.udp_flows.len() > 2048 {
+        ctx.udp_flows
+            .retain(|_, f| f.last_seen.elapsed() < Duration::from_secs(60));
+    }
+    let now = Instant::now();
+    let flow = ctx.udp_flows.entry(key).or_insert(UdpFlowState {
+        out_packets: 0,
+        stun_count: 0,
+        first_stun: None,
+        last_inbound: None,
+        last_seen: now,
+        reported: false,
+    });
+    flow.out_packets = flow.out_packets.saturating_add(1);
+    flow.last_seen = now;
+    let out_packets = flow.out_packets;
+
+    let udp_payload = &data[ip.header_len + 8..];
+    if is_discord_or_stun(udp_payload) && flow.last_inbound.is_none() {
+        flow.stun_count = flow.stun_count.saturating_add(1);
+        if flow.first_stun.is_none() {
+            flow.first_stun = Some(now);
+        }
+        if !flow.reported
+            && flow.stun_count >= 4
+            && flow
+                .first_stun
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            flow.reported = true;
+            ctx.auto.on_udp_stun_fail(key);
+        }
+    }
+
+    let matched = ctx.strategy.udp_rules.iter().find(|r| {
+        r.port_ranges
+            .iter()
+            .any(|&(a, b)| ip.dst_port >= a && ip.dst_port <= b)
+    });
+    let Some(rule) = matched else {
+        return send_original(&ctx.divert, data, address);
+    };
+    if out_packets > u32::from(rule.out_limit) {
+        return send_original(&ctx.divert, data, address);
+    }
+
+    let should_inject = match rule.payload_kind {
+        UdpFakeKind::QuicInitial => {
+            if !is_quic_initial(udp_payload) {
+                false
+            } else if let Some(dom) = ctx.ip_cache.as_ref().and_then(|c| c.lookup(ip.dst_ip)) {
+                let snap = ctx.list_store.snapshot();
+                !snap.vpn.matches(&dom) && !snap.auto.matches(&dom)
+            } else {
+                true
+            }
+        }
+        UdpFakeKind::DiscordStun => is_discord_or_stun(udp_payload),
+    };
+    if !should_inject {
+        return send_original(&ctx.divert, data, address);
+    }
+
+    let fake_payload = match rule.payload_kind {
+        UdpFakeKind::QuicInitial => assets::QUIC_INITIAL,
+        UdpFakeKind::DiscordStun => assets::DISCORD_DISCOVERY,
+    };
+    for _ in 0..rule.repeats.max(1) {
+        if let Some(mut fake) = build_udp_packet(data, ip, fake_payload) {
+            if rule.badsum {
+                fake[ip.header_len + 6..ip.header_len + 8].copy_from_slice(&[0, 1]);
+            }
+            send_injected(&ctx.divert, address, fake)?;
+        }
+    }
+    send_original(&ctx.divert, data, address)
+}
+
+fn send_original(divert: &Divert, data: &[u8], address: &WINDIVERT_ADDRESS) -> Result<()> {
+    let mut injected = *address;
+    injected.set_impostor(true);
+    divert.send(data, &injected).map_err(Into::into)
+}
+
+fn send_injected(divert: &Divert, address: &WINDIVERT_ADDRESS, data: Vec<u8>) -> Result<()> {
+    let mut injected = *address;
+    injected.set_impostor(true);
+    divert.send(&data, &injected).map_err(Into::into)
+}
+
+fn build_tcp_packet(
+    original: &[u8],
+    ip_header_len: usize,
+    tcp: &TcpView<'_>,
+    payload: &[u8],
+    seq: u32,
+    md5_option: bool,
+    ttl_override: Option<u8>,
+) -> Option<Vec<u8>> {
+    if original.len() < ip_header_len + 20 {
+        return None;
+    }
+    let mut options = original[ip_header_len + 20..ip_header_len + tcp.header_len].to_vec();
+    if md5_option {
+        options.extend_from_slice(&[19, 18]);
+        options.extend_from_slice(&random_bytes());
+        while !(20 + options.len()).is_multiple_of(4) {
+            options.push(1);
+        }
+    }
+    let tcp_header_len = 20 + options.len();
+    if tcp_header_len > 60 {
+        return None;
+    }
+    let total_len = ip_header_len + tcp_header_len + payload.len();
+    if total_len > u16::MAX as usize {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&original[..ip_header_len]);
+    out.extend_from_slice(&original[ip_header_len..ip_header_len + 20]);
+    out.extend_from_slice(&options);
+    out.extend_from_slice(payload);
+    if let Some(ttl) = ttl_override {
+        out[8] = ttl;
+    }
+    out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    out[ip_header_len + 4..ip_header_len + 8].copy_from_slice(&seq.to_be_bytes());
+    out[ip_header_len + 12] = ((tcp_header_len / 4) as u8) << 4 | (out[ip_header_len + 12] & 0x0f);
+    out[ip_header_len + 16..ip_header_len + 18].copy_from_slice(&[0, 0]);
+    fix_ipv4_checksums(&mut out);
+    Some(out)
+}
+
+fn build_udp_packet(original: &[u8], ip: &Ipv4View, payload: &[u8]) -> Option<Vec<u8>> {
+    let udp_offset = ip.header_len;
+    if original.len() < udp_offset + 8 {
+        return None;
+    }
+    let total_len = udp_offset + 8 + payload.len();
+    if total_len > u16::MAX as usize {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&original[..udp_offset]);
+    out.extend_from_slice(&original[udp_offset..udp_offset + 8]);
+    out.extend_from_slice(payload);
+    out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    out[udp_offset + 4..udp_offset + 6]
+        .copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    out[udp_offset + 6..udp_offset + 8].copy_from_slice(&[0, 0]);
+    fix_ipv4_checksums(&mut out);
+    Some(out)
+}
+
+fn split_segments<'a>(
+    payload: &'a [u8],
+    hello: &ClientHello,
+    positions: &[SplitPos],
+    order: SplitOrder,
+) -> Vec<(usize, &'a [u8])> {
+    let mut boundaries = vec![0usize];
+    for pos in positions {
+        let offset = match *pos {
+            SplitPos::Byte(n) => n,
+            SplitPos::Sni => hello.sni_offset.saturating_add(1),
+            SplitPos::SniEnd => hello.sni_offset.saturating_add(hello.sni.len()),
+            SplitPos::Midsld => hello.midsld,
+        };
+        if offset > 0 && offset < payload.len() {
+            boundaries.push(offset);
+        }
+    }
+    boundaries.push(payload.len());
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    if boundaries.len() <= 2 {
+        return Vec::new();
+    }
+    let mut segments = Vec::with_capacity(boundaries.len() - 1);
+    for window in boundaries.windows(2) {
+        if window[1] > window[0] {
+            segments.push((window[0], &payload[window[0]..window[1]]));
+        }
+    }
+    if order == SplitOrder::Disorder {
+        segments.reverse();
+    }
+    segments
+}
+
+struct Ipv4View {
+    header_len: usize,
+    protocol: u8,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+}
+
+fn parse_ipv4(data: &[u8]) -> Option<Ipv4View> {
+    if data.len() < 20 || data[0] >> 4 != 4 {
+        return None;
+    }
+    let header_len = usize::from(data[0] & 0x0f) * 4;
+    if header_len < 20 || data.len() < header_len {
+        return None;
+    }
+    let src_ip = Ipv4Addr::new(data[12], data[13], data[14], data[15]);
+    let dst_ip = Ipv4Addr::new(data[16], data[17], data[18], data[19]);
+    let (src_port, dst_port) = if data[9] == 6 || data[9] == 17 {
+        if data.len() < header_len + 4 {
+            return None;
+        }
+        (
+            u16::from_be_bytes([data[header_len], data[header_len + 1]]),
+            u16::from_be_bytes([data[header_len + 2], data[header_len + 3]]),
+        )
+    } else {
+        (0, 0)
+    };
+    Some(Ipv4View {
+        header_len,
+        protocol: data[9],
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+    })
+}
+
+struct TcpView<'a> {
+    header_len: usize,
+    seq: u32,
+    flags: u8,
+    payload: &'a [u8],
+}
+
+impl TcpView<'_> {
+    fn is_syn_only(&self) -> bool {
+        (self.flags & 0x12) == 0x02
+    }
+    fn is_rst(&self) -> bool {
+        (self.flags & 0x04) != 0
+    }
+    fn is_fin_or_rst(&self) -> bool {
+        (self.flags & 0x05) != 0
+    }
+}
+
+fn parse_tcp(data: &[u8], ip_header_len: usize) -> Option<TcpView<'_>> {
+    if data.len() < ip_header_len + 20 {
+        return None;
+    }
+    let tcp = &data[ip_header_len..];
+    let header_len = usize::from(tcp[12] >> 4) * 4;
+    if header_len < 20 || tcp.len() < header_len {
+        return None;
+    }
+    Some(TcpView {
+        header_len,
+        seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        flags: tcp[13],
+        payload: &tcp[header_len..],
+    })
+}
+
+fn random_bytes() -> [u8; 16] {
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut state = seed ^ u64::from(std::process::id());
+    let mut out = [0u8; 16];
+    for b in &mut out {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *b = state as u8;
+    }
+    out
+}
+
+fn ensure_driver() -> Result<()> {
+    let exe = std::env::current_exe().context("current exe path")?;
+    let dir = exe.parent().ok_or_else(|| anyhow!("no exe parent dir"))?;
+    let target = dir.join("WinDivert64.sys");
+    let same = std::fs::metadata(&target).is_ok_and(|m| m.len() == WINDIVERT_SYS.len() as u64)
+        && std::fs::read(&target).is_ok_and(|b| b == WINDIVERT_SYS);
+    if !same {
+        std::fs::write(&target, WINDIVERT_SYS)
+            .with_context(|| format!("write {}", target.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::TLS_CLIENT_HELLO;
+
+    #[test]
+    fn split_segments_are_reversed_for_disorder() {
+        let hello = ClientHello::parse(TLS_CLIENT_HELLO).unwrap();
+        let segments = split_segments(
+            TLS_CLIENT_HELLO,
+            &hello,
+            &[SplitPos::Byte(1), SplitPos::Midsld],
+            SplitOrder::Disorder,
+        );
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].0, hello.midsld);
+        assert_eq!(segments[2].0, 0);
+    }
+
+    #[test]
+    fn autohostlist_records_after_threshold_and_skips_cis() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("vpn-domains.txt"), "yt.example\n").unwrap();
+        std::fs::write(dir.path().join("direct-dpi.txt"), "discord.media\n").unwrap();
+        let store = Arc::new(ListStore::new(dir.path()).unwrap());
+        let logs = Arc::new(LogBuffer::default());
+        let learn = AutoLearn::new(
+            AutoLearnConfig {
+                enabled: true,
+                fail_threshold: 2,
+                fail_time_secs: 60,
+                stall_timeout_secs: 5,
+            },
+            Ipv4Addr::new(1, 1, 1, 1),
+            store.clone(),
+            None,
+            None,
+            None,
+            logs,
+        );
+        let remote = Ipv4Addr::new(93, 184, 216, 34);
+        learn.record_failure("blocked.org", remote, "RST");
+        assert!(!store.snapshot().auto.matches("blocked.org"));
+        learn.record_failure("blocked.org", remote, "RST");
+        assert!(store.snapshot().auto.matches("blocked.org"));
+
+        learn.record_failure("finland123.discord.media", remote, "UDP/STUN");
+        learn.record_failure("finland123.discord.media", remote, "UDP/STUN");
+        assert!(store.snapshot().auto.matches("discord.media"));
+
+        learn.record_failure("mail.ru", remote, "RST");
+        learn.record_failure("mail.ru", remote, "RST");
+        assert!(!store.snapshot().auto.matches("mail.ru"));
+    }
+}

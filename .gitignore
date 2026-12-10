@@ -1,0 +1,59 @@
+# Секреты, ключи, конфиги, базы и логи
+*.key
+*.pem
+*.conf
+*.jks
+*.keystore
+keystore.properties
+.env
+.env.*
+panel.json
+panel-credentials.txt
+profile.json
+*.log
+
+# Локальная папка рантайма и скомпилированные бинарники
+bin/
+target/
+rust/dist/
+*.exe
+*.dll
+*.sys
+*.apk
+*.aab
+*.so
+*.obj
+zguard-panel
+zguard-panel-*
+
+# Android локальные пути и артефакты сборки
+android/local.properties
+android/.tools/
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/app/src/main/jniLibs/
+
+# Временные отладочные файлы и legacy-прототипы (остаются только локально)
+/app/
+/client/
+/server/
+/lua/
+*.bak
+Z-Guard.bat
+app_top.md
+apps_check.md
+dpi_check2.md
+gotatun_refs.txt
+project_info.txt
+routing_ui.md
+server_src_info.txt
+tunnel_check.md
+rust/HANDOFF.md
+
+# ОС и IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,18 @@
+[package]
+name = "zguard-cli"
+description = "Headless Z-Guard tunnel probe (no TUN driver, no admin on UDP mode)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+gotatun.workspace = true
+tokio.workspace = true
+zguard-core = { path = "../zguard-core" }
+zguard-proto = { path = "../zguard-proto" }
+
+[target.'cfg(windows)'.dependencies]
+zguard-dpi = { path = "../zguard-dpi" }
+zguard-windows = { path = "../zguard-windows" }

@@ -1,0 +1,807 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Z-Guard — Панель узла</title>
+<style>
+:root{
+  --bg:#0C0D0F;
+  --title:#101114;
+  --side:#111317;
+  --s1:#15171C;
+  --s2:#1B1E24;
+  --inp:#0E0F13;
+  --log:#090A0D;
+  --b1:rgba(255,255,255,0.08);
+  --b2:rgba(255,255,255,0.16);
+  --t1:#EDEEF1;
+  --t2:#9EA3AE;
+  --t3:#6C7280;
+  --green:#1AAD68;
+  --green-dark:#158450;
+  --green-btn:#189259;
+  --green-soft:rgba(26,173,104,0.11);
+  --green-border:rgba(26,173,104,0.34);
+  --warn:#D99B26;
+  --err:#E05257;
+  --font:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
+  --mono:"Cascadia Mono","JetBrains Mono",Consolas,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--t1);font-family:var(--font);font-size:13px;line-height:1.5;min-height:100vh;-webkit-font-smoothing:antialiased}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.hidden{display:none!important}
+
+/* Login */
+.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.login-card{width:100%;max-width:380px;background:var(--s1);border:1px solid var(--b1);border-radius:12px;padding:28px}
+.login-brand{display:flex;align-items:center;gap:10px;font-size:17px;font-weight:600;margin-bottom:4px}
+.login-sub{font-size:12px;color:var(--t3);margin-bottom:22px}
+
+/* Shell */
+.shell{display:flex;min-height:100vh}
+.side{width:244px;background:var(--side);border-right:1px solid var(--b1);padding:16px 14px;display:flex;flex-direction:column;flex-shrink:0}
+.brand{display:flex;align-items:center;justify-content:space-between;padding:4px 6px 18px;border-bottom:1px solid var(--b1);margin-bottom:14px}
+.brand-l{display:flex;align-items:center;gap:10px;font-size:15px;font-weight:600}
+.brand-tag{font-family:var(--mono);font-size:11px;color:var(--t3)}
+.nav-lbl{font-size:11px;font-weight:600;color:var(--t3);padding:0 10px 8px;text-transform:uppercase;letter-spacing:.04em}
+.nav{display:flex;flex-direction:column;gap:4px;flex:1}
+.nav-item{position:relative;height:38px;padding:0 10px 0 14px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--t2);font-family:inherit;font-size:13px;font-weight:500;display:flex;align-items:center;gap:10px;cursor:pointer;text-align:left;transition:background-color .14s,color .14s,border-color .14s}
+.nav-item::before{content:"";position:absolute;left:5px;top:9px;bottom:9px;width:3px;border-radius:2px;background:rgba(255,255,255,0.08)}
+.nav-item:hover{background:rgba(255,255,255,0.04);color:var(--t1)}
+.nav-item.active{background:var(--s2);border-color:var(--green-border);color:var(--t1)}
+.nav-item.active::before{background:var(--green)}
+.side-foot{border-top:1px solid var(--b1);padding-top:12px;display:flex;flex-direction:column;gap:8px}
+.side-badge{background:var(--s1);border:1px solid var(--b1);border-radius:8px;padding:8px 10px;font-size:11px;color:var(--t2);display:flex;align-items:center;justify-content:space-between}
+
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.topbar{height:56px;background:var(--title);border-bottom:1px solid var(--b1);padding:0 24px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.topbar-l{display:flex;align-items:center;gap:12px}
+.topbar h1{font-size:16px;font-weight:600}
+.content{padding:22px 24px 40px;max-width:1120px;width:100%}
+
+/* Cards & Controls */
+.grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
+.card{background:var(--s1);border:1px solid var(--b1);border-radius:12px;padding:16px 18px;margin-bottom:14px}
+.card.active-vein{border-color:var(--green-border)}
+.card-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap}
+.card-title{font-size:14px;font-weight:600}
+.card-sub{font-size:12px;color:var(--t2);margin-top:2px}
+.k-lbl{font-size:11px;color:var(--t3);margin-bottom:4px}
+.k-val{font-size:20px;font-weight:600;display:flex;align-items:center;gap:8px}
+.k-sub{font-size:12px;color:var(--t2);margin-top:4px}
+
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:6px;font-size:11px;font-weight:500;background:var(--s2);border:1px solid var(--b1);color:var(--t2)}
+.pill.ok{background:var(--green-soft);border-color:var(--green-border);color:var(--green)}
+.pill.warn{background:rgba(217,155,38,0.12);border-color:rgba(217,155,38,0.34);color:var(--warn)}
+.pill.err{background:rgba(224,82,87,0.12);border-color:rgba(224,82,87,0.34);color:var(--err)}
+.dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
+
+.field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
+.field label{font-size:12px;color:var(--t2)}
+.inp,.area{width:100%;background:var(--inp);border:1px solid var(--b1);border-radius:8px;color:var(--t1);font-family:inherit;font-size:13px;padding:9px 11px;outline:none;transition:border-color .14s}
+.inp:focus,.area:focus{border-color:var(--green-border)}
+.area{font-family:var(--mono);font-size:12px;line-height:1.55;resize:vertical;min-height:185px}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+.btn{height:34px;padding:0 13px;border-radius:8px;border:1px solid var(--b2);background:var(--s2);color:var(--t1);font-family:inherit;font-size:12.5px;font-weight:500;display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;transition:background-color .14s,border-color .14s}
+.btn:hover{background:#242830}
+.btn.primary{background:var(--green-btn);border-color:var(--green-border);color:#fff}
+.btn.primary:hover{background:var(--green)}
+.btn.quiet{background:transparent;border-color:var(--b1);color:var(--t2)}
+.btn.quiet:hover{background:var(--s2);color:var(--t1)}
+.btn.danger{background:var(--s2);border-color:var(--b2);color:#F8AFAF}
+.btn.danger:hover{background:rgba(224,82,87,0.16);border-color:rgba(224,82,87,0.45)}
+.btn.sm{height:29px;padding:0 10px;font-size:12px}
+
+.seg{display:inline-flex;background:var(--inp);border:1px solid var(--b1);border-radius:10px;padding:3px;gap:3px;flex-wrap:wrap}
+.seg button{height:30px;padding:0 12px;border-radius:7px;border:1px solid transparent;background:transparent;color:var(--t2);font-family:inherit;font-size:12px;font-weight:500;cursor:pointer;transition:.14s}
+.seg button:hover{color:var(--t1);background:rgba(255,255,255,0.04)}
+.seg button.active{background:#18221E;border-color:var(--green-border);color:var(--t1)}
+
+/* Device cards */
+.dev-list{display:flex;flex-direction:column;gap:10px}
+.dev-card{background:var(--s2);border:1px solid var(--b1);border-radius:10px;padding:13px 15px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.dev-card.online{border-color:var(--green-border)}
+.dev-main{display:flex;flex-direction:column;gap:4px;min-width:220px}
+.dev-name{font-size:14px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dev-meta{font-size:12px;color:var(--t2);display:flex;gap:14px;flex-wrap:wrap}
+.dev-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+
+.log-box{background:var(--log);border:1px solid var(--b1);border-radius:8px;padding:12px;font-family:var(--mono);font-size:12px;line-height:1.5;color:#D6DBE3;height:360px;overflow:auto;white-space:pre-wrap}
+
+/* Modal */
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,0.68);display:flex;align-items:center;justify-content:center;padding:20px;z-index:50}
+.modal{width:100%;max-width:460px;background:var(--s1);border:1px solid var(--b2);border-radius:12px;padding:20px}
+.qr-wrap{background:#fff;padding:14px;border-radius:10px;display:inline-flex;margin:10px auto}
+.toast{position:fixed;right:20px;bottom:20px;background:var(--s2);border:1px solid var(--green-border);border-radius:10px;padding:10px 14px;color:var(--t1);font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.45);z-index:60}
+.err-box{background:rgba(224,82,87,0.09);border:1px solid rgba(224,82,87,0.32);border-radius:8px;padding:9px 12px;color:#FCA5A5;font-size:12px;margin-bottom:12px}
+
+@media (max-width:900px){
+  .shell{flex-direction:column}
+  .side{width:100%;border-right:none;border-bottom:1px solid var(--b1)}
+  .nav{flex-direction:row;overflow-x:auto}
+  .grid-3,.grid-2{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+
+<div id="loginView" class="login-wrap hidden">
+  <div class="login-card">
+    <div class="login-brand">
+      <span class="logo-slot" data-size="26"></span>
+      <span>Z-Guard</span>
+    </div>
+    <div class="login-sub">Единый Rust-узел (gotatun + Hybrid Obfs)</div>
+    <div id="loginErr" class="err-box hidden"></div>
+    <form id="loginForm">
+      <div class="field"><label>Логин</label><input id="inUser" class="inp" value="admin" autocomplete="username"></div>
+      <div class="field"><label>Пароль</label><input id="inPass" class="inp" type="password" autocomplete="current-password"></div>
+      <button class="btn primary" style="width:100%;height:38px" type="submit">Войти в панель</button>
+    </form>
+  </div>
+</div>
+
+<div id="appView" class="shell hidden">
+  <aside class="side">
+    <div class="brand">
+      <div class="brand-l">
+        <span class="logo-slot" data-size="24"></span>
+        <span>Z-Guard</span>
+      </div>
+      <span id="srvVer" class="brand-tag">v0.2.0</span>
+    </div>
+    <div class="nav-lbl">Управление узлом</div>
+    <nav class="nav">
+      <button class="nav-item active" data-tab="overview">Обзор и устройства</button>
+      <button class="nav-item" data-tab="routing">Списки и DPI</button>
+      <button class="nav-item" data-tab="node">Журнал и узел</button>
+    </nav>
+    <div class="side-foot">
+      <div class="side-badge"><span>Движок</span><span class="mono" style="color:var(--green)">Rust · gotatun</span></div>
+      <button class="btn quiet" style="width:100%" onclick="logout()">Выйти</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-l">
+        <h1 id="pageTitle">Обзор и устройства</h1>
+        <span id="topStatusPill" class="pill ok"><span class="dot"></span><span>Узел активен</span></span>
+      </div>
+      <div class="row">
+        <button class="btn sm quiet" onclick="refreshAll()">Обновить</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- TAB: OVERVIEW -->
+      <section id="tab-overview">
+        <div class="grid-3">
+          <div class="card active-vein">
+            <div class="k-lbl">Движки (WireGuard + Обфускация)</div>
+            <div class="k-val"><span id="kTransportName">Гибрид</span></div>
+            <div id="kEndpoint" class="k-sub mono">—</div>
+          </div>
+          <div class="card">
+            <div class="k-lbl">Активные устройства</div>
+            <div class="k-val"><span id="kOnline">0</span><span class="pill" id="kTotal">из 0</span></div>
+            <div class="k-sub">Раздельные ключи на ПК и телефон</div>
+          </div>
+          <div class="card">
+            <div class="k-lbl">Нагрузка VPS</div>
+            <div class="k-val mono" id="kMem">—</div>
+            <div class="k-sub mono" id="kUptime">Uptime: —</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">Гибридный режим транспорта (без перезагрузки)</div>
+              <div class="card-sub">В режиме «Гибрид» ПК и телефон могут использовать разные транспорты одновременно (ICMP CGNAT и UDP wgobfs).</div>
+            </div>
+            <div class="seg" id="trSeg">
+              <button data-tr="hybrid" onclick="setServerTransport('hybrid')">Гибрид (ICMP + UDP)</button>
+              <button data-tr="icmp_cgnat" onclick="setServerTransport('icmp_cgnat')">Только ICMP</button>
+              <button data-tr="udp_wgobfs" onclick="setServerTransport('udp_wgobfs')">Только UDP</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">Устройства и профили <span class="mono">zguard://</span></div>
+              <div class="card-sub">Для одновременной работы ПК и телефона у каждого устройства должен быть свой отдельный профиль (разный IP <span class="mono">10.66.66.x</span>).</div>
+            </div>
+            <div class="row">
+              <input id="newDevName" class="inp" style="width:200px;height:34px" placeholder="Например: Телефон">
+              <select id="newDevTr" class="inp" style="width:155px;height:34px">
+                <option value="icmp_cgnat">ICMP + wgobfs</option>
+                <option value="udp_wgobfs">UDP + wgobfs</option>
+              </select>
+              <button class="btn primary" onclick="createClient()">+ Добавить устройство</button>
+            </div>
+          </div>
+          <div id="devList" class="dev-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB: ROUTING -->
+      <section id="tab-routing" class="hidden">
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">Синхронизация и голос Discord</div>
+              <div class="card-sub">Клиенты на ПК подтягивают эти списки автоматически по ссылке подписки.</div>
+            </div>
+            <div class="row">
+              <button id="btnDiscordVoice" class="btn" onclick="toggleDiscordVoice()">Голос Discord: —</button>
+              <button class="btn quiet" onclick="copySubUrl()">Копировать CloudSync URL</button>
+              <button class="btn primary" onclick="saveLists()">Сохранить все списки</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Через WireGuard VPN (<span class="mono">vpn-domains.txt</span>)</div></div></div>
+            <textarea id="edVpn" class="area" spellcheck="false"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Напрямую + DPI (<span class="mono">direct-dpi.txt</span>)</div></div></div>
+            <textarea id="edDirect" class="area" spellcheck="false"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Smart DNS (<span class="mono">smart-dns-domains.txt</span>)</div></div></div>
+            <textarea id="edSmart" class="area" spellcheck="false"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Автосписок (<span class="mono">autohostlist.txt</span>)</div></div></div>
+            <textarea id="edAuto" class="area" spellcheck="false"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Подсети CIDR в VPN</div></div></div>
+            <textarea id="edSubnets" class="area" style="min-height:130px" spellcheck="false" placeholder="Например: 162.159.128.0/17"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Приложения (.exe для ПК)</div></div></div>
+            <textarea id="edApps" class="area" style="min-height:130px" spellcheck="false" placeholder="Например: discord.exe"></textarea>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">Конфиг DPI (<span class="mono">dpi-config.lua</span> — совместим с zapret2 / winws2)</div>
+              <div id="dpiSummary" class="card-sub">Проверяется тем же Rust-парсером, что и в клиенте на ПК</div>
+            </div>
+            <button class="btn primary" onclick="saveLists()">Проверить и сохранить</button>
+          </div>
+          <textarea id="edDpi" class="area" style="min-height:220px" spellcheck="false"></textarea>
+        </div>
+      </section>
+
+      <!-- TAB: NODE & LOGS -->
+      <section id="tab-node" class="hidden">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-hd">
+              <div>
+                <div class="card-title">Обновление с GitHub (<span class="mono">wcatox/z-guard</span>)</div>
+                <div class="card-sub" id="updStatus">Нажмите «Проверить» для сверки с GitHub</div>
+              </div>
+              <div class="row">
+                <button class="btn" onclick="checkUpdate()">Проверить</button>
+                <button class="btn primary" onclick="applyUpdate()">Обновить узел</button>
+              </div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-hd">
+              <div><div class="card-title">Смена пароля панели</div></div>
+            </div>
+            <div class="row">
+              <input id="newPass" class="inp" type="password" style="flex:1" placeholder="Новый пароль (мин. 6 символов)">
+              <button class="btn primary" onclick="changePass()">Сменить</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div><div class="card-title">Журнал Rust-движка сервера</div></div>
+            <button class="btn sm quiet" onclick="loadLogs()">Обновить логи</button>
+          </div>
+          <div id="logBox" class="log-box">Загрузка...</div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<!-- MODAL QR & CONF -->
+<div id="modalBg" class="modal-bg hidden" onclick="if(event.target===this)closeModal()">
+  <div class="modal">
+    <div class="card-hd" style="margin-bottom:8px">
+      <div class="card-title" id="modalTitle">Профиль устройства</div>
+      <button class="btn sm quiet" onclick="closeModal()">✕</button>
+    </div>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" style="width:100%;height:100%;display:block"><defs><clipPath id="globe"><circle cx="512" cy="512" r="456"/></clipPath></defs><circle cx="512" cy="512" r="456" fill="#10151A"/><g clip-path="url(#globe)" fill="none" stroke="#1A2C25" stroke-width="5.5"><line x1="512" y1="56" x2="512" y2="968"/><path d="M 512 56 Q 270 512 512 968"/><path d="M 512 56 Q 754 512 512 968"/><path d="M 512 56 Q 60 512 512 968"/><path d="M 512 56 Q 964 512 512 968"/><line x1="56" y1="512" x2="968" y2="512"/><path d="M 72 308 Q 512 378 952 308"/><path d="M 72 716 Q 512 646 952 716"/></g><path d="M 78 338 C 36 378, 34 445, 72 478 L 104 422 Z" fill="#009850"/><path d="M 48 364 C 138 148, 520 120, 778 232 L 728 338 C 505 232, 175 268, 74 444 C 46 420, 42 390, 48 364 Z" fill="#00E275"/><path d="M 628 182 L 778 232 L 728 338 L 605 282 Z" fill="#00B55E"/><path d="M 60 404 C 156 208, 512 176, 754 286" fill="none" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round"/><path d="M 946 544 C 986 588, 982 678, 922 728 L 902 642 Z" fill="#009850"/><path d="M 255 688 C 480 792, 795 752, 954 574 C 974 612, 972 676, 938 712 C 770 874, 465 910, 200 818 Z" fill="#00E275"/><path d="M 255 688 L 368 730 L 328 852 L 200 818 Z" fill="#00B55E"/><path d="M 230 755 C 472 850, 785 812, 954 640" fill="none" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round"/><path d="M 636 80 C 708 58, 774 86, 804 148 L 714 146 Z" fill="#009850"/><path d="M 148 776 C 148 872, 234 942, 344 926 L 266 868 Z" fill="#009850"/><path d="M 652 80 C 718 70, 742 128, 672 204 C 538 358, 326 538, 174 714 C 132 762, 134 832, 186 878 C 226 914, 278 906, 286 862 C 266 802, 316 728, 434 610 C 578 466, 718 332, 806 232 C 844 188, 818 106, 738 82 Z" fill="#00E676"/><path d="M 218 886 C 178 824, 204 756, 272 688 C 414 548, 594 374, 734 218" fill="none" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round"/><circle cx="750" cy="200" r="24" fill="#00E676" stroke="#FFFFFF" stroke-width="13"/></svg>`;
+document.querySelectorAll('.logo-slot').forEach(el => {
+  const sz = el.dataset.size || 24;
+  el.style.width = sz + 'px'; el.style.height = sz + 'px'; el.style.display = 'inline-block';
+  el.innerHTML = LOGO_SVG;
+});
+
+let state = null;
+let listsDirty = false;
+let toastTimer = null;
+
+function toast(msg){
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3500);
+}
+
+async function api(url, opts={}){
+  const res = await fetch(url, { headers: {'Content-Type':'application/json'}, ...opts });
+  const data = await res.json().catch(() => ({}));
+  if(res.status === 401){ showLogin(); throw new Error(data.error || 'unauthorized'); }
+  if(!res.ok){ throw new Error(data.error || ('HTTP ' + res.status)); }
+  return data;
+}
+
+function showLogin(){
+  document.getElementById('loginView').classList.remove('hidden');
+  document.getElementById('appView').classList.add('hidden');
+}
+function showApp(){
+  document.getElementById('loginView').classList.add('hidden');
+  document.getElementById('appView').classList.remove('hidden');
+}
+
+document.getElementById('loginForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const errEl = document.getElementById('loginErr');
+  errEl.classList.add('hidden');
+  try{
+    await api('/api/login', {method:'POST', body:JSON.stringify({
+      user: document.getElementById('inUser').value,
+      pass: document.getElementById('inPass').value
+    })});
+    showApp();
+    await refreshAll();
+  }catch(err){
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+  }
+});
+
+async function logout(){
+  await fetch('/api/logout', {method:'POST'});
+  showLogin();
+}
+
+document.querySelectorAll('.nav-item').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const tab = btn.dataset.tab;
+    ['overview','routing','node'].forEach(t => {
+      document.getElementById('tab-'+t).classList.toggle('hidden', t !== tab);
+    });
+    const titles = {overview:'Обзор и устройства', routing:'Списки и DPI', node:'Журнал и узел'};
+    document.getElementById('pageTitle').textContent = titles[tab] || 'Z-Guard';
+    if(tab === 'node') loadLogs();
+  });
+});
+
+['edVpn','edDirect','edSmart','edAuto','edSubnets','edApps','edDpi'].forEach(id => {
+  document.getElementById(id).addEventListener('input', () => { listsDirty = true; });
+});
+
+function fmtBytes(b){
+  if(!b) return '0 Б';
+  if(b < 1024) return b + ' Б';
+  if(b < 1048576) return (b/1024).toFixed(1) + ' КБ';
+  if(b < 1073741824) return (b/1048576).toFixed(1) + ' МБ';
+  return (b/1073741824).toFixed(2) + ' ГБ';
+}
+function fmtUptime(s){
+  const d = Math.floor(s/86400), h = Math.floor((s%86400)/3600), m = Math.floor((s%3600)/60);
+  return (d ? d+'д ' : '') + h + 'ч ' + m + 'м';
+}
+function fmtHandshake(ts){
+  if(!ts) return 'не было';
+  const diff = Math.max(0, Math.floor(Date.now()/1000) - ts);
+  if(diff < 60) return diff + 'с назад';
+  if(diff < 3600) return Math.floor(diff/60) + 'м назад';
+  return Math.floor(diff/3600) + 'ч назад';
+}
+
+function trLabel(t){
+  if(t === 'hybrid') return 'Гибрид (ICMP + UDP)';
+  if(t === 'udp_wgobfs') return 'UDP + wgobfs';
+  return 'ICMP + wgobfs';
+}
+
+async function refreshStatus(){
+  state = await api('/api/status');
+  document.getElementById('srvVer').textContent = 'v' + (state.version || '0.2.0');
+  document.getElementById('kTransportName').textContent = trLabel(state.server.transport);
+  document.getElementById('kEndpoint').textContent = `${state.server.public_ip || '—'}:${state.server.port} · WAN ${state.server.wan_iface}`;
+  document.getElementById('kOnline').textContent = state.online_count;
+  document.getElementById('kTotal').textContent = 'из ' + state.clients.length;
+  document.getElementById('kMem').textContent = `${state.mem_used_mb} / ${state.mem_total_mb} МБ`;
+  document.getElementById('kUptime').textContent = 'Uptime: ' + fmtUptime(state.uptime_sec || 0);
+
+  document.querySelectorAll('#trSeg button').forEach(b => {
+    b.classList.toggle('active', b.dataset.tr === state.server.transport);
+  });
+
+  const dcBtn = document.getElementById('btnDiscordVoice');
+  dcBtn.textContent = state.discord_voice_vpn ? 'Голос Discord: через VPN ✓' : 'Голос Discord: через DPI';
+  dcBtn.classList.toggle('primary', !!state.discord_voice_vpn);
+
+  renderClients();
+}
+
+function renderClients(){
+  const root = document.getElementById('devList');
+  root.innerHTML = '';
+  for(const c of state.clients){
+    const st = c.stat || {};
+    const on = !!st.online;
+    const trBadge = st.transport_active ? (st.transport_active === 'udp_wgobfs' ? 'UDP' : 'ICMP') : (c.transport === 'udp_wgobfs' ? 'UDP' : 'ICMP');
+    const card = document.createElement('div');
+    card.className = 'dev-card' + (on ? ' online' : '');
+    card.innerHTML = `
+      <div class="dev-main">
+        <div class="dev-name">
+          <span class="pill ${on ? 'ok' : (c.enabled ? '' : 'err')}"><span class="dot"></span><span>${on ? 'Онлайн' : (c.enabled ? 'Ожидание' : 'Отключён')}</span></span>
+          <span>${esc(c.name)}</span>
+          <span class="pill mono">${esc(c.ip)}</span>
+          <span class="pill mono">${trBadge}</span>
+        </div>
+        <div class="dev-meta mono">
+          <span>↓ ${fmtBytes(st.rx_bytes)} · ↑ ${fmtBytes(st.tx_bytes)}</span>
+          <span>Handshake: ${fmtHandshake(st.handshake)}</span>
+          <span>${esc(st.endpoint || '—')}</span>
+        </div>
+      </div>
+      <div class="dev-actions">
+        <button class="btn sm primary" onclick="copyText('${escAttr(c.link)}','Ссылка zguard:// скопирована')">Копировать zguard://</button>
+        <button class="btn sm" onclick="openQrModal('${c.id}')">QR / Ссылки</button>
+        <button class="btn sm quiet" onclick="toggleClient('${c.id}')">${c.enabled ? 'Пауза' : 'Включить'}</button>
+        <button class="btn sm danger" onclick="deleteClient('${c.id}','${escAttr(c.name)}')">Удалить</button>
+      </div>
+    `;
+    root.appendChild(card);
+  }
+}
+
+async function refreshLists(){
+  if(listsDirty) return;
+  const l = await api('/api/lists');
+  document.getElementById('edVpn').value = (l.vpn || []).join('\n');
+  document.getElementById('edDirect').value = (l.direct || []).join('\n');
+  document.getElementById('edSmart').value = (l.smart || []).join('\n');
+  document.getElementById('edAuto').value = (l.auto || []).join('\n');
+  document.getElementById('edSubnets').value = (l.subnets || []).join('\n');
+  document.getElementById('edApps').value = (l.apps || []).join('\n');
+  document.getElementById('edDpi').value = l.dpi_config || '';
+}
+
+async function refreshAll(){
+  await refreshStatus();
+  await refreshLists();
+}
+
+async function setServerTransport(tr){
+  await api('/api/transport', {method:'POST', body:JSON.stringify({transport:tr})});
+  toast('Транспорт переключён на ' + trLabel(tr));
+  await refreshStatus();
+}
+
+async function createClient(){
+  const name = document.getElementById('newDevName').value.trim();
+  const transport = document.getElementById('newDevTr').value;
+  const res = await api('/api/clients', {method:'POST', body:JSON.stringify({name, transport})});
+  document.getElementById('newDevName').value = '';
+  toast('Устройство добавлено: ' + res.client.name);
+  await refreshStatus();
+  openQrModal(res.client.id);
+}
+
+async function toggleClient(id){
+  await api(`/api/clients/${id}/toggle`, {method:'POST'});
+  await refreshStatus();
+}
+
+async function deleteClient(id, name){
+  if(!confirm(`Удалить устройство «${name}»?`)) return;
+  await api(`/api/clients/${id}`, {method:'DELETE'});
+  toast('Устройство удалено');
+  await refreshStatus();
+}
+
+async function saveLists(){
+  const lines = id => document.getElementById(id).value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  try{
+    const res = await api('/api/lists', {method:'POST', body:JSON.stringify({
+      vpn: lines('edVpn'),
+      direct: lines('edDirect'),
+      smart: lines('edSmart'),
+      auto: lines('edAuto'),
+      subnets: lines('edSubnets'),
+      apps: lines('edApps'),
+      dpi_config: document.getElementById('edDpi').value
+    })});
+    listsDirty = false;
+    if(res.dpi_summary) document.getElementById('dpiSummary').textContent = res.dpi_summary;
+    toast('Списки и DPI-конфиг сохранены');
+  }catch(e){
+    toast('Ошибка: ' + e.message);
+  }
+}
+
+async function toggleDiscordVoice(){
+  const via_vpn = !state.discord_voice_vpn;
+  await api('/api/discord-voice', {method:'POST', body:JSON.stringify({via_vpn})});
+  listsDirty = false;
+  toast(via_vpn ? 'discord.media переведён в VPN' : 'discord.media переведён в Direct');
+  await refreshAll();
+}
+
+function copySubUrl(){
+  if(state?.server?.sub_url) copyText(state.server.sub_url, 'URL подписки CloudSync скопирован');
+}
+
+async function loadLogs(){
+  const data = await api('/api/logs');
+  const box = document.getElementById('logBox');
+  box.textContent = (data.lines || []).join('\n') || 'Логи пока пусты';
+  box.scrollTop = box.scrollHeight;
+}
+
+async function checkUpdate(){
+  const el = document.getElementById('updStatus');
+  el.textContent = 'Проверяем GitHub...';
+  try{
+    const info = await api('/api/update/check');
+    el.textContent = `Текущая: v${info.current_version} | Релиз: ${info.latest_tag || 'нет'} | main: ${info.latest_commit || '—'}`;
+  }catch(e){
+    el.textContent = 'Ошибка проверки: ' + e.message;
+  }
+}
+
+async function applyUpdate(){
+  if(!confirm('Обновить zguard-server с GitHub и перезапустить сервис? Настройки panel.json сохранятся.')) return;
+  const res = await api('/api/update/apply', {method:'POST'});
+  toast(res.message || 'Обновление запущено');
+}
+
+async function changePass(){
+  const password = document.getElementById('newPass').value;
+  try{
+    await api('/api/password', {method:'POST', body:JSON.stringify({password})});
+    document.getElementById('newPass').value = '';
+    toast('Пароль панели обновлён');
+  }catch(e){ toast(e.message); }
+}
+
+function openQrModal(id){
+  const c = state.clients.find(x => x.id === id);
+  if(!c) return;
+  document.getElementById('modalTitle').textContent = `${c.name} (${c.ip})`;
+  const body = document.getElementById('modalBody');
+  body.innerHTML = `
+    <div style="text-align:center">
+      <div class="seg" style="margin-bottom:8px">
+        <button id="qrTabIcmp" class="active" onclick="renderClientQr('${c.id}','icmp')">ICMP + wgobfs</button>
+        <button id="qrTabUdp" onclick="renderClientQr('${c.id}','udp')">UDP + wgobfs</button>
+      </div>
+      <div><div class="qr-wrap"><canvas id="qrCanvas"></canvas></div></div>
+      <div class="card-sub" style="margin-bottom:10px">Отсканируйте QR в приложении Z-Guard на телефоне или скопируйте ссылку ниже</div>
+      <input id="qrLinkInput" class="inp mono" readonly style="font-size:11px;margin-bottom:10px" value="${escAttr(c.link_icmp)}">
+      <div class="row" style="justify-content:center">
+        <button class="btn primary" onclick="copyText(document.getElementById('qrLinkInput').value,'Ссылка скопирована')">Копировать zguard://</button>
+        <button class="btn" onclick="downloadConf('${c.id}','split')">Скачать .conf</button>
+      </div>
+    </div>
+  `;
+  document.getElementById('modalBg').classList.remove('hidden');
+  renderClientQr(c.id, c.transport === 'udp_wgobfs' ? 'udp' : 'icmp');
+}
+
+function renderClientQr(id, kind){
+  const c = state.clients.find(x => x.id === id);
+  if(!c) return;
+  const link = kind === 'udp' ? c.link_udp : c.link_icmp;
+  document.getElementById('qrTabIcmp').classList.toggle('active', kind === 'icmp');
+  document.getElementById('qrTabUdp').classList.toggle('active', kind === 'udp');
+  document.getElementById('qrLinkInput').value = link;
+  drawQR(document.getElementById('qrCanvas'), link);
+}
+
+async function downloadConf(id, mode){
+  const res = await api(`/api/clients/${id}/conf?mode=${mode}`);
+  const blob = new Blob([res.conf], {type:'text/plain'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `zguard-${id}.conf`;
+  a.click();
+}
+
+function closeModal(){ document.getElementById('modalBg').classList.add('hidden'); }
+
+function copyText(txt, msg){
+  if(navigator.clipboard?.writeText){
+    navigator.clipboard.writeText(txt).then(() => toast(msg || 'Скопировано'));
+  }else{
+    const ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta);
+    ta.select(); document.execCommand('copy'); ta.remove(); toast(msg || 'Скопировано');
+  }
+}
+
+function esc(s){ return String(s||'').replace(/[&<>"']/g, m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+function escAttr(s){ return esc(s).replace(/\\/g,'\\\\'); }
+
+/* Offline pure-JS QR Code encoder (Byte mode, ECC-L, versions 1..20) */
+function drawQR(canvas, text){
+  const data = new TextEncoder().encode(text);
+  const VERS = [
+    [1,26,7,1,19,0,0],[2,44,10,1,34,0,0],[3,70,15,1,55,0,0],[4,100,20,1,80,0,0],[5,134,26,1,108,0,0],
+    [6,172,18,2,68,0,0],[7,196,20,2,78,0,0],[8,242,24,2,97,0,0],[9,292,30,2,116,0,0],[10,346,18,2,68,2,69],
+    [11,404,20,4,81,0,0],[12,466,24,2,92,2,93],[13,532,26,4,107,0,0],[14,581,30,3,115,1,116],[15,655,22,5,87,1,88],
+    [16,733,24,5,98,1,99],[17,815,28,1,107,5,108],[18,901,30,5,120,1,121],[19,991,28,3,113,4,114],[20,1085,28,3,107,5,108]
+  ];
+  let spec = null;
+  for(const v of VERS){
+    const capBits = (v[3]*v[4] + v[5]*v[6]) * 8;
+    const hdrBits = 4 + (v[0] < 10 ? 8 : 16);
+    if(hdrBits + data.length * 8 <= capBits){ spec = v; break; }
+  }
+  if(!spec){ const ctx=canvas.getContext('2d'); canvas.width=240; canvas.height=40; ctx.fillText('Ссылка слишком длинная',10,24); return; }
+  const [ver, totalCw, ecLen, g1b, g1d, g2b, g2d] = spec;
+  const totalDataCw = g1b*g1d + g2b*g2d;
+  const bits = [];
+  const pushBits = (val, n) => { for(let i=n-1;i>=0;i--) bits.push((val>>i)&1); };
+  pushBits(4, 4);
+  pushBits(data.length, ver < 10 ? 8 : 16);
+  for(const b of data) pushBits(b, 8);
+  const maxBits = totalDataCw * 8;
+  for(let i=0;i<4 && bits.length<maxBits;i++) bits.push(0);
+  while(bits.length % 8) bits.push(0);
+  const dataCw = [];
+  for(let i=0;i<bits.length;i+=8){
+    let v=0; for(let j=0;j<8;j++) v=(v<<1)|bits[i+j]; dataCw.push(v);
+  }
+  for(let i=0; dataCw.length<totalDataCw; i++) dataCw.push(i%2===0 ? 0xEC : 0x11);
+
+  const GF_EXP = new Uint8Array(512), GF_LOG = new Uint8Array(256);
+  let x = 1;
+  for(let i=0;i<255;i++){ GF_EXP[i]=x; GF_LOG[x]=i; x<<=1; if(x&256) x^=0x11D; }
+  for(let i=255;i<512;i++) GF_EXP[i]=GF_EXP[i-255];
+  const gfMul = (a,b) => (a===0||b===0)?0:GF_EXP[GF_LOG[a]+GF_LOG[b]];
+  let poly = [1];
+  for(let i=0;i<ecLen;i++){
+    const next = new Array(poly.length+1).fill(0);
+    for(let j=0;j<poly.length;j++){ next[j]^=poly[j]; next[j+1]^=gfMul(poly[j],GF_EXP[i]); }
+    poly = next;
+  }
+  const rsEncode = block => {
+    const res = new Uint8Array(block.length + ecLen); res.set(block);
+    for(let i=0;i<block.length;i++){
+      const factor = res[i]; if(!factor) continue;
+      for(let j=0;j<poly.length;j++) res[i+j] ^= gfMul(poly[j], factor);
+    }
+    return res.slice(block.length);
+  };
+
+  const blocks = [], ecs = [];
+  let off = 0;
+  for(let i=0;i<g1b;i++){ const b=dataCw.slice(off, off+g1d); off+=g1d; blocks.push(b); ecs.push(rsEncode(b)); }
+  for(let i=0;i<g2b;i++){ const b=dataCw.slice(off, off+g2d); off+=g2d; blocks.push(b); ecs.push(rsEncode(b)); }
+  const codewords = [];
+  const maxD = Math.max(g1d, g2d);
+  for(let i=0;i<maxD;i++) for(const b of blocks) if(i<b.length) codewords.push(b[i]);
+  for(let i=0;i<ecLen;i++) for(const e of ecs) codewords.push(e[i]);
+
+  const sz = ver * 4 + 17;
+  const mat = Array.from({length:sz}, () => new Int8Array(sz).fill(-1));
+  const res = Array.from({length:sz}, () => new Uint8Array(sz));
+  const setFunc = (r,c,v) => { mat[r][c]=v?1:0; res[r][c]=1; };
+  const finder = (r0,c0) => {
+    for(let r=-1;r<=7;r++) for(let c=-1;c<=7;c++){
+      const rr=r0+r, cc=c0+c; if(rr<0||rr>=sz||cc<0||cc>=sz) continue;
+      const v=(r>=0&&r<=6&&(c===0||c===6))||(c>=0&&c<=6&&(r===0||r===6))||(r>=2&&r<=4&&c>=2&&c<=4);
+      setFunc(rr,cc,v?1:0);
+    }
+  };
+  finder(0,0); finder(0,sz-7); finder(sz-7,0);
+  const ALIGN = [[],[6,18],[6,22],[6,26],[6,30],[6,34],[6,22,38],[6,24,42],[6,26,46],[6,28,50],[6,30,54],[6,32,58],[6,34,62],[6,26,46,66],[6,26,48,70],[6,26,50,74],[6,30,54,78],[6,30,56,82],[6,30,58,86],[6,34,62,90]];
+  const ap = ALIGN[ver-1];
+  for(const r of ap) for(const c of ap){
+    if(res[r][c]) continue;
+    for(let dr=-2;dr<=2;dr++) for(let dc=-2;dc<=2;dc++){
+      setFunc(r+dr,c+dc,(Math.abs(dr)===2||Math.abs(dc)===2||(dr===0&&dc===0))?1:0);
+    }
+  }
+  for(let i=8;i<sz-8;i++){ if(!res[6][i]) setFunc(6,i,i%2===0); if(!res[i][6]) setFunc(i,6,i%2===0); }
+  setFunc(sz-8,8,1);
+  for(let i=0;i<9;i++){ if(i!==6){ if(!res[8][i]) setFunc(8,i,0); if(!res[i][8]) setFunc(i,8,0); } }
+  for(let i=0;i<8;i++){ setFunc(8,sz-1-i,0); if(i<7) setFunc(sz-1-i,8,0); }
+  if(ver>=7){
+    let vinfo = ver << 12;
+    let rem = vinfo;
+    for(let i=17;i>=12;i--) if((rem>>i)&1) rem ^= 0x1F25 << (i-12);
+    vinfo |= rem;
+    for(let i=0;i<18;i++){
+      const bit = (vinfo>>i)&1, a=Math.floor(i/3), b=sz-11+(i%3);
+      setFunc(a,b,bit); setFunc(b,a,bit);
+    }
+  }
+
+  let cwIdx=0, bitIdx=7, dir=-1, r=sz-1;
+  for(let c=sz-1;c>0;c-=2){
+    if(c===6) c--;
+    while(r>=0 && r<sz){
+      for(let dc=0;dc<2;dc++){
+        const cc=c-dc;
+        if(!res[r][cc]){
+          let bit=0;
+          if(cwIdx<codewords.length){
+            bit=(codewords[cwIdx]>>bitIdx)&1;
+            if(--bitIdx<0){ bitIdx=7; cwIdx++; }
+          }
+          mat[r][cc]=bit ^ (((r+cc)%2===0)?1:0);
+        }
+      }
+      r+=dir;
+    }
+    dir=-dir; r+=dir;
+  }
+
+  // Format bits for ECC=L (01), Mask=0 (000) -> BCH + mask 0x5412 => 0x77C4 (111011111000100)
+  const fmt = 0x77C4;
+  for(let i=0;i<15;i++){
+    const b=(fmt>>i)&1;
+    if(i<6) mat[i][8]=b; else if(i<8) mat[i+1][8]=b; else mat[sz-15+i][8]=b;
+    if(i<8) mat[8][sz-1-i]=b; else if(i<9) mat[8][15-i]=b; else mat[8][14-i]=b;
+  }
+
+  const scale = sz <= 45 ? 4 : 3;
+  canvas.width = sz * scale; canvas.height = sz * scale;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#FFFFFF'; ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.fillStyle = '#0C0D0F';
+  for(let y=0;y<sz;y++) for(let x=0;x<sz;x++) if(mat[y][x]===1) ctx.fillRect(x*scale,y*scale,scale,scale);
+}
+
+(async () => {
+  try{
+    await api('/api/me');
+    showApp();
+    await refreshAll();
+    setInterval(() => refreshStatus().catch(()=>{}), 4000);
+  }catch{
+    showLogin();
+  }
+})();
+</script>
+</body>
+</html>

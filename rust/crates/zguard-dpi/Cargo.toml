@@ -1,0 +1,20 @@
+[package]
+name = "zguard-dpi"
+description = "Stream A DPI bypass (Windows) and shared zapret2 strategy parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zguard-core = { path = "../zguard-core" }
+zguard-proto = { path = "../zguard-proto" }
+
+[target.'cfg(windows)'.dependencies]
+windivert-sys = "0.10"
+windows = { version = "0.48", features = ["Win32_Foundation"] }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,31 @@
+[package]
+name = "zguard-desktop"
+description = "Native Windows Z-Guard client (iced)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "Z-Guard"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+iced = { version = "0.14", features = ["tokio", "svg"] }
+resvg = "0.45"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tray-icon = "0.28"
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+zguard-core = { path = "../zguard-core" }
+zguard-dpi = { path = "../zguard-dpi" }
+zguard-proto = { path = "../zguard-proto" }
+zguard-windows = { path = "../zguard-windows" }
+
+[target.'cfg(windows)'.build-dependencies]
+resvg = "0.45"
+winres = "0.1"

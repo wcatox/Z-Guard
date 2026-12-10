@@ -1,0 +1,18 @@
+[package]
+name = "zguard-proto"
+description = "Z-Guard wire protocol: zguard:// links, wgobfs and udp2icmp:cgnat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+hkdf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
