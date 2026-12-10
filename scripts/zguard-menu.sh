@@ -4,7 +4,7 @@ set -u
 BIN="/opt/zguard/zguard-server"
 DATA="/opt/zguard/panel.json"
 CRED="/opt/zguard/panel-credentials.txt"
-REPO="${ZGUARD_REPO:-wcatox/z-guard}"
+REPO="${ZGUARD_REPO:-wcatox/Z-Guard}"
 
 GREEN='\033[1;32m'
 DIM='\033[0;37m'

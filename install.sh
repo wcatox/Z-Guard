@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Z-Guard Unified Rust Server Installer & Migrator (Ubuntu 22.04/24.04 & Debian 12+)
-# Usage: bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/z-guard/main/install.sh)
+# Usage: bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/install.sh)
 
-REPO="${ZGUARD_REPO:-wcatox/z-guard}"
+REPO="${ZGUARD_REPO:-wcatox/Z-Guard}"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "[ERROR] Запусти от root: sudo bash install.sh"

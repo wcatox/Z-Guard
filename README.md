@@ -1,17 +1,249 @@
+<div align="center">
+
 # Z-Guard
 
-Гибридный VPN + DPI-инструмент на базе **Rust (`gotatun`)**:
-- **Z-Guard Server (`zguard-server`)** — встроенный движок WireGuard на `gotatun` + гибридная обфускация `ICMP (CGNAT) + UDP (wgobfs)`, веб-панель с QR-кодами и CLI-меню `zguard`.
-- **Z-Guard Desktop (`zguard-desktop`)** — клиент для Windows (туннель + WinDivert DPI-обход + умный Split-DNS / маршрутизация).
-- **Z-Guard Android (`android`)** — Android VpnService-клиент с Rust JNI (`gotatun` + обфускация).
+**Персональный туннель и обход DPI на Rust**  
+WireGuard-совместимый протокол (`gotatun`) поверх обфусцированного UDP / ICMP CGNAT + локальный движок обхода DPI и Smart DNS
 
-## Быстрая установка сервера (Ubuntu/Debian)
+[![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange?logo=rust&logoColor=white)](rust/Cargo.toml)
+[![Linux VPS](https://img.shields.io/badge/Server-Ubuntu%20%7C%20Debian-E95420?logo=ubuntu&logoColor=white)](#часть-1-быстрое-развёртывание-сервера-vps)
+[![Windows](https://img.shields.io/badge/Client-Windows-0078D6?logo=windows&logoColor=white)](#часть-2-подключение-с-windows)
+[![Android](https://img.shields.io/badge/Client-Android%208.0%2B-3DDC84?logo=android&logoColor=white)](#часть-3-подключение-с-android)
+[![Docs](https://img.shields.io/badge/Docs-MkDocs%20Material-009688?logo=materialformkdocs&logoColor=white)](https://wcatox.github.io/Z-Guard/)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-    sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/z-guard/main/install.sh)
+[Возможности](#-что-это-и-как-работает) •
+[Режимы работы](#-режимы-маршрутизации-и-транспорты) •
+[Установка сервера](#часть-1-быстрое-развёртывание-сервера-vps) •
+[Клиенты](#часть-2-подключение-с-windows) •
+[Документация](https://wcatox.github.io/Z-Guard/) •
+[Частые вопросы](#-частые-вопросы-и-решение-проблем)
+
+</div>
+
+---
+
+## ⚡ Что это и как работает
+
+**Z-Guard** объединяет собственный сервер на VPS и нативные клиенты для Windows и Android:
+
+- **Сервер на Linux VPS (`zguard-server`)** — написан на Rust поверх `gotatun` (WireGuard), поддерживает маскировку трафика `wgobfs` и `udp2icmp:cgnat` (в том числе одновременно в гибридном режиме), встроенную веб-панель управления на `10.66.66.1:8080` и консольное меню `zguard`.
+- **Клиент для Windows (`zguard-desktop`)** — нативное приложение с иконкой в трее, Wintun-адаптером, локальным DPI-движком (`zguard-dpi` на WinDivert с `zapret2`/`winws2`-совместимыми правилами), умным DNS (`127.0.0.1:53`, поддержка DoT/DoH/plain) и синхронизацией списков `CloudSync`.
+- **Клиент для Android (`android`)** — приложение на базе `VpnService` и Rust JNI (`gotatun` + обфускация), с импортом профилей `zguard://`, умной маршрутизацией через Fake-IP (`198.18.0.0/15`), выбором приложений и Smart DNS.
+
+---
+
+## 🔀 Режимы маршрутизации и транспорты
+
+### Режимы маршрутизации
+
+| Режим | Как называется в UI | Принцип работы |
+| :--- | :--- | :--- |
+| **Split** (`electrovelik`) | Windows: **Раздельная маршрутизация**<br>Android: **Умная (списки)** | Через туннель идут только домены из `vpn-domains.txt` и заданные подсети. Домены из `direct-dpi.txt` открываются напрямую через локальный DPI-обход (на Windows). Недоступные хосты автоматически добавляются в `autohostlist.txt`. |
+| **Full** (`full`) | **Весь трафик** | Весь трафик устройства направляется в зашифрованный туннель. На Android можно дополнительно ограничить туннель только выбранными приложениями. |
+
+### Поддерживаемые транспорты обфускации
+
+| Транспорт | Описание | Где работает |
+| :--- | :--- | :--- |
+| `hybrid` | Одновременный приём **ICMP CGNAT** и **UDP `wgobfs`** на одном сервере — клиент может переключаться без перенастройки VPS | Сервер (`zguard-server`) |
+| `icmp_cgnat` | Инкапсуляция WireGuard-пакетов в ICMP Echo с обфускацией `wgobfs` и восстановлением ID за CGNAT | Сервер, Windows, Android |
+| `udp_wgobfs` | WireGuard поверх UDP с потоковой обфускацией заголовков и полезной нагрузки (`wgobfs`) | Сервер, Windows, Android |
+
+---
+
+## 🚀 Быстрый старт
+
+### Часть 1. Быстрое развёртывание сервера (VPS)
+
+Поддерживаются **Ubuntu 22.04 / 24.04** и **Debian 12+** (`x86_64` / `aarch64`). Выполните на сервере:
+
+```bash
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/install.sh)
+```
+
+Скрипт интерактивно предложит выбрать:
+1. **Транспорт** (`hybrid` — рекомендуется, `icmp_cgnat` или `udp_wgobfs`).
+2. **Порт WireGuard** (по умолчанию `51820`).
+3. **Доступ к веб-панели** (по умолчанию только внутри туннеля `10.66.66.1:8080`).
 
 После установки:
-- Интерактивное меню управления и обновлений на VPS: `zguard`
-- Веб-панель доступна внутри туннеля: `http://10.66.66.1:8080`
+- Вызовите `zguard` в терминале VPS для открытия меню управления (статус, ссылки `zguard://`, смена транспорта, сброс пароля, логи, включение TCP BBR, обновления).
+- Пароль от веб-панели сохраняется в `/opt/zguard/panel-credentials.txt`.
+- Подключитесь клиентом и откройте веб-панель: **`http://10.66.66.1:8080`**.
 
-## Лицензия
-[MIT](LICENSE)
+> [!TIP]
+> Нужен бесплатный VPS? Подробная пошаговая инструкция по развёртыванию на **Oracle Cloud Always Free** (лимиты, настройка Security Lists и `nftables`/`iptables`) находится в [`docs/oracle-cloud.md`](docs/oracle-cloud.md) и на [сайте документации](https://wcatox.github.io/Z-Guard/oracle-cloud/).
+
+---
+
+### Часть 2. Подключение с Windows
+
+1. Скачайте или соберите клиент `zguard-desktop.exe` (рядом должны лежать `wintun.dll`, `WinDivert.dll`, `WinDivert64.sys`).
+2. Запустите `zguard-desktop.exe` — приложение свернётся/откроется в трее и поднимет Wintun-адаптер.
+3. Скопируйте ссылку **`zguard://...`** из веб-панели (`http://10.66.66.1:8080`) или консольного меню `zguard` и импортируйте её в окне клиента.
+4. Выберите режим (**Раздельная маршрутизация** или **Весь трафик**) и нажмите **Подключить**.
+
+> [!TIP]
+> Размещайте папку с клиентом по пути **без кириллицы и лишних пробелов** (например, `C:\Z-Guard\`). Клиенту требуются права администратора (вшит манифест `requireAdministrator`) для создания Wintun-адаптера, управления маршрутами и работы драйвера WinDivert.
+
+Настройки и списки (редактируются прямо в интерфейсе или в папке клиента):
+- `vpn-domains.txt` — домены, которые идут через WireGuard-туннель.
+- `direct-dpi.txt` — домены, которые идут напрямую с обходом DPI.
+- `autohostlist.txt` — список автообучения при сбоях TLS-соединения.
+- `smart-dns-domains.txt` — домены для резолвинга через персональный Smart DNS.
+- `dpi-config.lua` — правила обхода DPI (поддерживает пресеты и кастомные флаги `zapret2` / `winws2`).
+- **CloudSync** — автоматическая синхронизация списков и `dpi-config.lua` с веб-панелью сервера.
+
+---
+
+### Часть 3. Подключение с Android
+
+1. Установите APK (поддерживается `arm64-v8a`, Android 8.0+ / `minSdk 26`).
+2. Откройте приложение, вставьте ссылку **`zguard://...`** (или отсканируйте QR-код из веб-панели).
+3. Нажмите кнопку подключения и подтвердите системный запрос на создание VPN (`VpnService`).
+4. При необходимости выберите режим (**Умная (списки)** с Fake-IP или **Весь трафик**), транспорт (`Из профиля`, `ICMP CGNAT`, `UDP wgobfs`) и фильтр по приложениям.
+
+---
+
+## 🛠 Для продвинутых пользователей
+
+<details>
+<summary><b>Архитектура и структура репозитория</b></summary>
+
+```text
+Z-Guard/
+├── install.sh                     # Автоустановщик и мигратор сервера (Ubuntu / Debian)
+├── scripts/zguard-menu.sh         # Консольное меню управления `zguard` на VPS
+├── docs/                          # Документация MkDocs Material
+│   ├── index.md
+│   └── oracle-cloud.md
+├── rust/                          # Cargo workspace (v0.2.0)
+│   ├── crates/
+│   │   ├── zguard-proto/          # Протокол, ссылки zguard://, wgobfs, udp2icmp
+│   │   ├── zguard-core/           # Списки доменов, Smart DNS (DoT/DoH/plain), CloudSync
+│   │   ├── zguard-dpi/            # Локальный DPI-движок (WinDivert + парсер zapret2/Lua)
+│   │   ├── zguard-windows/        # Wintun-адаптер, маршруты iphlpapi, процессы
+│   │   ├── zguard-desktop/        # Windows GUI-клиент на iced + трей
+│   │   ├── zguard-cli/            # Консольный клиент и диагностические пробы
+│   │   └── zguard-server/         # Сервер (gotatun + wgobfs/ICMP + axum веб-панель + updater)
+│   └── assets/                    # Fake TLS/QUIC/STUN/Discord бинарники и WinDivert lib/def
+└── android/                       # Android-клиент (Kotlin + VpnService)
+    ├── app/                       # UI, настройки, VPN-сервис
+    └── rust-jni/                  # Rust JNI-библиотека (gotatun + Fake-IP DNS + транспорт)
+```
+
+</details>
+
+<details>
+<summary><b>Настройка DPI-стратегий (<code>dpi-config.lua</code>) и списков маршрутизации</b></summary>
+
+В `dpi-config.lua` можно использовать либо Lua-таблицу `zguard = { ... }`, либо чистый формат аргументов `zapret2` / `winws2` (разделитель профилей — `--new`).
+
+Пример базовой конфигурации:
+
+```lua
+zguard = {
+  autohostlist = {
+    enabled = true,
+    fail_threshold = 3,
+    fail_time = 60,
+    stall_timeout_secs = 5,
+  },
+
+  zapret2 = [[
+--filter-tcp=443 --filter-l7=tls --hostlist=direct-dpi.txt --out-range=-d10 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:repeats=6 --lua-desync=multisplit:pos=1,midsld
+--new
+--filter-udp=443 --filter-l7=quic --hostlist=direct-dpi.txt --out-range=-d10 --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=11
+--new
+--filter-tcp=443 --filter-l7=tls --hostlist-exclude=direct-dpi.txt --hostlist-exclude=vpn-domains.txt --hostlist-auto=autohostlist.txt --hostlist-auto-fail-threshold=3 --hostlist-auto-fail-time=60 --out-range=-d10 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld
+  ]]
+}
+```
+
+Поддерживаемые параметры `zguard-dpi`:
+- **Фильтры**: `--filter-tcp`, `--filter-udp`, `--filter-l7` (`tls`, `quic`, `discord`, `stun`), `--out-range`.
+- **Списки**: `--hostlist`, `--hostlist-exclude`, `--hostlist-auto`, `--hostlist-auto-fail-threshold`, `--hostlist-auto-fail-time`.
+- **Действия (`--lua-desync` / `--dpi-desync`)**: `fake` (`blob=fake_default_tls` / `fake_default_quic`, `tcp_md5`, `badsum`, `tcp_seq`, `ip_ttl`, `repeats`), `multisplit`, `multidisorder` с позициями (`1`, `midsld`, `sni`, `sniext+1`).
+
+</details>
+
+<details>
+<summary><b>Сборка из исходников (Rust и Android)</b></summary>
+
+#### Сервер (`zguard-server`, Linux)
+```bash
+cd rust
+cargo build --release -p zguard-server
+```
+
+#### Клиент для Windows (`zguard-desktop`, MSVC)
+Требуется toolchain `stable-x86_64-pc-windows-msvc` и MSVC Build Tools 2022:
+```powershell
+cd rust
+cargo +stable-x86_64-pc-windows-msvc build --release -p zguard-desktop
+```
+
+#### Тесты и линтер
+```bash
+cd rust
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+#### Клиент для Android
+1. Соберите JNI-библиотеку под `arm64-v8a` в `android/rust-jni/` (с установленным Android NDK и таргетом `aarch64-linux-android`).
+2. Соберите APK через Gradle:
+```bash
+cd android
+./gradlew assembleRelease
+```
+
+</details>
+
+---
+
+## ❓ Частые вопросы и решение проблем
+
+<details>
+<summary><b>Туннель подключается, но сайты не открываются / нет handshake</b></summary>
+
+1. **Проверьте фаервол облачного провайдера** (особенно в Oracle Cloud / AWS / GCP): должны быть открыты входящие **UDP** на выбранном порту (по умолчанию `51820`) и **ICMP** (для транспорта `icmp_cgnat` / `hybrid`).
+2. Проверьте статус сервиса на VPS командой `zguard` → пункт `1` (должны быть активны `zguard-server.service` и интерфейс `zg0`).
+3. Если провайдер режет один из протоколов, переключите транспорт в меню `zguard` или в клиенте между `icmp_cgnat` и `udp_wgobfs`.
+
+</details>
+
+<details>
+<summary><b>Конфликт с антивирусом или другим DPI-обходом на Windows</b></summary>
+
+- Драйвер **WinDivert** и **Wintun** могут блокироваться строгими настройками антивируса — добавьте папку с `zguard-desktop.exe` в исключения.
+- Не запускайте параллельно с другими утилитами на базе WinDivert (`winws`, `winws2`, `zapret` и т.п.) — перехватчики будут мешать друг другу.
+
+</details>
+
+<details>
+<summary><b>В режиме «Раздельная маршрутизация» сайты из <code>vpn-domains.txt</code> идут мимо VPN</b></summary>
+
+> [!NOTE]
+> При включённом **DoH (DNS-over-HTTPS)** в браузере запросы уходят в обход локального DNS `127.0.0.1:53`, поэтому клиент не видит обращение к домену и не может динамически направить его в туннель.
+
+Отключите встроенный DoH в настройках браузера (Chrome / Edge / Firefox) — при необходимости используйте встроенный **Smart DNS** (DoT/DoH) внутри самого Z-Guard.
+
+</details>
+
+<details>
+<summary><b>Как обновить сервер</b></summary>
+
+Подключитесь к VPS по SSH, запустите `zguard` и выберите пункт **6) Проверить и установить обновление с GitHub**, либо обновитесь из веб-панели `http://10.66.66.1:8080`. Настройки и клиенты в `/opt/zguard/panel.json` сохраняются.
+
+</details>
+
+---
+
+## 📄 Документация и лицензия
+
+- 📖 Полная документация: **[wcatox.github.io/Z-Guard](https://wcatox.github.io/Z-Guard/)**
+- ☁️ Гайд по бесплатному VPS: **[Сервер на Oracle Cloud](docs/oracle-cloud.md)**
+- 🔒 Политика безопасности: **[SECURITY.md](SECURITY.md)**
+- ⚖️ Лицензия: **[MIT](LICENSE)**

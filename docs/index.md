@@ -11,7 +11,7 @@
 ## Быстрая установка сервера
 
 ```bash
-sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/z-guard/main/install.sh)
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/install.sh)
 ```
 
 После установки:
