@@ -16,11 +16,10 @@ uci_get() {
 start_service() {
 	[ "$(uci_get enabled)" = "1" ] || return 0
 
-	[ -x "$PROG" ] || { echo "zguard: $PROG is missing" >&2; return 1; }
-	[ -f "$PROFILE" ] || { echo "zguard: $PROFILE is missing" >&2; return 1; }
-
 	local link mode transport ifname dns_listen router_nat
 	link="$(uci_get link)"
+	[ -x "$PROG" ] || { echo "zguard: $PROG is missing" >&2; return 1; }
+	[ -f "$PROFILE" ] || [ -n "$link" ] || { echo "zguard: $PROFILE or link is missing" >&2; return 1; }
 	mode="$(uci_get mode)"; mode="${mode:-split}"
 	transport="$(uci_get transport)"; transport="${transport:-auto}"
 	ifname="$(uci_get ifname)"; ifname="${ifname:-zg0}"
