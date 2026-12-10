@@ -8,6 +8,8 @@
 use anyhow::Result;
 
 #[cfg(target_os = "linux")]
+mod dpi;
+#[cfg(target_os = "linux")]
 mod routes;
 #[cfg(target_os = "linux")]
 mod tun;
@@ -48,6 +50,7 @@ mod client {
         upstream_dns: Option<Ipv4Addr>,
         lists_dir: PathBuf,
         router_nat: bool,
+        dpi: bool,
     }
 
     pub fn main() -> Result<()> {
@@ -136,10 +139,12 @@ mod client {
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut dns_task = None;
+        let mut ip_cache = None;
         if routing == RoutingMode::Split {
             let proxy = Arc::new(build_dns_proxy(
-                &profile, lists.clone(), peer_ip, dyn_routes, &logs, args.upstream_dns,
+                &profile, lists.clone(), peer_ip, dyn_routes.clone(), &logs, args.upstream_dns,
             )?);
+            ip_cache = Some(proxy.ip_cache());
             let serve = proxy.clone();
             let rx = stop_rx.clone();
             let listen = args.dns_listen;
@@ -153,6 +158,30 @@ mod client {
             }));
             println!("dns proxy listening on {listen}");
         }
+
+        let _dpi_guard = if args.dpi {
+            match dpi::start(dpi::LinuxDpiConfig {
+                queue_num: 200,
+                ifname: args.ifname.clone(),
+                vps_ip: peer_ip,
+                lists_dir: args.lists_dir.clone(),
+                lists: lists.clone(),
+                routes: Some(dyn_routes),
+                ip_cache,
+                logs: logs.clone(),
+            }) {
+                Ok(guard) => {
+                    println!("linux NFQUEUE DPI bypass started (queue 200)");
+                    Some(guard)
+                }
+                Err(error) => {
+                    eprintln!("warning: DPI bypass disabled: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         if !profile.routing.lists_url.trim().is_empty() {
             let sync = Arc::new(CloudSync::new(
@@ -345,6 +374,9 @@ mod client {
         if args.router_nat {
             routes::teardown_nat();
         }
+        if args.dpi {
+            dpi::teardown_dpi_nft();
+        }
     }
 
     impl Args {
@@ -359,6 +391,7 @@ mod client {
                 upstream_dns: None,
                 lists_dir: PathBuf::from("/etc/zguard"),
                 router_nat: false,
+                dpi: false,
             };
 
             let mut iterator = std::env::args().skip(1);
@@ -392,6 +425,7 @@ mod client {
                         args.lists_dir = PathBuf::from(value(&mut iterator, "--lists-dir")?)
                     }
                     "--router-nat" => args.router_nat = true,
+                    "--dpi" => args.dpi = true,
                     "--help" | "-h" => {
                         println!(
                             "zguard-client [--profile <path> | --link <zguard://...>] \

@@ -65,6 +65,8 @@ return view.extend({
 				getServiceStatus(),
 				L.resolveDefault(callDeviceStatus(ifname), null),
 				L.resolveDefault(fs.read('/etc/zguard/vpn-domains.txt'), ''),
+				L.resolveDefault(fs.read('/etc/zguard/direct-dpi.txt'), ''),
+				L.resolveDefault(fs.read('/etc/zguard/autohostlist.txt'), ''),
 				L.resolveDefault(fs.read('/etc/zguard/smart-dns-domains.txt'), '')
 			]);
 		});
@@ -74,7 +76,9 @@ return view.extend({
 		var status = data[0],
 		    dev = data[1],
 		    vpnDomains = data[2] || '',
-		    smartDomains = data[3] || '';
+		    directDpiDomains = data[3] || '',
+		    autoDomains = data[4] || '',
+		    smartDomains = data[5] || '';
 
 		var map, section, o;
 
@@ -110,6 +114,10 @@ return view.extend({
 
 		o = section.option(form.Flag, 'router_nat', _('Masquerade & Forward LAN'),
 			_('Allow LAN clients to route through the tunnel (nftables forward + masquerade + MSS clamp).'));
+		o.default = '1';
+
+		o = section.option(form.Flag, 'dpi', _('DPI bypass & AutoHostList (NFQUEUE)'),
+			_('Requires kmod-nft-queue. Applies dpi-config.lua to direct-dpi.txt and auto-learns blocked domains into autohostlist.txt.'));
 		o.default = '1';
 
 		o = section.option(form.Flag, 'dns_redirect', _('Intercept router DNS (dnsmasq)'),
@@ -149,6 +157,24 @@ return view.extend({
 		o.cfgvalue = function() { return vpnDomains; };
 		o.write = function(section_id, formvalue) {
 			return fs.write('/etc/zguard/vpn-domains.txt', (formvalue || '').replace(/\r\n/g, '\n'));
+		};
+		o.remove = function() {};
+
+		o = listsSec.option(form.TextValue, '_direct_dpi', _('Direct + DPI bypass (direct-dpi.txt)'),
+			_('One domain per line. Opened directly with NFQUEUE TLS/QUIC DPI bypass.'));
+		o.rows = 6;
+		o.cfgvalue = function() { return directDpiDomains; };
+		o.write = function(section_id, formvalue) {
+			return fs.write('/etc/zguard/direct-dpi.txt', (formvalue || '').replace(/\r\n/g, '\n'));
+		};
+		o.remove = function() {};
+
+		o = listsSec.option(form.TextValue, '_auto_domains', _('AutoHostList (autohostlist.txt)'),
+			_('Automatically learned domains when TLS/SYN stalls are detected.'));
+		o.rows = 6;
+		o.cfgvalue = function() { return autoDomains; };
+		o.write = function(section_id, formvalue) {
+			return fs.write('/etc/zguard/autohostlist.txt', (formvalue || '').replace(/\r\n/g, '\n'));
 		};
 		o.remove = function() {};
 

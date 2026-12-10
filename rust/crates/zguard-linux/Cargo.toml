@@ -16,4 +16,5 @@ gotatun.workspace = true
 libc.workspace = true
 tokio = { workspace = true, features = ["signal", "process"] }
 zguard-core = { path = "../zguard-core" }
+zguard-dpi = { path = "../zguard-dpi" }
 zguard-proto = { path = "../zguard-proto" }

@@ -40,7 +40,7 @@ teardown_dnsmasq() {
 start_service() {
 	[ "$(uci_get enabled)" = "1" ] || { teardown_dnsmasq; return 0; }
 
-	local link mode transport ifname dns_listen dns_redirect upstream_dns router_nat
+	local link mode transport ifname dns_listen dns_redirect upstream_dns router_nat dpi
 	link="$(uci_get link)"
 	[ -x "$PROG" ] || { echo "zguard: $PROG is missing" >&2; return 1; }
 	[ -f "$PROFILE" ] || [ -n "$link" ] || { echo "zguard: $PROFILE or link is missing" >&2; return 1; }
@@ -55,6 +55,7 @@ start_service() {
 	dns_redirect="$(uci_get dns_redirect)"; dns_redirect="${dns_redirect:-1}"
 	upstream_dns="$(uci_get upstream_dns)"; upstream_dns="${upstream_dns:-77.88.8.8}"
 	router_nat="$(uci_get router_nat)"; router_nat="${router_nat:-1}"
+	dpi="$(uci_get dpi)"; dpi="${dpi:-1}"
 
 	setup_dnsmasq "$mode" "$dns_listen" "$dns_redirect"
 
@@ -65,6 +66,7 @@ start_service() {
 	[ "$transport" != "auto" ] && set -- "$@" --transport "$transport"
 	[ -n "$upstream_dns" ] && set -- "$@" --upstream-dns "$upstream_dns"
 	[ "$router_nat" = "1" ] && set -- "$@" --router-nat
+	[ "$dpi" = "1" ] && set -- "$@" --dpi
 
 	procd_open_instance zguard
 	procd_set_param command "$PROG" "$@"
