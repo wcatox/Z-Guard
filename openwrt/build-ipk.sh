@@ -130,8 +130,8 @@ pack() {
 	printf '2.0\n' >"$stage/debian-binary"
 	tar $TARFLAGS -czf "$stage/data.tar.gz" -C "$payload" .
 	tar $TARFLAGS -czf "$stage/control.tar.gz" -C "$control" .
-	# outer archive stays uncompressed: opkg reads .ipk as a tar
-	tar $TARFLAGS -cf "$ipk" -C "$stage" debian-binary control.tar.gz data.tar.gz
+	# OpenWrt opkg expects a gzip-compressed tar (.tar.gz) for .ipk
+	tar $TARFLAGS -czf "$ipk" -C "$stage" ./debian-binary ./data.tar.gz ./control.tar.gz
 	rm -rf "$stage"
 
 	ls -l "$ipk"
