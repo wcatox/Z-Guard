@@ -35,6 +35,7 @@ mod client {
     };
     use zguard_proto::{Profile, Transport};
 
+    use crate::dpi;
     use crate::routes::{self, LinuxRouteSink};
     use crate::tun;
 

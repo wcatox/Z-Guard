@@ -34,7 +34,8 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use anyhow::{bail, Context, Result};
-    use zguard_core::{is_cis_tld, is_unsafe_ip, normalize_domain};
+    use zguard_core::is_unsafe_ip;
+    use zguard_core::lists::{is_cis_tld, normalize_domain};
     use zguard_dpi::assets::{DISCORD_DISCOVERY, QUIC_INITIAL, STUN, TLS_CLIENT_HELLO};
     use zguard_dpi::checksum::fix_ipv4_checksums;
     use zguard_dpi::strategy::{
@@ -760,8 +761,8 @@ mod imp {
 
     fn send_udp_fakes(raw_fd: libc::c_int, pkt: &[u8], ihl: usize, rule: &UdpRule) {
         let blob = match rule.fake_blob {
-            UdpFakeBlob::Quic => QUIC_INITIAL,
-            UdpFakeBlob::Discord => DISCORD_DISCOVERY,
+            UdpFakeBlob::QuicInitial => QUIC_INITIAL,
+            UdpFakeBlob::DiscordDiscovery => DISCORD_DISCOVERY,
             UdpFakeBlob::Stun => STUN,
         };
         for _ in 0..rule.repeats.max(1) {
@@ -807,9 +808,10 @@ mod imp {
     fn udp_payload_matches(kind: UdpFakeKind, payload: &[u8]) -> bool {
         match kind {
             UdpFakeKind::QuicInitial => !payload.is_empty() && (payload[0] & 0x80) != 0 && payload.len() >= 1200,
-            UdpFakeKind::Discord => payload.len() >= 70 && payload[0] == 0x00 && payload[1] == 0x01,
-            UdpFakeKind::Stun => payload.len() >= 20 && payload[0] == 0x00 && payload[1] == 0x01,
-            UdpFakeKind::Any => !payload.is_empty(),
+            UdpFakeKind::DiscordStun => {
+                (payload.len() >= 70 && payload[0] == 0x00 && payload[1] == 0x01)
+                    || (payload.len() >= 20 && payload[0] == 0x00 && payload[1] == 0x01)
+            }
         }
     }
 
