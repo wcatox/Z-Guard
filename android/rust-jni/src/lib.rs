@@ -1,10 +1,12 @@
+mod dns;
 mod transport;
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -16,15 +18,24 @@ use gotatun::x25519::{PublicKey, StaticSecret};
 use jni::objects::{JClass, JObject, JString, JValue};
 use jni::sys::{jint, jlong, jstring};
 use jni::JNIEnv;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::unix::AsyncFd;
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
-use zguard_core::{LogBuffer, TransportMode};
+use zguard_core::dns::SmartResolver;
+use zguard_core::lists::{DomainSet, ListStore};
+use zguard_core::sync::CloudSync;
+use zguard_core::{LogBuffer, RoutingMode, TransportMode};
 use zguard_proto::{Profile, Transport};
 
+use dns::{
+    build_a_response, build_empty_noerror, extract_a_records, parse_question, wrap_ipv4_udp,
+    FakeIpNat,
+};
 use transport::{ProtectFd, ProtectedObfsFactory};
+
+const SMART_DNS_LISTEN_IP: Ipv4Addr = Ipv4Addr::new(10, 66, 66, 254);
 
 static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
 
@@ -83,6 +94,30 @@ impl IpRecv for AndroidTunRx {
 
 type AndroidDevice = Device<(ProtectedObfsFactory, AndroidTunTx, AndroidTunRx)>;
 
+#[derive(Debug, Default, Deserialize)]
+struct TunnelOptions {
+    #[serde(default)]
+    routing_mode: String,
+    #[serde(default)]
+    transport_override: String,
+    #[serde(default)]
+    smart_dns: String,
+    #[serde(default)]
+    vpn_dns: String,
+    #[serde(default)]
+    custom_vpn: String,
+    #[serde(default)]
+    custom_direct: String,
+    #[serde(default = "default_true")]
+    cloud_sync: bool,
+    #[serde(default)]
+    data_dir: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 struct TunnelHandle {
     runtime: Option<tokio::runtime::Runtime>,
     device: Option<AndroidDevice>,
@@ -92,6 +127,9 @@ struct TunnelHandle {
     rx_bytes: Arc<AtomicU64>,
     tx_bytes: Arc<AtomicU64>,
     logs: Arc<LogBuffer>,
+    lists: Arc<ListStore>,
+    nat: Arc<Mutex<FakeIpNat>>,
+    synced_subnets: Arc<RwLock<Vec<String>>>,
 }
 
 #[derive(Serialize)]
@@ -104,6 +142,8 @@ struct ProfileSummary {
     address: String,
     server_ip: String,
     vpn_dns: String,
+    lists_url: String,
+    routing_mode: String,
     mtu: u16,
 }
 
@@ -113,6 +153,12 @@ struct StatusSnapshot {
     ping_ms: i64,
     rx_bytes: u64,
     tx_bytes: u64,
+    fake_ips: usize,
+    vpn_domains: usize,
+    direct_domains: usize,
+    smart_domains: usize,
+    sync_gen: u64,
+    synced_subnets: Vec<String>,
     logs: String,
 }
 
@@ -146,6 +192,8 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_decodeProfile(
                 address: addr,
                 server_ip: p.wg.server_ip,
                 vpn_dns: p.routing.vpn_dns,
+                lists_url: p.routing.lists_url,
+                routing_mode: p.routing.mode,
                 mtu: p.wg.mtu.clamp(1280, 1420),
             })
             .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()}).to_string())
@@ -173,6 +221,7 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_startTunnel(
     tun_fd: jint,
     link: JString,
     resolved_ip: JString,
+    options_json: JString,
 ) -> jlong {
     set_last_error("");
     let raw_link: String = match env.get_string(&link) {
@@ -186,6 +235,11 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_startTunnel(
         .get_string(&resolved_ip)
         .map(Into::into)
         .unwrap_or_default();
+    let opts_raw: String = env
+        .get_string(&options_json)
+        .map(Into::into)
+        .unwrap_or_default();
+    let opts: TunnelOptions = serde_json::from_str(&opts_raw).unwrap_or_default();
 
     let jvm = match env.get_java_vm() {
         Ok(vm) => Arc::new(vm),
@@ -214,13 +268,61 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_startTunnel(
         }
     });
 
-    match start_inner(tun_fd, &raw_link, &ip_hint, protect) {
+    match start_inner(tun_fd, &raw_link, &ip_hint, opts, protect) {
         Ok(handle) => Box::into_raw(Box::new(handle)) as jlong,
         Err(e) => {
             set_last_error(format!("{e:#}"));
             0
         }
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_syncListsNow(
+    mut env: JNIEnv,
+    _class: JClass,
+    lists_url: JString,
+    data_dir: JString,
+) -> jstring {
+    let url: String = env.get_string(&lists_url).map(Into::into).unwrap_or_default();
+    let dir: String = env.get_string(&data_dir).map(Into::into).unwrap_or_default();
+    let res = sync_once_blocking(&url, &dir);
+    let json = match res {
+        Ok(v) => v.to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }).to_string(),
+    };
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_getListsSummary(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) -> jstring {
+    let dir: String = env.get_string(&data_dir).map(Into::into).unwrap_or_default();
+    let base = list_dir_from(&dir);
+    let json = match ListStore::new(&base) {
+        Ok(store) => {
+            let snap = store.snapshot();
+            let bundle_path = base.join("bundle-subnets.json");
+            let subnets: Vec<String> = std::fs::read(&bundle_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            serde_json::json!({
+                "ok": true,
+                "vpn_domains": snap.vpn.len(),
+                "direct_domains": snap.direct.len(),
+                "smart_domains": snap.smart.len(),
+                "auto_domains": snap.auto.len(),
+                "subnets": subnets,
+            })
+            .to_string()
+        }
+        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+    };
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -235,17 +337,36 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_pollState(
             ping_ms: -1,
             rx_bytes: 0,
             tx_bytes: 0,
+            fake_ips: 0,
+            vpn_domains: 0,
+            direct_domains: 0,
+            smart_domains: 0,
+            sync_gen: 0,
+            synced_subnets: Vec::new(),
             logs: String::new(),
         }
     } else {
         let h = unsafe { &*(handle as *const TunnelHandle) };
         let lines = h.logs.snapshot();
-        let start = lines.len().saturating_sub(80);
+        let start = lines.len().saturating_sub(120);
+        let lsnap = h.lists.snapshot();
+        let fake_ips = h.nat.lock().map(|n| n.fake_count()).unwrap_or(0);
+        let synced_subnets = h
+            .synced_subnets
+            .read()
+            .map(|v| v.clone())
+            .unwrap_or_default();
         StatusSnapshot {
             connected: h.connected.load(Ordering::Relaxed),
             ping_ms: h.ping_ms.load(Ordering::Relaxed),
             rx_bytes: h.rx_bytes.load(Ordering::Relaxed),
             tx_bytes: h.tx_bytes.load(Ordering::Relaxed),
+            fake_ips,
+            vpn_domains: lsnap.vpn.len(),
+            direct_domains: lsnap.direct.len(),
+            smart_domains: lsnap.smart.len(),
+            sync_gen: h.lists.sync_generation(),
+            synced_subnets,
             logs: lines[start..].join("\n"),
         }
     };
@@ -273,10 +394,83 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_stopTunnel(
     }
 }
 
+fn list_dir_from(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        PathBuf::from("/data/local/tmp/zguard_lists")
+    } else {
+        PathBuf::from(trimmed).join("zguard_lists")
+    }
+}
+
+fn sync_once_blocking(lists_url: &str, data_dir: &str) -> Result<serde_json::Value> {
+    let dir = list_dir_from(data_dir);
+    let lists = Arc::new(ListStore::new(&dir)?);
+    let logs = Arc::new(LogBuffer::new(32));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let changed = rt.block_on(async {
+        let sync = CloudSync::new(lists_url, &dir, lists.clone(), logs);
+        sync.sync_once().await
+    })?;
+
+    // Extract subnets from bundle.json if endpoint returned it directly
+    let subnets = rt
+        .block_on(fetch_bundle_subnets(lists_url))
+        .unwrap_or_default();
+    if !subnets.is_empty() {
+        let _ = std::fs::write(
+            dir.join("bundle-subnets.json"),
+            serde_json::to_vec(&subnets).unwrap_or_default(),
+        );
+    }
+
+    let snap = lists.snapshot();
+    Ok(serde_json::json!({
+        "ok": true,
+        "changed": changed,
+        "vpn_domains": snap.vpn.len(),
+        "direct_domains": snap.direct.len(),
+        "smart_domains": snap.smart.len(),
+        "subnets": subnets,
+    }))
+}
+
+async fn fetch_bundle_subnets(lists_url: &str) -> Result<Vec<String>> {
+    let base = lists_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = format!("{base}/bundle.json");
+    let rest = url.strip_prefix("http://").ok_or_else(|| anyhow!("non-http"))?;
+    let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = format!("/{path}");
+    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+        (h, p.parse::<u16>().unwrap_or(80))
+    } else {
+        (host_port, 80)
+    };
+    let mut stream = timeout(Duration::from_secs(4), TcpStream::connect((host, port))).await??;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    let mut raw = Vec::new();
+    timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await??;
+    let body = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| &raw[i + 4..])
+        .unwrap_or(&raw);
+    let bundle = zguard_proto::CloudBundle::from_json(body)?;
+    Ok(bundle.subnets)
+}
+
 fn start_inner(
     tun_fd: i32,
     raw_link: &str,
     ip_hint: &str,
+    opts: TunnelOptions,
     protect: ProtectFd,
 ) -> Result<TunnelHandle> {
     if tun_fd < 0 {
@@ -289,9 +483,20 @@ fn start_inner(
     }
 
     let profile = Profile::decode_link(raw_link).context("decode zguard:// link")?;
-    let mode = match profile.transport_kind() {
-        Transport::UdpWgobfs => TransportMode::UdpWgobfs,
-        Transport::IcmpCgnat => TransportMode::IcmpCgnat,
+    let mode = match opts.transport_override.as_str() {
+        "udp_wgobfs" => TransportMode::UdpWgobfs,
+        "icmp_cgnat" => TransportMode::IcmpCgnat,
+        _ => match profile.transport_kind() {
+            Transport::UdpWgobfs => TransportMode::UdpWgobfs,
+            Transport::IcmpCgnat => TransportMode::IcmpCgnat,
+        },
+    };
+    let routing_mode = if opts.routing_mode == "full"
+        || (opts.routing_mode.is_empty() && profile.routing.mode == "full")
+    {
+        RoutingMode::Full
+    } else {
+        RoutingMode::Split
     };
 
     let peer_ip: Ipv4Addr = ip_hint
@@ -309,6 +514,36 @@ fn start_inner(
         .server_ip
         .parse()
         .unwrap_or(Ipv4Addr::new(10, 66, 66, 1));
+    let client_tun_ip: Ipv4Addr = profile
+        .wg
+        .address
+        .split('/')
+        .next()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(Ipv4Addr::new(10, 66, 66, 2));
+    let vpn_dns_ip: Ipv4Addr = if !opts.vpn_dns.trim().is_empty() {
+        opts.vpn_dns.trim().parse().unwrap_or(Ipv4Addr::new(1, 1, 1, 1))
+    } else {
+        profile
+            .routing
+            .vpn_dns
+            .trim()
+            .parse()
+            .unwrap_or(Ipv4Addr::new(1, 1, 1, 1))
+    };
+
+    let list_dir = list_dir_from(&opts.data_dir);
+    let lists = Arc::new(ListStore::new(&list_dir).context("init ListStore")?);
+    let custom_vpn = Arc::new(DomainSet::from_text(&opts.custom_vpn));
+    let custom_direct = Arc::new(DomainSet::from_text(&opts.custom_direct));
+    let smart_dns_target = Arc::new(opts.smart_dns.trim().to_string());
+    let smart_resolver = SmartResolver::new().ok().map(Arc::new);
+
+    let cached_subnets: Vec<String> = std::fs::read(list_dir.join("bundle-subnets.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let synced_subnets = Arc::new(RwLock::new(cached_subnets));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -316,24 +551,38 @@ fn start_inner(
         .build()
         .context("tokio runtime")?;
 
-    let logs = Arc::new(LogBuffer::default());
+    let logs = Arc::new(LogBuffer::new(300));
     logs.log(format!(
-        "[Z-GUARD] старт {peer_addr} ({}) mtu={}",
-        if mode == TransportMode::UdpWgobfs { "udp_wgobfs" } else { "icmp_cgnat" },
+        "[Z-GUARD] старт {peer_addr} ({}) • режим={} • mtu={}",
+        if mode == TransportMode::UdpWgobfs {
+            "udp_wgobfs"
+        } else {
+            "icmp_cgnat"
+        },
+        if routing_mode == RoutingMode::Full {
+            "Весь трафик"
+        } else {
+            "Умная"
+        },
         profile.wg.mtu
     ));
 
     let (stop, mut stop_rx_r) = watch::channel(false);
     let mut stop_rx_w = stop.subscribe();
     let mut stop_rx_p = stop.subscribe();
+    let stop_rx_s = stop.subscribe();
+    let mut stop_rx_sub = stop.subscribe();
 
     let connected = Arc::new(AtomicBool::new(false));
     let ping_ms = Arc::new(AtomicI64::new(-1));
     let rx_bytes = Arc::new(AtomicU64::new(0));
     let tx_bytes = Arc::new(AtomicU64::new(0));
+    let nat = Arc::new(Mutex::new(FakeIpNat::new()));
 
-    let (to_dev_tx, to_dev_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (from_dev_tx, mut from_dev_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (to_dev_tx, to_dev_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (from_dev_tx, mut from_dev_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (dns_reply_tx, mut dns_reply_rx) = mpsc::channel::<Vec<u8>>(256);
+
     let tun_tx = AndroidTunTx { tx: from_dev_tx };
     let tun_rx = AndroidTunRx {
         rx: to_dev_rx,
@@ -345,13 +594,20 @@ fn start_inner(
         .with_allowed_ip("0.0.0.0/0".parse().context("AllowedIPs")?);
     peer.keepalive = Some(profile.wg.keepalive.max(1));
 
-    let factory = ProtectedObfsFactory::new(mode, &profile.secret, peer_addr, protect)?;
+    let factory = ProtectedObfsFactory::new(mode, &profile.secret, peer_addr, protect.clone())?;
 
     let connected_c = connected.clone();
     let ping_c = ping_ms.clone();
     let rx_c = rx_bytes.clone();
     let tx_c = tx_bytes.clone();
     let logs_c = logs.clone();
+    let nat_r = nat.clone();
+    let nat_w = nat.clone();
+    let lists_r = lists.clone();
+    let lists_s = lists.clone();
+    let subnets_sub = synced_subnets.clone();
+    let lists_url = profile.routing.lists_url.clone();
+    let cloud_sync_enabled = opts.cloud_sync;
 
     let device = runtime.block_on(async move {
         let dev = DeviceBuilder::new()
@@ -368,7 +624,7 @@ fn start_inner(
             Ok(Ok(())) => {
                 let rtt = started.elapsed().as_millis() as i64;
                 ping_c.store(rtt, Ordering::Relaxed);
-                logs_c.log(format!("[WG] handshake OK ({rtt} ms)"));
+                logs_c.log(format!("[WG] handshake OK ({rtt} мс)"));
             }
             Ok(Err(e)) => {
                 let _ = timeout(Duration::from_secs(1), dev.stop()).await;
@@ -380,11 +636,55 @@ fn start_inner(
             }
         }
 
+        if cloud_sync_enabled && !lists_url.trim().is_empty() {
+            let sync = Arc::new(CloudSync::new(
+                lists_url.clone(),
+                list_dir.clone(),
+                lists_s.clone(),
+                logs_c.clone(),
+            ));
+            tokio::spawn(sync.run(stop_rx_s));
+
+            let list_dir_b = list_dir.clone();
+            let logs_b = logs_c.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                loop {
+                    if let Ok(sn) = fetch_bundle_subnets(&lists_url).await {
+                        if !sn.is_empty() {
+                            let changed = subnets_sub
+                                .read()
+                                .map(|cur| *cur != sn)
+                                .unwrap_or(true);
+                            if changed {
+                                if let Ok(mut w) = subnets_sub.write() {
+                                    *w = sn.clone();
+                                }
+                                let _ = std::fs::write(
+                                    list_dir_b.join("bundle-subnets.json"),
+                                    serde_json::to_vec(&sn).unwrap_or_default(),
+                                );
+                                logs_b.log(format!(
+                                    "[CLOUD SYNC] Подгружено подсетей с панели: {}",
+                                    sn.len()
+                                ));
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(45)) => {}
+                        _ = stop_rx_sub.changed() => break,
+                    }
+                }
+            });
+        }
+
         #[allow(deprecated)]
         let tun_async = Arc::new(AsyncFd::new(owned_fd).context("AsyncFd(tun)")?);
         let tun_r = tun_async.clone();
         let tx_b = tx_c.clone();
         let logs_r = logs_c.clone();
+
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             loop {
@@ -392,25 +692,90 @@ fn start_inner(
                     _ = stop_rx_r.changed() => break,
                     res = tun_r.readable() => {
                         let Ok(mut guard) = res else { break };
-                        let r = guard.try_io(|inner| {
-                            let fd = inner.get_ref().as_raw_fd();
-                            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-                            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
-                        });
-                        match r {
-                            Ok(Ok(0)) => break,
-                            Ok(Ok(n)) => {
-                                if n >= 20 && (buf[0] >> 4) == 4 {
-                                    tx_b.fetch_add(n as u64, Ordering::Relaxed);
-                                    let _ = to_dev_tx.try_send(buf[..n].to_vec());
+                        let mut drained = 0usize;
+                        loop {
+                            let r = guard.try_io(|inner| {
+                                let fd = inner.get_ref().as_raw_fd();
+                                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                                if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+                            });
+                            match r {
+                                Ok(Ok(0)) => return,
+                                Ok(Ok(n)) => {
+                                    drained += 1;
+                                    if n >= 20 && (buf[0] >> 4) == 4 {
+                                        let ihl = ((buf[0] & 0x0F) as usize) * 4;
+                                        let dst = Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]);
+                                        if routing_mode == RoutingMode::Split
+                                            && dst == SMART_DNS_LISTEN_IP
+                                            && buf[9] == 17
+                                            && ihl >= 20
+                                            && n >= ihl + 8
+                                        {
+                                            let dport = u16::from_be_bytes([buf[ihl + 2], buf[ihl + 3]]);
+                                            if dport == 53 {
+                                                let src = Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]);
+                                                let sport = u16::from_be_bytes([buf[ihl], buf[ihl + 1]]);
+                                                let dns_req = buf[ihl + 8..n].to_vec();
+                                                let reply_tx = dns_reply_tx.clone();
+                                                let nat_d = nat_r.clone();
+                                                let lists_d = lists_r.clone();
+                                                let cv = custom_vpn.clone();
+                                                let cd = custom_direct.clone();
+                                                let protect_d = protect.clone();
+                                                let smart_t = smart_dns_target.clone();
+                                                let smart_res = smart_resolver.clone();
+                                                let logs_d = logs_r.clone();
+                                                tokio::spawn(async move {
+                                                    if let Some(reply) = handle_dns_query(
+                                                        &dns_req,
+                                                        client_tun_ip.min(src).max(src),
+                                                        sport,
+                                                        vpn_dns_ip,
+                                                        &lists_d,
+                                                        &cv,
+                                                        &cd,
+                                                        &smart_t,
+                                                        smart_res.as_deref(),
+                                                        &nat_d,
+                                                        &protect_d,
+                                                        &logs_d,
+                                                    )
+                                                    .await
+                                                    {
+                                                        let _ = reply_tx.try_send(reply);
+                                                    }
+                                                });
+                                                if drained >= 16 { break; }
+                                                continue;
+                                            }
+                                        }
+
+                                        let mut pkt = buf[..n].to_vec();
+                                        if routing_mode == RoutingMode::Split {
+                                            let ok = nat_r
+                                                .lock()
+                                                .map(|mut m| m.rewrite_outbound(&mut pkt))
+                                                .unwrap_or(true);
+                                            if !ok {
+                                                if drained >= 16 { break; }
+                                                continue;
+                                            }
+                                        }
+                                        tx_b.fetch_add(n as u64, Ordering::Relaxed);
+                                        let _ = to_dev_tx.try_send(pkt);
+                                    }
+                                    if drained >= 16 {
+                                        break;
+                                    }
                                 }
+                                Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                Ok(Err(e)) => {
+                                    logs_r.log(format!("[TUN] read err: {e}"));
+                                    return;
+                                }
+                                Err(_) => break,
                             }
-                            Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
-                            Ok(Err(e)) => {
-                                logs_r.log(format!("[TUN] read err: {e}"));
-                                break;
-                            }
-                            Err(_) => {}
                         }
                     }
                 }
@@ -421,14 +786,25 @@ fn start_inner(
         let logs_w = logs_c.clone();
         tokio::spawn(async move {
             loop {
-                let pkt = tokio::select! {
+                let (mut pkt, from_tun_wg) = tokio::select! {
                     _ = stop_rx_w.changed() => break,
                     p = from_dev_rx.recv() => match p {
-                        Some(p) => p,
+                        Some(p) => (p, true),
                         None => break,
+                    },
+                    d = dns_reply_rx.recv() => match d {
+                        Some(d) => (d, false),
+                        None => continue,
                     }
                 };
-                rx_b.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                if from_tun_wg {
+                    rx_b.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                    if routing_mode == RoutingMode::Split {
+                        if let Ok(mut m) = nat_w.lock() {
+                            m.rewrite_inbound(&mut pkt);
+                        }
+                    }
+                }
                 loop {
                     let Ok(mut guard) = tun_async.writable().await else { return };
                     let r = guard.try_io(|inner| {
@@ -479,7 +855,101 @@ fn start_inner(
         rx_bytes,
         tx_bytes,
         logs,
+        lists,
+        nat,
+        synced_subnets,
     })
+}
+
+async fn handle_dns_query(
+    dns_req: &[u8],
+    client_ip: Ipv4Addr,
+    client_port: u16,
+    vpn_dns: Ipv4Addr,
+    lists: &ListStore,
+    custom_vpn: &DomainSet,
+    custom_direct: &DomainSet,
+    smart_target: &str,
+    smart_resolver: Option<&SmartResolver>,
+    nat: &Mutex<FakeIpNat>,
+    protect: &ProtectFd,
+    _logs: &LogBuffer,
+) -> Option<Vec<u8>> {
+    let q = parse_question(dns_req)?;
+    let lsnap = lists.snapshot();
+
+    let is_direct = custom_direct.matches(&q.qname)
+        || (!custom_vpn.matches(&q.qname)
+            && !lsnap.auto.matches(&q.qname)
+            && lsnap.direct.matches(&q.qname));
+    let is_vpn = !is_direct
+        && (custom_vpn.matches(&q.qname) || lsnap.vpn.matches(&q.qname) || lsnap.auto.matches(&q.qname));
+    let is_smart = !is_vpn && !is_direct && !smart_target.is_empty() && lsnap.smart.matches(&q.qname);
+
+    let dns_resp = if is_vpn {
+        if q.qtype == 28 {
+            // Return empty NOERROR for AAAA so Android uses IPv4 Fake-IP immediately
+            build_empty_noerror(dns_req, q.q_end)
+        } else if q.qtype == 1 {
+            // Query upstream DNS inside the WireGuard tunnel (vpn_dns/32 is routed via TUN)
+            let raw = udp_query(SocketAddr::new(vpn_dns.into(), 53), dns_req, None).await?;
+            let ips = extract_a_records(&raw);
+            if let Some(&real_ip) = ips.first() {
+                let fake_ip = nat.lock().ok()?.alloc_fake(real_ip);
+                build_a_response(dns_req, q.q_end, fake_ip, 30)
+            } else {
+                raw
+            }
+        } else {
+            udp_query(SocketAddr::new(vpn_dns.into(), 53), dns_req, None).await?
+        }
+    } else if is_smart {
+        if let Some(resolver) = smart_resolver {
+            let boot = [
+                SocketAddr::from(([77, 88, 8, 8], 53)),
+                SocketAddr::from(([8, 8, 8, 8], 53)),
+            ];
+            match resolver.forward_smart(smart_target, dns_req, false, &boot).await {
+                Ok(r) => r,
+                Err(_) => udp_query(SocketAddr::from(([77, 88, 8, 8], 53)), dns_req, Some(protect)).await?,
+            }
+        } else {
+            udp_query(SocketAddr::from(([77, 88, 8, 8], 53)), dns_req, Some(protect)).await?
+        }
+    } else {
+        // Direct domain: bypass TUN via protected socket
+        udp_query(SocketAddr::from(([77, 88, 8, 8], 53)), dns_req, Some(protect))
+            .await
+            .or(udp_query(SocketAddr::from(([8, 8, 8, 8], 53)), dns_req, Some(protect)).await)?
+    };
+
+    Some(wrap_ipv4_udp(
+        SMART_DNS_LISTEN_IP,
+        53,
+        client_ip,
+        client_port,
+        &dns_resp,
+    ))
+}
+
+async fn udp_query(
+    upstream: SocketAddr,
+    req: &[u8],
+    protect: Option<&ProtectFd>,
+) -> Option<Vec<u8>> {
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    if let Some(p) = protect {
+        if !p(sock.as_raw_fd()) {
+            return None;
+        }
+    }
+    sock.send_to(req, upstream).await.ok()?;
+    let mut buf = [0u8; 1500];
+    let (n, _) = timeout(Duration::from_secs(3), sock.recv_from(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    Some(buf[..n].to_vec())
 }
 
 fn decode_key(b64: &str) -> Result<[u8; 32]> {

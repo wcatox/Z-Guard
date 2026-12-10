@@ -1,0 +1,383 @@
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
+const FLOW_TTL: Duration = Duration::from_secs(300);
+const FLOW_MAX: usize = 8192;
+
+#[derive(Debug, Clone)]
+pub struct DnsQuestion {
+    pub qname: String,
+    pub qtype: u16,
+    pub qclass: u16,
+    pub q_end: usize,
+}
+
+pub fn parse_question(pkt: &[u8]) -> Option<DnsQuestion> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    let qr = (pkt[2] & 0x80) != 0;
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    if qr || qdcount == 0 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut labels = Vec::new();
+    let mut jumped = false;
+    let mut qname_end = 0usize;
+    let mut hops = 0usize;
+
+    loop {
+        if pos >= pkt.len() || hops > 32 {
+            return None;
+        }
+        hops += 1;
+        let len = pkt[pos];
+        if len == 0 {
+            if !jumped {
+                qname_end = pos + 1;
+            }
+            break;
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= pkt.len() {
+                return None;
+            }
+            if !jumped {
+                qname_end = pos + 2;
+                jumped = true;
+            }
+            let off = (((len & 0x3F) as usize) << 8) | (pkt[pos + 1] as usize);
+            pos = off;
+            continue;
+        }
+        let l = len as usize;
+        pos += 1;
+        if pos + l > pkt.len() {
+            return None;
+        }
+        if let Ok(s) = std::str::from_utf8(&pkt[pos..pos + l]) {
+            labels.push(s.to_ascii_lowercase());
+        }
+        pos += l;
+    }
+
+    if qname_end == 0 || qname_end + 4 > pkt.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([pkt[qname_end], pkt[qname_end + 1]]);
+    let qclass = u16::from_be_bytes([pkt[qname_end + 2], pkt[qname_end + 3]]);
+    Some(DnsQuestion {
+        qname: labels.join("."),
+        qtype,
+        qclass,
+        q_end: qname_end + 4,
+    })
+}
+
+fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
+    let mut hops = 0usize;
+    while pos < pkt.len() && hops < 64 {
+        hops += 1;
+        let len = pkt[pos];
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            return (pos + 2 <= pkt.len()).then_some(pos + 2);
+        }
+        pos += 1 + (len as usize);
+    }
+    None
+}
+
+pub fn extract_a_records(pkt: &[u8]) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    if pkt.len() < 12 {
+        return out;
+    }
+    let qd = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let an = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qd {
+        let Some(next) = skip_dns_name(pkt, pos) else {
+            return out;
+        };
+        if next + 4 > pkt.len() {
+            return out;
+        }
+        pos = next + 4;
+    }
+    for _ in 0..an {
+        let Some(next) = skip_dns_name(pkt, pos) else {
+            break;
+        };
+        if next + 10 > pkt.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+        let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        if rdata_start + rdlen > pkt.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let ip = Ipv4Addr::new(
+                pkt[rdata_start],
+                pkt[rdata_start + 1],
+                pkt[rdata_start + 2],
+                pkt[rdata_start + 3],
+            );
+            if !ip.is_unspecified() && !ip.is_loopback() {
+                out.push(ip);
+            }
+        }
+        pos = rdata_start + rdlen;
+    }
+    out
+}
+
+pub fn build_empty_noerror(req: &[u8], q_end: usize) -> Vec<u8> {
+    let end = q_end.min(req.len());
+    let mut resp = req[..end].to_vec();
+    if resp.len() >= 12 {
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[4..6].copy_from_slice(&1u16.to_be_bytes());
+        resp[6..8].copy_from_slice(&0u16.to_be_bytes());
+        resp[8..10].copy_from_slice(&0u16.to_be_bytes());
+        resp[10..12].copy_from_slice(&0u16.to_be_bytes());
+    }
+    resp
+}
+
+pub fn build_a_response(req: &[u8], q_end: usize, ip: Ipv4Addr, ttl_secs: u32) -> Vec<u8> {
+    let mut resp = build_empty_noerror(req, q_end);
+    if resp.len() < 12 {
+        return resp;
+    }
+    resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+    // Name pointer to offset 12 (0xC00C), Type A (1), Class IN (1), TTL, RDLength 4, IPv4
+    resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+    resp.extend_from_slice(&ttl_secs.to_be_bytes());
+    resp.extend_from_slice(&4u16.to_be_bytes());
+    resp.extend_from_slice(&ip.octets());
+    resp
+}
+
+pub fn wrap_ipv4_udp(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = 8 + payload.len();
+    let total_len = 20 + udp_len;
+    let mut pkt = vec![0u8; total_len];
+
+    pkt[0] = 0x45;
+    pkt[1] = 0x00;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&0u16.to_be_bytes());
+    pkt[6..8].copy_from_slice(&[0x40, 0x00]); // DF
+    pkt[8] = 64;
+    pkt[9] = 17; // UDP
+    pkt[12..16].copy_from_slice(&src_ip.octets());
+    pkt[16..20].copy_from_slice(&dst_ip.octets());
+    let ip_csum = ipv4_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[28..].copy_from_slice(payload);
+
+    let udp_csum = udp_ipv4_checksum(src_ip, dst_ip, &pkt[20..]);
+    pkt[26..28].copy_from_slice(&udp_csum.to_be_bytes());
+    pkt
+}
+
+fn ones_sum(data: &[u8], mut acc: u32) -> u32 {
+    let mut i = 0;
+    while i + 1 < data.len() {
+        acc += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        acc += (data[i] as u32) << 8;
+    }
+    acc
+}
+
+fn finish_csum(mut acc: u32) -> u16 {
+    while (acc >> 16) != 0 {
+        acc = (acc & 0xFFFF) + (acc >> 16);
+    }
+    !(acc as u16)
+}
+
+fn ipv4_checksum(hdr: &[u8]) -> u16 {
+    finish_csum(ones_sum(hdr, 0))
+}
+
+fn udp_ipv4_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp: &[u8]) -> u16 {
+    let mut acc = 0u32;
+    acc = ones_sum(&src.octets(), acc);
+    acc = ones_sum(&dst.octets(), acc);
+    acc += 17u32;
+    acc += udp.len() as u32;
+    acc = ones_sum(udp, acc);
+    let c = finish_csum(acc);
+    if c == 0 { 0xFFFF } else { c }
+}
+
+/// RFC 1624 incremental checksum update when replacing an IPv4 address.
+fn csum_replace4(old_csum: u16, old_ip: Ipv4Addr, new_ip: Ipv4Addr) -> u16 {
+    let o = old_ip.octets();
+    let n = new_ip.octets();
+    let mut acc = (!old_csum) as u32;
+    acc += (!u16::from_be_bytes([o[0], o[1]])) as u32;
+    acc += (!u16::from_be_bytes([o[2], o[3]])) as u32;
+    acc += u16::from_be_bytes([n[0], n[1]]) as u32;
+    acc += u16::from_be_bytes([n[2], n[3]]) as u32;
+    finish_csum(acc)
+}
+
+pub fn is_fake_ip(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 198 && (b == 18 || b == 19)
+}
+
+pub struct FakeIpNat {
+    next_offset: u32,
+    fake_to_real: HashMap<Ipv4Addr, Ipv4Addr>,
+    real_to_fake: HashMap<Ipv4Addr, Ipv4Addr>,
+    flows: HashMap<(u8, u16, Ipv4Addr), (Ipv4Addr, Instant)>,
+}
+
+impl FakeIpNat {
+    pub fn new() -> Self {
+        Self {
+            next_offset: 10,
+            fake_to_real: HashMap::new(),
+            real_to_fake: HashMap::new(),
+            flows: HashMap::new(),
+        }
+    }
+
+    pub fn fake_count(&self) -> usize {
+        self.fake_to_real.len()
+    }
+
+    pub fn alloc_fake(&mut self, real: Ipv4Addr) -> Ipv4Addr {
+        if let Some(&existing) = self.real_to_fake.get(&real) {
+            return existing;
+        }
+        // Pool size 198.18.0.10 .. 198.19.255.250 (~131k slots)
+        const POOL_SPAN: u32 = 130_800;
+        let idx = self.next_offset % POOL_SPAN;
+        self.next_offset = self.next_offset.wrapping_add(1);
+
+        let val = (198u32 << 24) | (18u32 << 16) | (idx + 10);
+        let fake = Ipv4Addr::from(val);
+        if let Some(old_real) = self.fake_to_real.insert(fake, real) {
+            if self.real_to_fake.get(&old_real) == Some(&fake) {
+                self.real_to_fake.remove(&old_real);
+            }
+        }
+        self.real_to_fake.insert(real, fake);
+        fake
+    }
+
+    /// Rewrites destination Fake-IP -> real IP before sending packet to gotatun.
+    /// Returns false if destination is an unmapped Fake-IP (packet should be dropped).
+    pub fn rewrite_outbound(&mut self, pkt: &mut [u8]) -> bool {
+        if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+            return true;
+        }
+        let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || pkt.len() < ihl {
+            return false;
+        }
+        let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+        if !is_fake_ip(dst) {
+            return true;
+        }
+        let Some(&real) = self.fake_to_real.get(&dst) else {
+            return false;
+        };
+
+        let proto = pkt[9];
+        if (proto == 6 || proto == 17) && pkt.len() >= ihl + 8 {
+            let sport = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+            let now = Instant::now();
+            if self.flows.len() >= FLOW_MAX {
+                self.flows.retain(|_, (_, ts)| now.duration_since(*ts) < FLOW_TTL);
+            }
+            self.flows.insert((proto, sport, real), (dst, now));
+        }
+
+        pkt[16..20].copy_from_slice(&real.octets());
+        let old_ip_csum = u16::from_be_bytes([pkt[10], pkt[11]]);
+        let new_ip_csum = csum_replace4(old_ip_csum, dst, real);
+        pkt[10..12].copy_from_slice(&new_ip_csum.to_be_bytes());
+
+        if proto == 6 && pkt.len() >= ihl + 20 {
+            let old_tcp = u16::from_be_bytes([pkt[ihl + 16], pkt[ihl + 17]]);
+            let new_tcp = csum_replace4(old_tcp, dst, real);
+            pkt[ihl + 16..ihl + 18].copy_from_slice(&new_tcp.to_be_bytes());
+        } else if proto == 17 && pkt.len() >= ihl + 8 {
+            let old_udp = u16::from_be_bytes([pkt[ihl + 6], pkt[ihl + 7]]);
+            if old_udp != 0 {
+                let mut new_udp = csum_replace4(old_udp, dst, real);
+                if new_udp == 0 {
+                    new_udp = 0xFFFF;
+                }
+                pkt[ihl + 6..ihl + 8].copy_from_slice(&new_udp.to_be_bytes());
+            }
+        }
+        true
+    }
+
+    /// Rewrites source real IP -> Fake-IP on inbound gotatun packets matching an active Fake-IP flow.
+    pub fn rewrite_inbound(&mut self, pkt: &mut [u8]) {
+        if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+            return;
+        }
+        let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+        let proto = pkt[9];
+        if ihl < 20 || (proto != 6 && proto != 17) || pkt.len() < ihl + 8 {
+            return;
+        }
+        let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+        let dport = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+        let Some((fake, ts)) = self.flows.get_mut(&(proto, dport, src)) else {
+            return;
+        };
+        let fake = *fake;
+        *ts = Instant::now();
+
+        pkt[12..16].copy_from_slice(&fake.octets());
+        let old_ip_csum = u16::from_be_bytes([pkt[10], pkt[11]]);
+        let new_ip_csum = csum_replace4(old_ip_csum, src, fake);
+        pkt[10..12].copy_from_slice(&new_ip_csum.to_be_bytes());
+
+        if proto == 6 && pkt.len() >= ihl + 20 {
+            let old_tcp = u16::from_be_bytes([pkt[ihl + 16], pkt[ihl + 17]]);
+            let new_tcp = csum_replace4(old_tcp, src, fake);
+            pkt[ihl + 16..ihl + 18].copy_from_slice(&new_tcp.to_be_bytes());
+        } else if proto == 17 {
+            let old_udp = u16::from_be_bytes([pkt[ihl + 6], pkt[ihl + 7]]);
+            if old_udp != 0 {
+                let mut new_udp = csum_replace4(old_udp, src, fake);
+                if new_udp == 0 {
+                    new_udp = 0xFFFF;
+                }
+                pkt[ihl + 6..ihl + 8].copy_from_slice(&new_udp.to_be_bytes());
+            }
+        }
+    }
+}

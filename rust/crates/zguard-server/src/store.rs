@@ -289,6 +289,7 @@ impl Store {
         Ok(store)
     }
 
+    #[allow(dead_code)]
     pub fn web_port(&self) -> u16 {
         self.web_port
     }

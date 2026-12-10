@@ -2,47 +2,134 @@ package ru.zguard.app
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.util.LruCache
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
+import java.util.concurrent.Executors
+
+object ZColors {
+    val BG = Color.parseColor("#0C0D0F")
+    val TOPBAR = Color.parseColor("#101114")
+    val NAV = Color.parseColor("#111317")
+    val SURFACE = Color.parseColor("#15171C")
+    val ELEVATED = Color.parseColor("#1B1E24")
+    val INPUT = Color.parseColor("#0E0F13")
+    val LOG_BG = Color.parseColor("#090A0D")
+    val GREEN = Color.parseColor("#1AAD68")
+    val GREEN_DARK = Color.parseColor("#189259")
+    val GREEN_BRIGHT = Color.parseColor("#00E676")
+    val GREEN_SOFT = Color.argb(30, 26, 173, 104)
+    val GREEN_BORDER = Color.argb(95, 26, 173, 104)
+    val SEG_ACTIVE = Color.parseColor("#18221E")
+    val WARN = Color.parseColor("#D99B26")
+    val WARN_SOFT = Color.argb(36, 217, 155, 38)
+    val ERR = Color.parseColor("#E05257")
+    val ERR_SOFT = Color.argb(36, 224, 82, 87)
+    val T1 = Color.parseColor("#EDEEF1")
+    val T2 = Color.parseColor("#9EA3AE")
+    val T3 = Color.parseColor("#6C7280")
+    val BORDER = Color.argb(22, 255, 255, 255)
+    val BORDER_STRONG = Color.argb(44, 255, 255, 255)
+}
+
+data class AppEntry(val label: String, val pkg: String, val info: ApplicationInfo)
 
 class MainActivity : AppCompatActivity() {
 
-    private val prefs by lazy { getSharedPreferences("zguard_prefs", Context.MODE_PRIVATE) }
+    private lateinit var prefs: ZGuardPrefs
+    private val bgExec = Executors.newFixedThreadPool(2)
+    private val iconCache = LruCache<String, Drawable>(160)
 
-    private lateinit var statusView: TextView
-    private lateinit var profileView: TextView
-    private lateinit var statsView: TextView
+    private var activeTab = 0
+    private val tabContainers = mutableListOf<View>()
+    private val navItems = mutableListOf<Triple<LinearLayout, ImageView, TextView>>()
+
+    private lateinit var topBar: LinearLayout
+    private lateinit var bottomNav: LinearLayout
+
+    // Topbar
+    private lateinit var topStatusPill: TextView
+    private lateinit var topTransportBadge: TextView
+
+    // Tab 0 (Туннель)
+    private lateinit var heroCard: LinearLayout
+    private lateinit var heroStatusBadge: TextView
+    private lateinit var heroPingPill: TextView
+    private lateinit var heroProfileName: TextView
+    private lateinit var heroEndpointText: TextView
+    private lateinit var connectBtn: LinearLayout
+    private lateinit var connectBtnIcon: ImageView
+    private lateinit var connectBtnLabel: TextView
+    private lateinit var metricRxVal: TextView
+    private lateinit var metricRxSub: TextView
+    private lateinit var metricTxVal: TextView
+    private lateinit var metricTxSub: TextView
+    private lateinit var metricTransportVal: TextView
+    private lateinit var metricRoutingVal: TextView
+    private lateinit var transportButtons: MutableList<TextView>
+    private lateinit var transportHint: TextView
+    private lateinit var profilesListContainer: LinearLayout
     private lateinit var linkInput: EditText
-    private lateinit var connectBtn: Button
-    private lateinit var excludedBtn: Button
+
+    // Tab 1 (Маршруты)
+    private lateinit var routeModeButtons: MutableList<TextView>
+    private lateinit var routeModeDesc: TextView
+    private lateinit var syncCountsView: TextView
+    private lateinit var syncBtn: TextView
+    private lateinit var cloudSyncCheck: CheckBox
+    private lateinit var customVpnEdit: EditText
+    private lateinit var customDirectEdit: EditText
+    private lateinit var subnetsEdit: EditText
+    private lateinit var vpnDnsEdit: EditText
+    private lateinit var smartDnsEdit: EditText
+
+    // Tab 2 (Приложения)
+    private lateinit var appModeButtons: MutableList<TextView>
+    private lateinit var appSearchInput: EditText
+    private lateinit var appCountLabel: TextView
+    private lateinit var appsListView: ListView
+    private var allApps = listOf<AppEntry>()
+    private var filteredApps = listOf<AppEntry>()
+    private lateinit var appsAdapter: AppsAdapter
+
+    // Tab 3 (Журнал)
+    private lateinit var diagBar: TextView
     private lateinit var logsView: TextView
 
     private val vpnPrepareLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
-        if (res.resultCode == Activity.RESULT_OK) {
-            startVpnService()
-        } else {
-            Toast.makeText(this, "Разрешите VPN-подключение", Toast.LENGTH_SHORT).show()
-        }
+        if (res.resultCode == Activity.RESULT_OK) startVpnService()
+        else toast("Разрешите VPN-подключение в системе")
     }
 
     private val notifPermLauncher = registerForActivityResult(
@@ -51,125 +138,77 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        prefs = ZGuardPrefs(this)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
-        val cardBg = { color: Int ->
-            GradientDrawable().apply {
-                setColor(color)
-                cornerRadius = dp(14).toFloat()
-            }
-        }
-
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#111317"))
-        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(20), dp(16), dp(24))
+            setBackgroundColor(ZColors.BG)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
-        scroll.addView(root)
 
-        val title = TextView(this).apply {
-            text = "Z-GUARD"
-            textSize = 22f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#F1F5F9"))
-        }
-        root.addView(title)
+        topBar = buildTopBar()
+        root.addView(topBar)
+        root.addView(dividerView())
 
-        statusView = TextView(this).apply {
-            textSize = 15f
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = cardBg(Color.parseColor("#1A1D24"))
-            setTextColor(Color.parseColor("#94A3B8"))
+        val bodyFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
         }
-        root.addView(statusView, lpMatch(dp(10), 0))
 
-        connectBtn = Button(this).apply {
-            textSize = 16f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            setPadding(0, dp(14), 0, dp(14))
-            setOnClickListener { onConnectToggle() }
+        val t0 = buildTunnelTab()
+        val t1 = buildRoutingTab()
+        val t2 = buildAppsTab()
+        val t3 = buildLogsTab()
+        tabContainers.addAll(listOf(t0, t1, t2, t3))
+        tabContainers.forEachIndexed { idx, v ->
+            v.visibility = if (idx == 0) View.VISIBLE else View.GONE
+            bodyFrame.addView(v, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ))
         }
-        root.addView(connectBtn, lpMatch(dp(10), 0))
+        root.addView(bodyFrame)
+        root.addView(dividerView())
+        bottomNav = buildBottomNav()
+        root.addView(bottomNav)
 
-        statsView = TextView(this).apply {
-            textSize = 13f
-            setTextColor(Color.parseColor("#94A3B8"))
-            gravity = Gravity.CENTER_HORIZONTAL
-        }
-        root.addView(statsView, lpMatch(dp(8), 0))
+        setContentView(root)
 
-        val profileCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            background = cardBg(Color.parseColor("#1A1D24"))
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, root).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
         }
-        profileView = TextView(this).apply {
-            textSize = 13f
-            setTextColor(Color.parseColor("#CBD5E1"))
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, windowInsets ->
+            val sys = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
+            val imeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime())
+            topBar.setPadding(dp(16), sys.top + dp(10), dp(16), dp(10))
+            bottomNav.visibility = if (imeVisible) View.GONE else View.VISIBLE
+            bottomNav.setPadding(dp(6), dp(6), dp(6), sys.bottom + dp(6))
+            root.setPadding(sys.left, 0, sys.right, if (imeVisible) ime.bottom else 0)
+            windowInsets
         }
-        profileCard.addView(profileView)
 
-        linkInput = EditText(this).apply {
-            hint = "Вставьте zguard://..."
-            setHintTextColor(Color.parseColor("#64748B"))
-            setTextColor(Color.parseColor("#F8FAFC"))
-            textSize = 12f
-            maxLines = 3
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            setText(prefs.getString("link", ""))
-        }
-        profileCard.addView(linkInput, lpMatch(dp(8), 0))
-
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val pasteBtn = Button(this).apply {
-            text = "Из буфера"
-            setOnClickListener { pasteFromClipboard() }
-        }
-        val saveBtn = Button(this).apply {
-            text = "Сохранить профиль"
-            setOnClickListener { saveProfileFromInput() }
-        }
-        btnRow.addView(pasteBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        profileCard.addView(btnRow, lpMatch(dp(6), 0))
-
-        excludedBtn = Button(this).apply {
-            setOnClickListener { showExcludedAppsDialog() }
-        }
-        profileCard.addView(excludedBtn, lpMatch(dp(8), 0))
-        root.addView(profileCard, lpMatch(dp(12), 0))
-
-        val logsLabel = TextView(this).apply {
-            text = "Журнал работы"
-            textSize = 13f
-            setTextColor(Color.parseColor("#94A3B8"))
-        }
-        root.addView(logsLabel, lpMatch(dp(14), 0))
-
-        logsView = TextView(this).apply {
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = cardBg(Color.parseColor("#0D0F13"))
-            minHeight = dp(160)
-        }
-        root.addView(logsView, lpMatch(dp(6), 0))
-
-        setContentView(scroll)
-        refreshProfileLabel()
-        refreshExcludedLabel()
+        selectTab(0)
+        refreshProfilesUi()
+        refreshSyncCountsFromDisk()
+        loadInstalledAppsAsync()
         renderState()
     }
 
@@ -184,17 +223,840 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
-    private fun lpMatch(topPx: Int, bottomPx: Int): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = topPx
-            bottomMargin = bottomPx
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun boxBg(
+        fill: Int,
+        strokeColor: Int = ZColors.BORDER,
+        strokeDp: Int = 1,
+        radiusDp: Int = 12
+    ) = GradientDrawable().apply {
+        setColor(fill)
+        cornerRadius = dp(radiusDp).toFloat()
+        if (strokeDp > 0 && strokeColor != Color.TRANSPARENT) {
+            setStroke(dp(strokeDp), strokeColor)
         }
+    }
+
+    private fun rippleDrawable(
+        fill: Int,
+        strokeColor: Int = ZColors.BORDER,
+        radiusDp: Int = 10
+    ): Drawable {
+        val content = boxBg(fill, strokeColor, 1, radiusDp)
+        return RippleDrawable(ColorStateList.valueOf(Color.argb(45, 255, 255, 255)), content, content)
+    }
+
+    private fun dividerView(): View = View(this).apply {
+        setBackgroundColor(ZColors.BORDER)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+    }
+
+    private fun cardLayout(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(14), dp(16), dp(16))
+        background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 14)
+    }
+
+    private fun sectionTitle(txt: String): TextView = TextView(this).apply {
+        text = txt
+        textSize = 12f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(ZColors.T2)
+        letterSpacing = 0.04f
+    }
+
+    private fun darkInput(hintText: String, minLinesCount: Int = 1, mono: Boolean = false): EditText =
+        EditText(this).apply {
+            hint = hintText
+            setHintTextColor(ZColors.T3)
+            setTextColor(ZColors.T1)
+            textSize = if (mono) 12.5f else 13.5f
+            if (mono) typeface = Typeface.MONOSPACE
+            background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 10)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            if (minLinesCount > 1) {
+                minLines = minLinesCount
+                maxLines = 8
+                gravity = Gravity.TOP or Gravity.START
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            } else {
+                isSingleLine = true
+            }
+        }
+
+    private fun actionButton(
+        label: String,
+        primary: Boolean = false,
+        onClick: () -> Unit
+    ): TextView = TextView(this).apply {
+        text = label
+        textSize = 13.5f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setTextColor(if (primary) Color.WHITE else ZColors.T1)
+        background = if (primary) {
+            rippleDrawable(ZColors.GREEN_DARK, ZColors.GREEN_BORDER, 10)
+        } else {
+            rippleDrawable(ZColors.ELEVATED, ZColors.BORDER_STRONG, 10)
+        }
+        setPadding(dp(14), dp(11), dp(14), dp(11))
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onClick() }
+    }
+
+    private fun lpMatch(topDp: Int = 0, bottomDp: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dp(topDp)
+            bottomMargin = dp(bottomDp)
+        }
+
+    private fun buildTopBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(ZColors.TOPBAR)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.ic_zguard_logo)
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+        }
+        bar.addView(logo)
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "Z-GUARD"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ZColors.T1)
+            letterSpacing = 0.05f
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "gotatun • Hybrid Obfs"
+            textSize = 11f
+            setTextColor(ZColors.T3)
+        })
+        bar.addView(titleCol)
+
+        topTransportBadge = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = boxBg(ZColors.ELEVATED, ZColors.BORDER, 1, 7)
+            setTextColor(ZColors.T2)
+        }
+        bar.addView(topTransportBadge, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(6) })
+
+        topStatusPill = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+        }
+        bar.addView(topStatusPill)
+        return bar
+    }
+
+    private fun buildBottomNav(): LinearLayout {
+        val nav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(ZColors.NAV)
+            setPadding(dp(6), dp(6), dp(6), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val items = listOf(
+            R.drawable.ic_tab_shield to "Туннель",
+            R.drawable.ic_tab_route to "Маршруты",
+            R.drawable.ic_tab_apps to "Приложения",
+            R.drawable.ic_tab_logs to "Журнал"
+        )
+        items.forEachIndexed { idx, (iconRes, label) ->
+            val btn = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { selectTab(idx) }
+            }
+            val iv = ImageView(this).apply {
+                setImageResource(iconRes)
+                layoutParams = LinearLayout.LayoutParams(dp(21), dp(21))
+            }
+            val tv = TextView(this).apply {
+                text = label
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setPadding(0, dp(3), 0, 0)
+            }
+            btn.addView(iv)
+            btn.addView(tv)
+            navItems += Triple(btn, iv, tv)
+            nav.addView(btn)
+        }
+        return nav
+    }
+
+    private fun selectTab(idx: Int) {
+        activeTab = idx
+        tabContainers.forEachIndexed { i, v ->
+            v.visibility = if (i == idx) View.VISIBLE else View.GONE
+        }
+        navItems.forEachIndexed { i, (wrap, iv, tv) ->
+            val on = i == idx
+            wrap.background = if (on) boxBg(ZColors.GREEN_SOFT, ZColors.GREEN_BORDER, 1, 10) else null
+            iv.imageTintList = ColorStateList.valueOf(if (on) ZColors.GREEN else ZColors.T3)
+            tv.setTextColor(if (on) ZColors.T1 else ZColors.T3)
+            tv.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+        if (idx == 1) refreshSyncCountsFromDisk()
+    }
+
+    private fun buildTunnelTab(): ScrollView {
+        val scroll = ScrollView(this)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(22))
+        }
+        scroll.addView(col)
+
+        // Hero card
+        heroCard = cardLayout()
+        val heroTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        heroStatusBadge = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        heroPingPill = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            background = boxBg(ZColors.ELEVATED, ZColors.BORDER, 1, 7)
+            setTextColor(ZColors.T2)
+        }
+        heroTop.addView(heroStatusBadge)
+        heroTop.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        heroTop.addView(heroPingPill)
+        heroCard.addView(heroTop)
+
+        heroProfileName = TextView(this).apply {
+            textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ZColors.T1)
+        }
+        heroCard.addView(heroProfileName, lpMatch(12, 0))
+
+        heroEndpointText = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(ZColors.T2)
+        }
+        heroCard.addView(heroEndpointText, lpMatch(2, 14))
+
+        // Big Power CTA
+        connectBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onConnectToggle() }
+        }
+        connectBtnIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_power)
+            imageTintList = ColorStateList.valueOf(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(8) }
+        }
+        connectBtnLabel = TextView(this).apply {
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            letterSpacing = 0.04f
+        }
+        connectBtn.addView(connectBtnIcon)
+        connectBtn.addView(connectBtnLabel)
+        heroCard.addView(connectBtn, lpMatch(0, 14))
+
+        // Metrics 2x2 grid
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val (rxBox, rxV, rxS) = buildMetricTile("↓ СКАЧАНО")
+        val (txBox, txV, txS) = buildMetricTile("↑ ОТДАНО")
+        metricRxVal = rxV; metricRxSub = rxS
+        metricTxVal = txV; metricTxSub = txS
+        row1.addView(rxBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        row1.addView(txBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
+        heroCard.addView(row1, lpMatch(0, 8))
+
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val (trBox, trV, _) = buildMetricTile("ТРАНСПОРТ")
+        val (rtBox, rtV, _) = buildMetricTile("МАРШРУТИЗАЦИЯ")
+        metricTransportVal = trV
+        metricRoutingVal = rtV
+        row2.addView(trBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        row2.addView(rtBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
+        heroCard.addView(row2)
+
+        col.addView(heroCard, lpMatch(0, 12))
+
+        // Transport card
+        val trCard = cardLayout()
+        trCard.addView(sectionTitle("ТРАНСПОРТ ОБФУСКАЦИИ"), lpMatch(0, 8))
+        val trSegWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 10)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        transportButtons = mutableListOf()
+        val trOpts = listOf("" to "Из профиля", "icmp_cgnat" to "ICMP CGNAT", "udp_wgobfs" to "UDP wgobfs")
+        trOpts.forEach { (key, label) ->
+            val b = TextView(this).apply {
+                text = label
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(9), dp(4), dp(9))
+                isClickable = true
+                setOnClickListener {
+                    prefs.transportOverride = key
+                    refreshTransportButtons()
+                    renderState()
+                    if (TunnelState.state == "connected") {
+                        toast("Транспорт изменён — переподключитесь для применения")
+                    }
+                }
+            }
+            transportButtons += b
+            trSegWrap.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        trCard.addView(trSegWrap)
+        transportHint = TextView(this).apply {
+            text = "Гибридный сервер Z-Guard принимает ICMP и UDP одновременно — можно переключать прямо в клиенте."
+            textSize = 11.5f
+            setTextColor(ZColors.T3)
+        }
+        trCard.addView(transportHint, lpMatch(8, 0))
+        col.addView(trCard, lpMatch(0, 12))
+        refreshTransportButtons()
+
+        // Profiles & import card
+        val profCard = cardLayout()
+        profCard.addView(sectionTitle("ПРОФИЛИ И ИМПОРТ (zguard://)"), lpMatch(0, 8))
+
+        profilesListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        profCard.addView(profilesListContainer)
+
+        linkInput = darkInput("Вставьте ссылку zguard://...", 2, true).apply {
+            setText(prefs.activeLink)
+        }
+        profCard.addView(linkInput, lpMatch(8, 8))
+
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val pasteBtn = actionButton("Из буфера", false) { pasteFromClipboard() }
+        val saveBtn = actionButton("Сохранить профиль", true) { saveProfileFromInput() }
+        btnRow.addView(pasteBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
+        profCard.addView(btnRow)
+
+        col.addView(profCard)
+        return scroll
+    }
+
+    private fun buildMetricTile(title: String): Triple<LinearLayout, TextView, TextView> {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 10)
+            setPadding(dp(11), dp(9), dp(11), dp(9))
+        }
+        val t = TextView(this).apply {
+            text = title
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ZColors.T3)
+            letterSpacing = 0.05f
+        }
+        val v = TextView(this).apply {
+            text = "—"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ZColors.T1)
+        }
+        val s = TextView(this).apply {
+            text = ""
+            textSize = 11f
+            setTextColor(ZColors.T2)
+        }
+        box.addView(t)
+        box.addView(v, lpMatch(2, 0))
+        box.addView(s)
+        return Triple(box, v, s)
+    }
+
+    private fun refreshTransportButtons() {
+        val keys = listOf("", "icmp_cgnat", "udp_wgobfs")
+        val cur = prefs.transportOverride
+        transportButtons.forEachIndexed { idx, b ->
+            val on = keys[idx] == cur
+            b.background = if (on) boxBg(ZColors.SEG_ACTIVE, ZColors.GREEN_BORDER, 1, 8) else null
+            b.setTextColor(if (on) ZColors.T1 else ZColors.T2)
+            b.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+    }
+
+    private fun buildRoutingTab(): ScrollView {
+        val scroll = ScrollView(this)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(22))
+        }
+        scroll.addView(col)
+
+        // Mode card
+        val modeCard = cardLayout()
+        modeCard.addView(sectionTitle("РЕЖИМ МАРШРУТИЗАЦИИ"), lpMatch(0, 8))
+        val segWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 10)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        routeModeButtons = mutableListOf()
+        val modes = listOf("electrovelik" to "Умная (списки)", "full" to "Весь трафик")
+        modes.forEach { (key, label) ->
+            val b = TextView(this).apply {
+                text = label
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(10), dp(6), dp(10))
+                isClickable = true
+                setOnClickListener {
+                    prefs.routingMode = key
+                    refreshRouteModeButtons()
+                }
+            }
+            routeModeButtons += b
+            segWrap.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        modeCard.addView(segWrap)
+        routeModeDesc = TextView(this).apply {
+            textSize = 12f
+            setTextColor(ZColors.T2)
+        }
+        modeCard.addView(routeModeDesc, lpMatch(8, 0))
+        col.addView(modeCard, lpMatch(0, 12))
+        refreshRouteModeButtons()
+
+        // Cloud Sync card
+        val syncCard = cardLayout()
+        syncCard.addView(sectionTitle("ОБЛАЧНАЯ СИНХРОНИЗАЦИЯ С ПАНЕЛЬЮ"), lpMatch(0, 8))
+        cloudSyncCheck = CheckBox(this).apply {
+            text = "Автосинхронизация списков с панели (/sub/<token>)"
+            textSize = 13f
+            setTextColor(ZColors.T1)
+            buttonTintList = ColorStateList.valueOf(ZColors.GREEN)
+            isChecked = prefs.cloudSync
+            setOnCheckedChangeListener { _, isChecked -> prefs.cloudSync = isChecked }
+        }
+        syncCard.addView(cloudSyncCheck)
+
+        syncCountsView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(ZColors.T2)
+        }
+        syncCard.addView(syncCountsView, lpMatch(6, 10))
+
+        syncBtn = actionButton("Синхронизировать с панелью сейчас", false) { syncNow() }
+        syncCard.addView(syncBtn)
+        col.addView(syncCard, lpMatch(0, 12))
+
+        // Lists & DNS editors
+        val edCard = cardLayout()
+        edCard.addView(sectionTitle("СВОИ ДОМЕНЫ И ПОДСЕТИ"), lpMatch(0, 8))
+
+        edCard.addView(TextView(this).apply {
+            text = "Мои домены в VPN (по одному в строке)"
+            textSize = 12f; setTextColor(ZColors.T2)
+        })
+        customVpnEdit = darkInput("youtube.com\ndiscord.com", 3, true).apply {
+            setText(prefs.customVpnDomains)
+        }
+        edCard.addView(customVpnEdit, lpMatch(4, 10))
+
+        edCard.addView(TextView(this).apply {
+            text = "Мои домены напрямую (мимо VPN)"
+            textSize = 12f; setTextColor(ZColors.T2)
+        })
+        customDirectEdit = darkInput("vk.com\nyandex.ru", 3, true).apply {
+            setText(prefs.customDirectDomains)
+        }
+        edCard.addView(customDirectEdit, lpMatch(4, 10))
+
+        val subHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        subHead.addView(TextView(this).apply {
+            text = "Подсети через VPN (CIDR)"
+            textSize = 12f; setTextColor(ZColors.T2)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val presetSubBtn = TextView(this).apply {
+            text = "+ Telegram / Discord"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ZColors.GREEN)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = rippleDrawable(ZColors.GREEN_SOFT, ZColors.GREEN_BORDER, 7)
+            setOnClickListener {
+                val cur = subnetsEdit.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }.toMutableSet()
+                cur.addAll(ZGuardPrefs.DEFAULT_TG_DC_SUBNETS)
+                subnetsEdit.setText(cur.joinToString("\n"))
+                toast("Добавлены подсети Telegram и Discord")
+            }
+        }
+        subHead.addView(presetSubBtn)
+        edCard.addView(subHead)
+
+        subnetsEdit = darkInput("149.154.160.0/20", 4, true).apply {
+            setText(prefs.subnetsText)
+        }
+        edCard.addView(subnetsEdit, lpMatch(6, 10))
+
+        val dnsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val leftDns = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        leftDns.addView(TextView(this).apply { text = "VPN DNS"; textSize = 11.5f; setTextColor(ZColors.T2) })
+        vpnDnsEdit = darkInput("1.1.1.1", 1, true).apply { setText(prefs.vpnDns) }
+        leftDns.addView(vpnDnsEdit, lpMatch(4, 0))
+
+        val rightDns = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        rightDns.addView(TextView(this).apply { text = "Smart DNS (опц.)"; textSize = 11.5f; setTextColor(ZColors.T2) })
+        smartDnsEdit = darkInput("dns.comss.one", 1, true).apply { setText(prefs.smartDns) }
+        rightDns.addView(smartDnsEdit, lpMatch(4, 0))
+
+        dnsRow.addView(leftDns, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        dnsRow.addView(rightDns, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
+        edCard.addView(dnsRow, lpMatch(0, 14))
+
+        val applyBtn = actionButton("Сохранить и применить маршруты", true) { saveRoutingAndApply() }
+        edCard.addView(applyBtn)
+
+        col.addView(edCard)
+        return scroll
+    }
+
+    private fun refreshRouteModeButtons() {
+        val isFull = prefs.routingMode == "full"
+        routeModeButtons.forEachIndexed { idx, b ->
+            val on = (idx == 0 && !isFull) || (idx == 1 && isFull)
+            b.background = if (on) boxBg(ZColors.SEG_ACTIVE, ZColors.GREEN_BORDER, 1, 8) else null
+            b.setTextColor(if (on) ZColors.T1 else ZColors.T2)
+            b.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+        routeModeDesc.text = if (isFull) {
+            "Весь IPv4-трафик (и DNS) идёт через WireGuard-туннель на VPS."
+        } else {
+            "РФ-сайты, банки и игры идут напрямую с телефона; заблокированные домены и подсети — через VPN (Fake-IP)."
+        }
+    }
+
+    private fun buildAppsTab(): LinearLayout {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(10))
+        }
+
+        val topCard = cardLayout()
+        topCard.addView(sectionTitle("РАЗДЕЛЬНЫЙ ТУННЕЛЬ ПО ПРИЛОЖЕНИЯМ"), lpMatch(0, 8))
+
+        val segWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 10)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        appModeButtons = mutableListOf()
+        listOf("exclude" to "Исключить выбранные", "only" to "Только выбранные").forEach { (key, label) ->
+            val b = TextView(this).apply {
+                text = label
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(9), dp(4), dp(9))
+                isClickable = true
+                setOnClickListener {
+                    prefs.appSplitMode = key
+                    refreshAppModeButtons()
+                }
+            }
+            appModeButtons += b
+            segWrap.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        topCard.addView(segWrap, lpMatch(0, 8))
+
+        appSearchInput = darkInput("Поиск по названию или пакету…").apply {
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) { filterApps(s?.toString().orEmpty()) }
+            })
+        }
+        topCard.addView(appSearchInput, lpMatch(0, 8))
+
+        val actRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val ruBtn = actionButton("Авто РФ-банки/сервисы", false) { selectRuDefaultsApps() }
+        val clrBtn = actionButton("Сбросить", false) {
+            prefs.appPackages = mutableSetOf()
+            refreshAppModeButtons()
+            appsAdapter.notifyDataSetChanged()
+        }
+        val applyAppsBtn = actionButton("Применить", true) { applyRestartIfRunning("Список приложений применён") }
+        actRow.addView(ruBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f).apply { rightMargin = dp(4) })
+        actRow.addView(clrBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply { rightMargin = dp(4) })
+        actRow.addView(applyAppsBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        topCard.addView(actRow, lpMatch(0, 6))
+
+        appCountLabel = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(ZColors.T2)
+        }
+        topCard.addView(appCountLabel)
+        col.addView(topCard, lpMatch(0, 10))
+
+        appsAdapter = AppsAdapter()
+        appsListView = ListView(this).apply {
+            divider = null
+            dividerHeight = dp(6)
+            adapter = appsAdapter
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        col.addView(appsListView)
+
+        refreshAppModeButtons()
+        return col
+    }
+
+    private fun refreshAppModeButtons() {
+        val isOnly = prefs.appSplitMode == "only"
+        appModeButtons.forEachIndexed { idx, b ->
+            val on = (idx == 0 && !isOnly) || (idx == 1 && isOnly)
+            b.background = if (on) boxBg(ZColors.SEG_ACTIVE, ZColors.GREEN_BORDER, 1, 8) else null
+            b.setTextColor(if (on) ZColors.T1 else ZColors.T2)
+            b.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+        val cnt = prefs.appPackages.size
+        appCountLabel.text = if (isOnly) {
+            if (cnt == 0) "Ничего не выбрано (при 0 работает весь трафик)"
+            else "VPN работает ТОЛЬКО для выбранных: $cnt"
+        } else {
+            "Исключено из VPN (идут напрямую): $cnt"
+        }
+    }
+
+    private fun buildLogsTab(): LinearLayout {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(12))
+        }
+
+        val topCard = cardLayout()
+        topCard.addView(sectionTitle("ДИАГНОСТИКА И ЖУРНАЛ"), lpMatch(0, 6))
+        diagBar = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(ZColors.T2)
+        }
+        topCard.addView(diagBar, lpMatch(0, 10))
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val copyBtn = actionButton("Копировать логи", false) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("Z-Guard Logs", TunnelState.logs))
+            toast("Логи скопированы")
+        }
+        val clearBtn = actionButton("Очистить экран", false) {
+            logsView.text = "Ожидание новых записей…"
+        }
+        row.addView(copyBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        row.addView(clearBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
+        topCard.addView(row)
+        col.addView(topCard, lpMatch(0, 10))
+
+        val logScroll = ScrollView(this).apply {
+            background = boxBg(ZColors.LOG_BG, ZColors.BORDER, 1, 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        logsView = TextView(this).apply {
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(ZColors.T2)
+            setTextIsSelectable(true)
+        }
+        logScroll.addView(logsView)
+        col.addView(logScroll)
+        return col
+    }
+
+    private fun loadInstalledAppsAsync() {
+        bgExec.execute {
+            val pm = packageManager
+            val loaded = pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 && it.packageName != packageName }
+                .map { AppEntry(pm.getApplicationLabel(it).toString(), it.packageName, it) }
+                .sortedWith(compareByDescending<AppEntry> { prefs.appPackages.contains(it.pkg) }.thenBy { it.label.lowercase() })
+            runOnUiThread {
+                allApps = loaded
+                filterApps(appSearchInput.text?.toString().orEmpty())
+            }
+        }
+    }
+
+    private fun filterApps(query: String) {
+        val q = query.trim().lowercase()
+        filteredApps = if (q.isEmpty()) allApps else allApps.filter {
+            it.label.lowercase().contains(q) || it.pkg.lowercase().contains(q)
+        }
+        appsAdapter.notifyDataSetChanged()
+    }
+
+    private fun selectRuDefaultsApps() {
+        val ruDefaults = listOf(
+            "ru.sberbankmobile", "com.idamob.tinkoff.android", "ru.alfabank.mobile.android",
+            "ru.vtb24.mobilebanking.android", "ru.rostel", "ru.ozon.app.android",
+            "com.wildberries.ru", "com.avito.android", "ru.yandex.searchplugin",
+            "ru.yandex.yandexmaps", "ru.yandex.taxi", "com.vkontakte.android",
+            "ru.mts.mymts", "ru.megafon.mlk", "ru.beeline.services",
+            "ru.nspk.mirpay", "com.vk.vkvideo", "ru.rutube.app"
+        )
+        val next = prefs.appPackages
+        var added = 0
+        for (a in allApps) {
+            if (ruDefaults.any { a.pkg.startsWith(it) } && next.add(a.pkg)) added++
+        }
+        prefs.appPackages = next
+        refreshAppModeButtons()
+        appsAdapter.notifyDataSetChanged()
+        toast("Отмечено РФ-приложений: ${next.size} (+$added)")
+    }
+
+    inner class AppsAdapter : BaseAdapter() {
+        override fun getCount(): Int = filteredApps.size
+        override fun getItem(pos: Int): AppEntry = filteredApps[pos]
+        override fun getItemId(pos: Int): Long = pos.toLong()
+
+        override fun getView(pos: Int, convertView: View?, parent: ViewGroup?): View {
+            val row: LinearLayout
+            val iconView: ImageView
+            val titleView: TextView
+            val pkgView: TextView
+            val chkView: CheckBox
+
+            if (convertView == null) {
+                row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 12)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                }
+                iconView = ImageView(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(12) }
+                }
+                val textCol = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                titleView = TextView(this@MainActivity).apply {
+                    textSize = 14f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(ZColors.T1)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                pkgView = TextView(this@MainActivity).apply {
+                    textSize = 11f
+                    setTextColor(ZColors.T3)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                textCol.addView(titleView)
+                textCol.addView(pkgView)
+
+                chkView = CheckBox(this@MainActivity).apply {
+                    buttonTintList = ColorStateList.valueOf(ZColors.GREEN)
+                    isFocusable = false
+                    isClickable = false
+                }
+                row.addView(iconView)
+                row.addView(textCol)
+                row.addView(chkView)
+                row.tag = arrayOf(iconView, titleView, pkgView, chkView)
+            } else {
+                row = convertView as LinearLayout
+                @Suppress("UNCHECKED_CAST")
+                val h = row.tag as Array<Any>
+                iconView = h[0] as ImageView
+                titleView = h[1] as TextView
+                pkgView = h[2] as TextView
+                chkView = h[3] as CheckBox
+            }
+
+            val item = getItem(pos)
+            titleView.text = item.label
+            pkgView.text = item.pkg
+            val selected = prefs.appPackages.contains(item.pkg)
+            chkView.isChecked = selected
+            row.background = boxBg(
+                if (selected) ZColors.SEG_ACTIVE else ZColors.SURFACE,
+                if (selected) ZColors.GREEN_BORDER else ZColors.BORDER,
+                1,
+                12
+            )
+
+            val cached = iconCache.get(item.pkg)
+            iconView.tag = item.pkg
+            if (cached != null) {
+                iconView.setImageDrawable(cached)
+            } else {
+                iconView.setImageResource(R.drawable.ic_tab_apps)
+                bgExec.execute {
+                    val dr = try { item.info.loadIcon(packageManager) } catch (_: Exception) { null }
+                    if (dr != null) {
+                        iconCache.put(item.pkg, dr)
+                        runOnUiThread {
+                            if (iconView.tag == item.pkg) iconView.setImageDrawable(dr)
+                        }
+                    }
+                }
+            }
+
+            row.setOnClickListener {
+                val next = prefs.appPackages
+                if (next.contains(item.pkg)) next.remove(item.pkg) else next.add(item.pkg)
+                prefs.appPackages = next
+                refreshAppModeButtons()
+                notifyDataSetChanged()
+            }
+            return row
+        }
+    }
 
     private fun pasteFromClipboard() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
         if (txt.isEmpty()) {
-            Toast.makeText(this, "Буфер обмена пуст", Toast.LENGTH_SHORT).show()
+            toast("Буфер обмена пуст")
             return
         }
         linkInput.setText(txt)
@@ -205,85 +1067,157 @@ class MainActivity : AppCompatActivity() {
         val raw = linkInput.text.toString().trim()
         val parsed = JSONObject(ZGuardNative.decodeProfile(raw))
         if (!parsed.optBoolean("ok", false)) {
-            Toast.makeText(this, parsed.optString("error", "Неверная ссылка"), Toast.LENGTH_LONG).show()
+            toast(parsed.optString("error", "Некорректная ссылка zguard://"))
             return
         }
-        prefs.edit().putString("link", raw).apply()
-        refreshProfileLabel()
-        Toast.makeText(this, "Профиль сохранён", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun refreshProfileLabel() {
-        val raw = prefs.getString("link", "").orEmpty()
-        if (raw.isEmpty()) {
-            profileView.text = "Профиль не загружен. Вставьте ссылку zguard://"
-            return
-        }
-        val parsed = JSONObject(ZGuardNative.decodeProfile(raw))
-        if (!parsed.optBoolean("ok", false)) {
-            profileView.text = "Ошибка профиля: ${parsed.optString("error")}"
-            return
-        }
-        profileView.text = "Профиль: ${parsed.optString("name")}\n" +
-            "Сервер: ${parsed.optString("endpoint")}:${parsed.optInt("port")} (${parsed.optString("transport")})\n" +
-            "TUN: ${parsed.optString("address")}/32 • DNS: ${parsed.optString("vpn_dns")}"
-    }
-
-    private fun getExcludedSet(): MutableSet<String> =
-        prefs.getStringSet("excluded", emptySet())?.toMutableSet() ?: mutableSetOf()
-
-    private fun refreshExcludedLabel() {
-        val cnt = getExcludedSet().size
-        excludedBtn.text = if (cnt == 0) {
-            "Весь трафик (выбрать исключения: 0)"
-        } else {
-            "Исключено приложений из VPN: $cnt"
-        }
-    }
-
-    private fun showExcludedAppsDialog() {
-        val pm = packageManager
-        val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
-            .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 && it.packageName != packageName }
-            .map { pm.getApplicationLabel(it).toString() to it.packageName }
-            .sortedBy { it.first.lowercase() }
-
-        val current = getExcludedSet()
-        val labels = apps.map { "${it.first}\n(${it.second})" }.toTypedArray()
-        val checked = BooleanArray(apps.size) { i -> current.contains(apps[i].second) }
-
-        val ruDefaults = listOf(
-            "ru.sberbankmobile", "com.idamob.tinkoff.android", "ru.alfabank.mobile.android",
-            "ru.vtb24.mobilebanking.android", "ru.rostel", "ru.ozon.app.android",
-            "com.wildberries.ru", "com.avito.android", "ru.yandex.searchplugin",
-            "ru.yandex.yandexmaps", "ru.yandex.taxi", "com.vkontakte.android",
-            "ru.mts.mymts", "ru.megafon.mlk", "ru.beeline.services"
+        val p = SavedProfile(
+            name = parsed.optString("name", "Z-Guard"),
+            endpoint = parsed.optString("endpoint", ""),
+            port = parsed.optInt("port", 51820),
+            transport = parsed.optString("transport", "icmp_cgnat"),
+            link = raw,
+            listsUrl = parsed.optString("lists_url", "")
         )
+        prefs.saveProfile(p)
+        refreshProfilesUi()
+        renderState()
+        toast("Профиль «${p.name}» сохранён")
+    }
 
-        AlertDialog.Builder(this)
-            .setTitle("Приложения напрямую (без VPN)")
-            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                checked[which] = isChecked
-            }
-            .setNeutralButton("Авто РФ-банки/сервисы") { _, _ ->
-                val next = current.toMutableSet()
-                for (app in apps) {
-                    if (ruDefaults.any { app.second.startsWith(it) }) next.add(app.second)
+    private fun refreshProfilesUi() {
+        profilesListContainer.removeAllViews()
+        val list = prefs.getSavedProfiles()
+        val active = prefs.activeLink
+        if (list.isEmpty()) {
+            profilesListContainer.addView(TextView(this).apply {
+                text = "Нет сохранённых профилей. Вставьте ссылку zguard:// из веб-панели."
+                textSize = 12f
+                setTextColor(ZColors.T3)
+            })
+            return
+        }
+        for (p in list) {
+            val isAct = p.link == active
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = boxBg(
+                    if (isAct) ZColors.SEG_ACTIVE else ZColors.INPUT,
+                    if (isAct) ZColors.GREEN_BORDER else ZColors.BORDER,
+                    1,
+                    10
+                )
+                setPadding(dp(12), dp(9), dp(10), dp(9))
+                setOnClickListener {
+                    prefs.activeLink = p.link
+                    linkInput.setText(p.link)
+                    refreshProfilesUi()
+                    renderState()
+                    toast("Выбран профиль ${p.name}")
                 }
-                prefs.edit().putStringSet("excluded", next).apply()
-                refreshExcludedLabel()
-                Toast.makeText(this, "Отмечены установленные РФ-приложения: ${next.size}", Toast.LENGTH_SHORT).show()
             }
-            .setPositiveButton("Сохранить") { _, _ ->
-                val next = mutableSetOf<String>()
-                for (i in apps.indices) {
-                    if (checked[i]) next.add(apps[i].second)
+            val infoCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            infoCol.addView(TextView(this).apply {
+                text = (if (isAct) "● " else "○ ") + p.name
+                textSize = 13.5f
+                typeface = if (isAct) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setTextColor(if (isAct) ZColors.T1 else ZColors.T2)
+            })
+            infoCol.addView(TextView(this).apply {
+                text = "${p.endpoint}:${p.port} • ${p.transport}"
+                textSize = 11f
+                setTextColor(ZColors.T3)
+            })
+            row.addView(infoCol)
+
+            val del = TextView(this).apply {
+                text = "✕"
+                textSize = 13f
+                setTextColor(ZColors.T3)
+                setPadding(dp(10), dp(4), dp(6), dp(4))
+                setOnClickListener {
+                    prefs.removeProfile(p.link)
+                    linkInput.setText(prefs.activeLink)
+                    refreshProfilesUi()
+                    renderState()
                 }
-                prefs.edit().putStringSet("excluded", next).apply()
-                refreshExcludedLabel()
             }
-            .setNegativeButton("Отмена", null)
-            .show()
+            row.addView(del)
+            profilesListContainer.addView(row, lpMatch(0, 6))
+        }
+    }
+
+    private fun refreshSyncCountsFromDisk() {
+        val raw = ZGuardNative.getListsSummary(filesDir.absolutePath)
+        val obj = try { JSONObject(raw) } catch (_: Exception) { null }
+        if (obj != null && obj.optBoolean("ok", false)) {
+            val v = obj.optInt("vpn_domains", 0)
+            val d = obj.optInt("direct_domains", 0)
+            val s = obj.optInt("smart_domains", 0)
+            val subCnt = obj.optJSONArray("subnets")?.length() ?: 0
+            syncCountsView.text = "VPN доменов: $v  •  Прямых: $d  •  Smart: $s  •  Подсетей с панели: $subCnt"
+        } else {
+            syncCountsView.text = "Списки пока не загружены — подключатся при входе в туннель"
+        }
+    }
+
+    private fun syncNow() {
+        val raw = prefs.activeLink
+        if (raw.isBlank()) {
+            toast("Сначала добавьте профиль zguard://")
+            return
+        }
+        val dec = try { JSONObject(ZGuardNative.decodeProfile(raw)) } catch (_: Exception) { null }
+        val url = dec?.optString("lists_url").orEmpty()
+        if (url.isBlank()) {
+            toast("В профиле нет URL списков (lists_url)")
+            return
+        }
+        if (TunnelState.state != "connected") {
+            toast("Сначала подключитесь к VPN — панель доступна внутри туннеля")
+            return
+        }
+        syncBtn.text = "Синхронизация…"
+        syncBtn.isEnabled = false
+        bgExec.execute {
+            val resRaw = ZGuardNative.syncListsNow(url, filesDir.absolutePath)
+            val res = try { JSONObject(resRaw) } catch (_: Exception) { null }
+            runOnUiThread {
+                syncBtn.text = "Синхронизировать с панелью сейчас"
+                syncBtn.isEnabled = true
+                if (res != null && res.optBoolean("ok", false)) {
+                    refreshSyncCountsFromDisk()
+                    toast("Списки обновлены с панели")
+                } else {
+                    toast(res?.optString("error", "Ошибка синхронизации") ?: "Ошибка синхронизации")
+                }
+            }
+        }
+    }
+
+    private fun saveRoutingAndApply() {
+        prefs.customVpnDomains = customVpnEdit.text.toString()
+        prefs.customDirectDomains = customDirectEdit.text.toString()
+        prefs.subnetsText = subnetsEdit.text.toString()
+        prefs.vpnDns = vpnDnsEdit.text.toString()
+        prefs.smartDns = smartDnsEdit.text.toString()
+        applyRestartIfRunning("Правила маршрутизации сохранены")
+    }
+
+    private fun applyRestartIfRunning(msg: String) {
+        if (TunnelState.state == "connected" || TunnelState.state == "connecting") {
+            toast("$msg — переподключаем туннель…")
+            startService(Intent(this, ZGuardVpnService::class.java).apply {
+                action = ZGuardVpnService.ACTION_STOP
+            })
+            heroCard.postDelayed({ prepareAndStart() }, 550)
+        } else {
+            toast(msg)
+        }
+        renderState()
     }
 
     private fun onConnectToggle() {
@@ -294,67 +1228,130 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val raw = linkInput.text.toString().trim()
-        if (raw.isNotEmpty() && raw != prefs.getString("link", "")) {
+        if (raw.isNotEmpty() && raw != prefs.activeLink) {
             saveProfileFromInput()
         }
-        val saved = prefs.getString("link", "").orEmpty()
-        if (saved.isEmpty()) {
-            Toast.makeText(this, "Сначала вставьте ссылку zguard://", Toast.LENGTH_SHORT).show()
+        if (prefs.activeLink.isEmpty()) {
+            toast("Сначала вставьте ссылку zguard://")
             return
         }
+        prepareAndStart()
+    }
+
+    private fun prepareAndStart() {
         val prep = VpnService.prepare(this)
-        if (prep != null) {
-            vpnPrepareLauncher.launch(prep)
-        } else {
-            startVpnService()
-        }
+        if (prep != null) vpnPrepareLauncher.launch(prep) else startVpnService()
     }
 
     private fun startVpnService() {
-        val saved = prefs.getString("link", "").orEmpty()
         val intent = Intent(this, ZGuardVpnService::class.java).apply {
             action = ZGuardVpnService.ACTION_START
-            putExtra(ZGuardVpnService.EXTRA_LINK, saved)
-            putStringArrayListExtra(ZGuardVpnService.EXTRA_EXCLUDED, ArrayList(getExcludedSet()))
+            putExtra(ZGuardVpnService.EXTRA_LINK, prefs.activeLink)
         }
         ContextCompat.startForegroundService(this, intent)
     }
 
     private fun renderState() {
+        val saved = prefs.activeLink
+        val dec = if (saved.isNotBlank()) {
+            try { JSONObject(ZGuardNative.decodeProfile(saved)) } catch (_: Exception) { null }
+        } else null
+        val okProf = dec != null && dec.optBoolean("ok", false)
+        val tr = prefs.transportOverride.ifBlank { dec?.optString("transport", "icmp_cgnat") ?: "icmp_cgnat" }
+        val trLabel = if (tr == "udp_wgobfs") "UDP wgobfs" else "ICMP CGNAT"
+        val rtLabel = if (prefs.routingMode == "full") "Весь трафик" else "Умная • Fake-IP"
+
+        topTransportBadge.text = trLabel
+        metricTransportVal.text = trLabel
+        metricRoutingVal.text = rtLabel
+
+        if (okProf && dec != null) {
+            heroProfileName.text = dec.optString("name", "Z-Guard")
+            heroEndpointText.text = "${dec.optString("endpoint")}:${dec.optInt("port")}  •  TUN ${dec.optString("address")}/32"
+        } else {
+            heroProfileName.text = "Профиль не выбран"
+            heroEndpointText.text = "Вставьте ссылку zguard:// ниже для подключения"
+        }
+
         when (TunnelState.state) {
             "connected" -> {
-                val ping = if (TunnelState.pingMs >= 0) " • ${TunnelState.pingMs} мс" else ""
-                statusView.text = "● Подключён$ping"
-                statusView.setTextColor(Color.parseColor("#34D399"))
-                connectBtn.text = "ОТКЛЮЧИТЬ"
-                connectBtn.setBackgroundColor(Color.parseColor("#B91C1C"))
+                heroCard.background = boxBg(ZColors.SURFACE, ZColors.GREEN_BORDER, 1, 14)
+                topStatusPill.text = "● В сети"
+                topStatusPill.setTextColor(ZColors.GREEN_BRIGHT)
+                topStatusPill.background = boxBg(ZColors.GREEN_SOFT, ZColors.GREEN_BORDER, 1, 7)
+
+                heroStatusBadge.text = "● ПОДКЛЮЧЁН"
+                heroStatusBadge.setTextColor(ZColors.GREEN_BRIGHT)
+                heroStatusBadge.background = boxBg(ZColors.GREEN_SOFT, ZColors.GREEN_BORDER, 1, 7)
+
+                heroPingPill.text = if (TunnelState.pingMs >= 0) "${TunnelState.pingMs} мс" else "— мс"
+                heroPingPill.setTextColor(ZColors.GREEN_BRIGHT)
+
+                connectBtnLabel.text = "ОТКЛЮЧИТЬ"
+                connectBtn.background = rippleDrawable(Color.parseColor("#8E242B"), Color.argb(120, 224, 82, 87), 11)
             }
             "connecting" -> {
-                statusView.text = "◐ Подключение (${TunnelState.endpointInfo})…"
-                statusView.setTextColor(Color.parseColor("#FBBF24"))
-                connectBtn.text = "ОТМЕНИТЬ"
-                connectBtn.setBackgroundColor(Color.parseColor("#92400E"))
+                heroCard.background = boxBg(ZColors.SURFACE, ZColors.WARN, 1, 14)
+                topStatusPill.text = "◐ Вход…"
+                topStatusPill.setTextColor(ZColors.WARN)
+                topStatusPill.background = boxBg(ZColors.WARN_SOFT, ZColors.WARN, 1, 7)
+
+                heroStatusBadge.text = "◐ ПОДКЛЮЧЕНИЕ…"
+                heroStatusBadge.setTextColor(ZColors.WARN)
+                heroStatusBadge.background = boxBg(ZColors.WARN_SOFT, ZColors.WARN, 1, 7)
+                heroPingPill.text = "…"
+
+                connectBtnLabel.text = "ОТМЕНИТЬ"
+                connectBtn.background = rippleDrawable(Color.parseColor("#785513"), ZColors.WARN, 11)
             }
             "error" -> {
-                statusView.text = "✕ Ошибка: ${TunnelState.error}"
-                statusView.setTextColor(Color.parseColor("#F87171"))
-                connectBtn.text = "ПОДКЛЮЧИТЬ"
-                connectBtn.setBackgroundColor(Color.parseColor("#059669"))
+                heroCard.background = boxBg(ZColors.SURFACE, ZColors.ERR, 1, 14)
+                topStatusPill.text = "✕ Ошибка"
+                topStatusPill.setTextColor(ZColors.ERR)
+                topStatusPill.background = boxBg(ZColors.ERR_SOFT, ZColors.ERR, 1, 7)
+
+                heroStatusBadge.text = "✕ ${TunnelState.error.take(42)}"
+                heroStatusBadge.setTextColor(ZColors.ERR)
+                heroStatusBadge.background = boxBg(ZColors.ERR_SOFT, ZColors.ERR, 1, 7)
+                heroPingPill.text = "—"
+
+                connectBtnLabel.text = "ПОВТОРИТЬ"
+                connectBtn.background = rippleDrawable(ZColors.GREEN_DARK, ZColors.GREEN_BORDER, 11)
             }
             else -> {
-                statusView.text = "○ Отключён"
-                statusView.setTextColor(Color.parseColor("#94A3B8"))
-                connectBtn.text = "ПОДКЛЮЧИТЬ"
-                connectBtn.setBackgroundColor(Color.parseColor("#059669"))
+                heroCard.background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 14)
+                topStatusPill.text = "○ Офлайн"
+                topStatusPill.setTextColor(ZColors.T2)
+                topStatusPill.background = boxBg(ZColors.ELEVATED, ZColors.BORDER, 1, 7)
+
+                heroStatusBadge.text = "○ ОТКЛЮЧЁН"
+                heroStatusBadge.setTextColor(ZColors.T2)
+                heroStatusBadge.background = boxBg(ZColors.ELEVATED, ZColors.BORDER, 1, 7)
+                heroPingPill.text = "—"
+                heroPingPill.setTextColor(ZColors.T2)
+
+                connectBtnLabel.text = "ПОДКЛЮЧИТЬ"
+                connectBtn.background = rippleDrawable(ZColors.GREEN_DARK, ZColors.GREEN_BORDER, 11)
             }
         }
-        statsView.text = "↓ ${fmtBytes(TunnelState.rxBytes)}   ↑ ${fmtBytes(TunnelState.txBytes)}"
-        logsView.text = TunnelState.logs.ifBlank { "Логи появятся после подключения…" }
+
+        metricRxVal.text = fmtBytes(TunnelState.rxBytes)
+        metricRxSub.text = "${fmtBytes(TunnelState.rxSpeedBps)}/с"
+        metricTxVal.text = fmtBytes(TunnelState.txBytes)
+        metricTxSub.text = "${fmtBytes(TunnelState.txSpeedBps)}/с"
+
+        diagBar.text = "Режим: $rtLabel  |  Fake-IP: ${TunnelState.fakeIpCount}  |  VPN: ${TunnelState.vpnDomains} / Direct: ${TunnelState.directDomains}"
+        logsView.text = TunnelState.logs.ifBlank { "Журнал появится после подключения к туннелю…" }
     }
 
     private fun fmtBytes(b: Long): String = when {
         b < 1024 -> "$b Б"
         b < 1024 * 1024 -> "${b / 1024} КБ"
-        else -> String.format("%.1f МБ", b / (1024.0 * 1024.0))
+        b < 1024L * 1024L * 1024L -> String.format("%.1f МБ", b / (1024.0 * 1024.0))
+        else -> String.format("%.2f ГБ", b / (1024.0 * 1024.0 * 1024.0))
+    }
+
+    private fun toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 }

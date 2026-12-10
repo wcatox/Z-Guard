@@ -63,14 +63,17 @@ apt-get update -qq
 apt-get install -y -qq nftables iproute2 curl git build-essential pkg-config python3
 
 echo "[2/5] Настраиваем sysctl и останавливаем старые сервисы (данные panel.json сохраняются)..."
+modprobe tcp_bbr 2>/dev/null || true
 cat << 'EOF' > /etc/sysctl.d/99-zguard.conf
 net.ipv4.ip_forward=1
 net.ipv4.icmp_echo_ignore_all=1
 net.ipv4.icmp_ratelimit=0
 net.core.rmem_max=26214400
 net.core.wmem_max=26214400
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
 EOF
-sysctl --system >/dev/null
+sysctl --system >/dev/null 2>&1 || true
 
 systemctl disable --now wg-quick@wg0 2>/dev/null || true
 systemctl disable --now zguard.service 2>/dev/null || true

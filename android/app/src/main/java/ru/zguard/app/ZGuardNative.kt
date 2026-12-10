@@ -13,8 +13,11 @@ object ZGuardNative {
         vpnService: VpnService,
         tunFd: Int,
         link: String,
-        resolvedIp: String
+        resolvedIp: String,
+        optionsJson: String
     ): Long
+    external fun syncListsNow(listsUrl: String, dataDir: String): String
+    external fun getListsSummary(dataDir: String): String
     external fun pollState(handle: Long): String
     external fun stopTunnel(handle: Long)
 }

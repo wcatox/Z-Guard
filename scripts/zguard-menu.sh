@@ -29,7 +29,9 @@ get_state_line() {
         tr="$(python3 -c 'import json; d=json.load(open("'"$DATA"'")); print(d.get("server",{}).get("transport","?"))' 2>/dev/null || echo "?")"
         cnt="$(python3 -c 'import json; d=json.load(open("'"$DATA"'")); print(len(d.get("clients",[])))' 2>/dev/null || echo "0")"
     fi
-    echo -e "Статус: ${active} ${GRAY}|${NC} Транспорт: ${GREEN}${tr}${NC} ${GRAY}|${NC} Клиенты: ${GREEN}${cnt}${NC}"
+    local cc="?"
+    cc="$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "?")"
+    echo -e "Статус: ${active} ${GRAY}|${NC} ${GREEN}${tr}${NC} ${GRAY}|${NC} Клиенты: ${GREEN}${cnt}${NC} ${GRAY}|${NC} TCP: ${GREEN}${cc}${NC}"
 }
 
 while true; do
@@ -48,6 +50,7 @@ while true; do
     echo "  5) Живые логи сервера (Ctrl+C чтобы вернуться)"
     echo "  6) Проверить и установить обновление с GitHub (${REPO})"
     echo "  7) Перезапустить zguard-server"
+    echo "  8) Включить / выключить TCP BBR (fq + bbr)"
     echo "  0) Выход"
     echo ""
     read -rp "Выбор: " CH </dev/tty || break
@@ -113,6 +116,39 @@ while true; do
         7)
             systemctl restart zguard-server.service
             echo -e "${GREEN}Сервис перезапущен.${NC}"
+            pause_key
+            ;;
+        8)
+            echo ""
+            CUR_CC="$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo 'cubic')"
+            CUR_QD="$(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo '?')"
+            echo -e "Текущий TCP congestion control: ${YELLOW}${CUR_CC}${NC} (qdisc: ${CUR_QD})"
+            if [ "$CUR_CC" = "bbr" ]; then
+                read -rp "Выключить BBR и вернуть cubic? [y/N]: " ANS </dev/tty
+                if [[ "${ANS:-n}" =~ ^[YyДд]$ ]]; then
+                    rm -f /etc/sysctl.d/99-zguard-bbr.conf
+                    sed -i '/default_qdisc=fq/d;/tcp_congestion_control=bbr/d' /etc/sysctl.d/99-zguard.conf 2>/dev/null || true
+                    sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
+                    sysctl --system >/dev/null 2>&1 || true
+                    echo -e "${GREEN}TCP BBR выключен (активен cubic)${NC}"
+                fi
+            else
+                read -rp "Включить TCP BBR + fq? [Y/n]: " ANS </dev/tty
+                if [[ ! "${ANS:-y}" =~ ^[NnНн]$ ]]; then
+                    modprobe tcp_bbr 2>/dev/null || true
+                    cat << 'EOF' > /etc/sysctl.d/99-zguard-bbr.conf
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+EOF
+                    sysctl --system >/dev/null 2>&1 || true
+                    NEW_CC="$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo '?')"
+                    if [ "$NEW_CC" = "bbr" ]; then
+                        echo -e "${GREEN}TCP BBR включён (fq + bbr)${NC}"
+                    else
+                        echo -e "${RED}Не удалось включить BBR (активен: ${NEW_CC})${NC}"
+                    fi
+                fi
+            fi
             pause_key
             ;;
         0|q|Q)

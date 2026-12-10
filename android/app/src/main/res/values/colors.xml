@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_bg">#0C0D0F</color>
+    <color name="zg_bg">#0C0D0F</color>
+    <color name="zg_topbar">#101114</color>
+    <color name="zg_nav">#111317</color>
+    <color name="zg_surface">#15171C</color>
+    <color name="zg_green">#1AAD68</color>
+</resources>

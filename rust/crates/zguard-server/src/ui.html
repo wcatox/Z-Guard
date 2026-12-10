@@ -6,6 +6,7 @@
 <title>Z-Guard — Панель узла</title>
 <style>
 :root{
+  color-scheme:dark;
   --bg:#0C0D0F;
   --title:#101114;
   --side:#111317;
@@ -125,6 +126,9 @@ body{background:var(--bg);color:var(--t1);font-family:var(--font);font-size:13px
   .nav{flex-direction:row;overflow-x:auto}
   .grid-3,.grid-2{grid-template-columns:1fr}
 }
+/* select-fix */
+select.inp,select{height:34px;padding:0 30px 0 11px;line-height:32px;cursor:pointer;appearance:none;-webkit-appearance:none;background-color:var(--inp);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%239EA3AE' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center;color:var(--t1);vertical-align:middle}
+select.inp option,select option{background:#15171C;color:#EDEEF1}
 </style>
 </head>
 <body>
@@ -220,7 +224,7 @@ body{background:var(--bg);color:var(--t1);font-family:var(--font);font-size:13px
             </div>
             <div class="row">
               <input id="newDevName" class="inp" style="width:200px;height:34px" placeholder="Например: Телефон">
-              <select id="newDevTr" class="inp" style="width:155px;height:34px">
+              <select id="newDevTr" class="inp" style="width:168px;height:34px">
                 <option value="icmp_cgnat">ICMP + wgobfs</option>
                 <option value="udp_wgobfs">UDP + wgobfs</option>
               </select>

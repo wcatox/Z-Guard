@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ZGuard" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@color/zg_bg</item>
+        <item name="android:statusBarColor">@color/zg_topbar</item>
+        <item name="android:navigationBarColor">@color/zg_nav</item>
+        <item name="colorPrimary">@color/zg_green</item>
+        <item name="colorSecondary">@color/zg_green</item>
+    </style>
+</resources>
