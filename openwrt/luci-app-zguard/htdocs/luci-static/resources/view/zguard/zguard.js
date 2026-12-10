@@ -45,7 +45,7 @@ return view.extend({
 	render: function(data) {
 		var map, section;
 
-		map = form.Map('zguard', _('Z-Guard'),
+		map = new form.Map('zguard', _('Z-Guard'),
 			_('Routes selected domains through the obfuscated Z-Guard tunnel.'));
 
 		section = map.section(form.NamedSection, 'main', 'zguard', _('Tunnel'));
