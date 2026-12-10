@@ -6,7 +6,8 @@
 
 - **Z-Guard Server (`zguard-server`)** — сервер для Ubuntu/Debian: встроенный движок WireGuard на `gotatun` + гибридная обфускация **ICMP (CGNAT) + UDP (wgobfs)**, веб-панель с QR-кодами и профилями `zguard://`, CLI-меню `zguard`.
 - **Z-Guard Desktop (`zguard-desktop`)** — клиент для Windows: туннель + DPI-обход через WinDivert + умный Split-DNS и маршрутизация.
-- **Z-Guard Android (`android`)** — клиент на базе Android VpnService с Rust JNI (`gotatun` + обфускация).
+- **Z-Guard Android & TV (`android`)** — клиент для смартфонов и Android TV (D-pad, Leanback, `arm64-v8a` / `armeabi-v7a` / `x86_64`) на базе `VpnService` и Rust JNI.
+- **Z-Guard Linux & OpenWrt (`zguard-client`)** — клиент для ПК Linux (`.deb` + `systemd`) и роутеров OpenWrt 23.05+ / 24.10 / 25.x (`.ipk` / `.apk` + веб-интерфейс LuCI).
 
 ## Быстрая установка сервера
 

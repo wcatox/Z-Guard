@@ -9,7 +9,9 @@ WireGuard-совместимый протокол (`gotatun`) поверх об�
 [![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange?logo=rust&logoColor=white)](rust/Cargo.toml)
 [![Linux VPS](https://img.shields.io/badge/Server-Ubuntu%20%7C%20Debian-E95420?logo=ubuntu&logoColor=white)](#часть-1-быстрое-развёртывание-сервера-vps)
 [![Windows](https://img.shields.io/badge/Client-Windows-0078D6?logo=windows&logoColor=white)](#часть-2-подключение-с-windows)
-[![Android](https://img.shields.io/badge/Client-Android%208.0%2B-3DDC84?logo=android&logoColor=white)](#часть-3-подключение-с-android)
+[![Android](https://img.shields.io/badge/Client-Android%20%26%20TV-3DDC84?logo=android&logoColor=white)](#часть-3-подключение-с-android-и-android-tv)
+[![Linux](https://img.shields.io/badge/Client-Linux%20Desktop-FCC624?logo=linux&logoColor=black)](#часть-4-подключение-с-linux-desktop)
+[![OpenWrt](https://img.shields.io/badge/Router-OpenWrt%2023.05%2B-00B5E2?logo=openwrt&logoColor=white)](#часть-5-установка-на-роутер-openwrt)
 [![Docs](https://img.shields.io/badge/Docs-MkDocs%20Material-009688?logo=materialformkdocs&logoColor=white)](https://wcatox.github.io/Z-Guard/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -17,7 +19,8 @@ WireGuard-совместимый протокол (`gotatun`) поверх об�
 [Возможности](#-что-это-и-как-работает) •
 [Режимы работы](#-режимы-маршрутизации-и-транспорты) •
 [Установка сервера](#часть-1-быстрое-развёртывание-сервера-vps) •
-[Клиенты](#часть-2-подключение-с-windows) •
+[Клиенты (Win / Android / TV / Linux)](#часть-2-подключение-с-windows) •
+[Роутеры OpenWrt](#часть-5-установка-на-роутер-openwrt) •
 [Документация](https://wcatox.github.io/Z-Guard/) •
 [Частые вопросы](#-частые-вопросы-и-решение-проблем)
 
@@ -27,11 +30,12 @@ WireGuard-совместимый протокол (`gotatun`) поверх об�
 
 ## ⚡ Что это и как работает
 
-**Z-Guard** объединяет собственный сервер на VPS и нативные клиенты для Windows и Android:
+**Z-Guard** объединяет собственный сервер на VPS и нативные клиенты для Windows, Android / Android TV, Linux Desktop и роутеров OpenWrt:
 
 - **Сервер на Linux VPS (`zguard-server`)** — написан на Rust поверх `gotatun` (WireGuard), поддерживает маскировку трафика `wgobfs` и `udp2icmp:cgnat` (в том числе одновременно в гибридном режиме), встроенную веб-панель управления на `10.66.66.1:8080` и консольное меню `zguard`.
 - **Клиент для Windows (`zguard-desktop`)** — нативное приложение с иконкой в трее, Wintun-адаптером, локальным DPI-движком (`zguard-dpi` на WinDivert с `zapret2`/`winws2`-совместимыми правилами), умным DNS (`127.0.0.1:53`, поддержка DoT/DoH/plain) и синхронизацией списков `CloudSync`.
-- **Клиент для Android (`android`)** — приложение на базе `VpnService` и Rust JNI (`gotatun` + обфускация), с импортом профилей `zguard://`, умной маршрутизацией через Fake-IP (`198.18.0.0/15`), выбором приложений и Smart DNS.
+- **Клиент для Android и Android TV (`android`)** — приложение на базе `VpnService` и Rust JNI (`gotatun` + обфускация), с поддержкой смартфонов и ТВ-приставок (мультиархитектура `arm64-v8a` / `armeabi-v7a` / `x86_64`, `LEANBACK_LAUNCHER`, D-pad управление с пульта), импортом `zguard://`, умной маршрутизацией через Fake-IP (`198.18.0.0/15`), фильтром приложений и Smart DNS.
+- **Клиент для Linux Desktop и роутеров OpenWrt (`zguard-client`)** — нативный демон на Rust (`/dev/net/tun`, поддержка `x86_64`, `ARM`, `ARM64`, `MIPS` / `MIPSel`), пакеты `.deb` + `systemd` для ПК, а также пакеты `.ipk` (OpenWrt 23.05 / 24.10), `.apk` (25.x / snapshot) и веб-интерфейс **LuCI (`luci-app-zguard`)** с NAT для LAN-клиентов роутера.
 
 ---
 
@@ -99,12 +103,51 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/ins
 
 ---
 
-### Часть 3. Подключение с Android
+### Часть 3. Подключение с Android и Android TV
 
-1. Скачайте **`Z-Guard-v*-android.apk`** со страницы [**Releases**](https://github.com/wcatox/Z-Guard/releases/latest) и установите на устройство (поддерживается `arm64-v8a`, Android 8.0+ / `minSdk 26`).
-2. Откройте приложение, вставьте ссылку **`zguard://...`** (или отсканируйте QR-код из веб-панели).
-3. Нажмите кнопку подключения и подтвердите системный запрос на создание VPN (`VpnService`).
-4. При необходимости выберите режим (**Умная (списки)** с Fake-IP или **Весь трафик**), транспорт (`Из профиля`, `ICMP CGNAT`, `UDP wgobfs`) и фильтр по приложениям.
+1. Скачайте **`Z-Guard-v*-android.apk`** со страницы [**Releases**](https://github.com/wcatox/Z-Guard/releases/latest) и установите на смартфон или ТВ-приставку (в одном APK собраны `arm64-v8a`, `armeabi-v7a` и `x86_64`, Android 8.0+ / `minSdk 26`).
+2. Откройте приложение (на **Android TV** иконка появится в главном меню Leanback; поддерживается навигация пультом через **D-pad**).
+3. Вставьте ссылку **`zguard://...`** (или отсканируйте QR-код из веб-панели).
+4. Нажмите кнопку подключения и подтвердите системный запрос на создание VPN (`VpnService`).
+5. При необходимости выберите режим (**Умная (списки)** с Fake-IP или **Весь трафик**), транспорт (`Из профиля`, `ICMP CGNAT`, `UDP wgobfs`) и фильтр по приложениям.
+
+---
+
+### Часть 4. Подключение с Linux Desktop
+
+1. **Ubuntu / Debian (`.deb`):** скачайте `zguard-client_*_amd64.deb` (или `arm64.deb`) со страницы [**Releases**](https://github.com/wcatox/Z-Guard/releases/latest) и установите:
+   ```bash
+   sudo dpkg -i zguard-client_*_amd64.deb
+   ```
+   Либо воспользуйтесь универсальным скриптом для Ubuntu / Debian / Arch / Fedora:
+   ```bash
+   sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/linux/install-linux.sh)
+   ```
+2. Импортируйте профиль и запустите службу:
+   ```bash
+   sudo zguard-client --link 'zguard://...' --mode split
+   # или через systemd в фоне:
+   sudo systemctl enable --now zguard-client
+   ```
+
+---
+
+### Часть 5. Установка на роутер OpenWrt
+
+Поддерживаются **OpenWrt 23.05 / 24.10** (`.ipk` через `opkg`) и **OpenWrt 25.x / snapshot** (сборка `.apk` через `openwrt/build-apk.sh`), а также популярные архитектуры роутеров (`aarch64_cortex-a53`, `aarch64_generic`, `arm_cortex-a7_neon-vfpv4`, `arm_cortex-a9`, `x86_64`, `mipsel_24kc`, `mips_24kc`).
+
+1. Установите зависимости на роутере:
+   ```sh
+   opkg update && opkg install kmod-tun nftables ip-full
+   ```
+2. Скачайте пакет под архитектуру вашего роутера и пакет веб-интерфейса LuCI со страницы [**Releases**](https://github.com/wcatox/Z-Guard/releases/latest) и установите:
+   ```sh
+   opkg install zguard_*_<arch>.ipk luci-app-zguard_*_all.ipk
+   ```
+3. Откройте веб-интерфейс роутера **LuCI → VPN → Z-Guard**, вставьте ссылку `zguard://...`, выберите режим (`Split` / `Full`), включите **Masquerade LAN clients** и нажмите **Save & Apply**.
+
+> [!TIP]
+> Сервер и клиент также можно запускать в **Docker** (`docker/Dockerfile.server`, `docker/Dockerfile.client`, `docker/docker-compose.yml`).
 
 ---
 
@@ -120,17 +163,21 @@ Z-Guard/
 ├── docs/                          # Документация MkDocs Material
 │   ├── index.md
 │   └── oracle-cloud.md
-├── rust/                          # Cargo workspace (v0.2.0)
+├── rust/                          # Cargo workspace (v0.3.0)
 │   ├── crates/
 │   │   ├── zguard-proto/          # Протокол, ссылки zguard://, wgobfs, udp2icmp
 │   │   ├── zguard-core/           # Списки доменов, Smart DNS (DoT/DoH/plain), CloudSync
 │   │   ├── zguard-dpi/            # Локальный DPI-движок (WinDivert + парсер zapret2/Lua)
 │   │   ├── zguard-windows/        # Wintun-адаптер, маршруты iphlpapi, процессы
 │   │   ├── zguard-desktop/        # Windows GUI-клиент на iced + трей
+│   │   ├── zguard-linux/          # Linux / OpenWrt клиент (`zguard-client`, TUN + nftables)
 │   │   ├── zguard-cli/            # Консольный клиент и диагностические пробы
 │   │   └── zguard-server/         # Сервер (gotatun + wgobfs/ICMP + axum веб-панель + updater)
 │   └── assets/                    # Fake TLS/QUIC/STUN/Discord бинарники и WinDivert lib/def
-└── android/                       # Android-клиент (Kotlin + VpnService)
+├── openwrt/                       # Пакеты OpenWrt (.ipk / .apk), procd, UCI и LuCI UI
+├── linux/                         # Установщик, systemd-юнит и сборщик .deb для Linux Desktop
+├── docker/                        # Dockerfile для сервера/клиента и docker-compose.yml
+└── android/                       # Android и Android TV клиент (Kotlin + VpnService)
     ├── app/                       # UI, настройки, VPN-сервис
     └── rust-jni/                  # Rust JNI-библиотека (gotatun + Fake-IP DNS + транспорт)
 ```
