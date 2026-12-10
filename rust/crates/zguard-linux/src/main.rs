@@ -99,10 +99,14 @@ mod client {
         routes.add(server_ip, 32, "vpn-server");
         routes.add(subnet, 24, "zguard-subnet");
         if routing == RoutingMode::Split {
-            for cidr in &profile.routing.subnets {
-                if let Some((ip, prefix)) = zguard_core::parse_cidr(cidr) {
-                    if !is_unsafe_ip(peer_ip, ip) {
-                        routes.add(ip, prefix, "profile-subnet");
+            if let Ok(app_cfg) =
+                zguard_proto::AppConfig::load(args.lists_dir.join("app-config.json"))
+            {
+                for cidr in &app_cfg.subnets {
+                    if let Some(net) = zguard_core::parse_cidr(cidr) {
+                        if !is_unsafe_ip(peer_ip, net.addr()) {
+                            routes.add(net.addr(), net.prefix_len(), "app-subnet");
+                        }
                     }
                 }
             }
