@@ -243,6 +243,27 @@ cd android
 
 ---
 
+## 🛡 Проверка безопасности (VirusTotal)
+
+Результаты проверки бинарников релиза `v0.2.0`:
+
+| Файл | Результат | Отчёт VirusTotal |
+| :--- | :--- | :--- |
+| `Z-Guard-v0.2.0-android.apk` | **0 / 64** | [Открыть отчёт](https://www.virustotal.com/gui/file/76e324488ba94ed35b7e0c6b1c9417e2b87c48873bda31dcff6c4fba065f775a) |
+| `WinDivert.dll` | **0 / 60** | [Открыть отчёт](https://www.virustotal.com/gui/file/16abd6a029e65557c6a309bea7b13bf81fff4e193567582e1cddbf6719f323e0) |
+| `Z-Guard.exe` | **1 / 68** | [Открыть отчёт](https://www.virustotal.com/gui/file/59e2dee7bc4db6624e584f68db6fb2822eb8be822b0ab842207b1ae0d54c4e44) |
+| `Z-Guard-v0.2.0-windows-x64.zip` | **2 / 63** | [Открыть отчёт](https://www.virustotal.com/gui/file/360b90d0a19d1bd050cf616763b34f806a56cea8a0c6303670baa728c2014a21) |
+
+<details>
+<summary><b>Пояснение по единичным срабатываниям (False Positives)</b></summary>
+
+- **Kaspersky (`Not-a-virus:HEUR:RiskTool.Multi.WinDivert.gen`) и Elastic (`Windows.Rootkit.WinDivert`)** — классическая реакция на легитимный драйвер перехвата пакетов **WinDivert** (`WinDivert64.sys`), который необходим для локального обхода DPI. Это стандартное поведение для любых утилит на базе WinDivert (`zapret`, `GoodbyeDPI` и т.п.).
+- **Microsoft (`Trojan:Win32/Wacatac.B!ml`)** — машинно-обучаемая эвристика (`!ml`) Windows Defender на новый неподписанный Authenticode-сертификатом Rust-бинарник, который ещё не набрал репутацию SmartScreen и работает с сетевыми маршрутами и драйверами. Весь исходный код открыт в этом репозитории и может быть собран из исходников самостоятельно.
+
+</details>
+
+---
+
 ## 📄 Документация и лицензия
 
 - 📖 Полная документация: **[wcatox.github.io/Z-Guard](https://wcatox.github.io/Z-Guard/)**
