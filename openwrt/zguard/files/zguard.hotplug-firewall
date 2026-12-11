@@ -3,8 +3,14 @@
 #
 # A firewall reload flushes the tables Z-Guard owns: the nftables
 # zguard_client / zguard_dpi tables, or (on fw3 / iptables hosts) the appended
-# NAT, FORWARD and mangle/NFQUEUE rules. Re-apply them by reloading Z-Guard so
-# masquerade and the DPI queue survive `fw4 reload` / LuCI firewall changes.
+# NAT, FORWARD and mangle/NFQUEUE rules. It also wipes the two `accept` rules
+# Z-Guard pins at the top of `inet fw4 forward` (the tunnel interface is in no
+# fw4 zone, so without them fw4 drops every LAN -> tunnel forwarded packet).
+#
+# If `inet zguard_client` survived, only the fw4 rules are missing: restore
+# them in place instead of restarting and dropping an active tunnel. Otherwise
+# re-apply everything by reloading Z-Guard so masquerade and the DPI queue
+# survive `fw4 reload` / LuCI firewall changes.
 
 [ "$(uci -q get zguard.main.enabled)" = "1" ] || exit 0
 [ -x /etc/init.d/zguard ] || exit 0
@@ -15,6 +21,20 @@ last=$(cat /tmp/.zguard-fwhotplug 2>/dev/null)
 [ -n "$last" ] || last=0
 [ $((now - last)) -ge 10 ] || exit 0
 echo "$now" >/tmp/.zguard-fwhotplug
+
+if nft list table inet zguard_client >/dev/null 2>&1 &&
+	nft list table inet fw4 >/dev/null 2>&1; then
+	ifname=$(nft list table inet zguard_client |
+		sed -n 's/.*oifname "\([^"]*\)" masquerade.*/\1/p' | head -n 1)
+	if [ -n "$ifname" ]; then
+		logger -t zguard "firewall event (${ACTION:-reload}), restoring fw4 forward rules for $ifname"
+		if ! nft list chain inet fw4 forward 2>/dev/null | grep -q 'comment "zguard"'; then
+			nft insert rule inet fw4 forward oifname "$ifname" accept comment '"zguard"'
+			nft insert rule inet fw4 forward iifname "$ifname" accept comment '"zguard"'
+		fi
+		exit 0
+	fi
+fi
 
 logger -t zguard "firewall event (${ACTION:-reload}), reloading Z-Guard"
 /etc/init.d/zguard restart >/dev/null 2>&1

@@ -237,7 +237,57 @@ fn setup_nat_nft(ifname: &str) -> Result<()> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
+    allow_fw4_forward(ifname);
     Ok(())
+}
+
+/// `inet fw4 forward` (priority 0, policy drop on OpenWrt) runs after
+/// `zguard_client forward` (priority -5), so accepting there does not save
+/// LAN -> tunnel traffic: the interface belongs to no fw4 zone and fw4 drops
+/// it. Pin accept rules at the top of fw4's forward chain while the tunnel is
+/// up. No-op on hosts without `inet fw4`.
+#[cfg(target_os = "linux")]
+fn allow_fw4_forward(ifname: &str) {
+    if run("nft", &["list", "table", "inet", "fw4"]).is_err() {
+        return;
+    }
+    for direction in ["oifname", "iifname"] {
+        let _ = run(
+            "nft",
+            &[
+                "insert",
+                "rule",
+                "inet",
+                "fw4",
+                "forward",
+                direction,
+                ifname,
+                "accept",
+                "comment",
+                "\"zguard\"",
+            ],
+        );
+    }
+}
+
+/// Remove the rules `allow_fw4_forward` inserted, by handle; a no-op on hosts
+/// without `inet fw4`.
+#[cfg(target_os = "linux")]
+fn remove_fw4_forward_rules() {
+    let Ok(listing) = run_capture("nft", &["-a", "list", "chain", "inet", "fw4", "forward"]) else {
+        return;
+    };
+    for line in listing.lines() {
+        if !line.contains("comment \"zguard\"") {
+            continue;
+        }
+        if let Some(handle) = line.split_once("# handle ").map(|(_, h)| h.trim()) {
+            let _ = run(
+                "nft",
+                &["delete", "rule", "inet", "fw4", "forward", "handle", handle],
+            );
+        }
+    }
 }
 
 /// The exact iptables rules `setup_nat_iptables` installs (verb-parameterised),
@@ -302,6 +352,7 @@ fn setup_nat_iptables(ifname: &str) -> Result<()> {
 pub fn teardown_nat(ifname: &str) {
     let _ = run("nft", &["delete", "table", "inet", NAT_TABLE]);
     let _ = run("nft", &["delete", "table", "ip", NAT_TABLE]);
+    remove_fw4_forward_rules();
     for rule in iptables_nat_rules("-D", ifname) {
         let args: Vec<&str> = rule.iter().map(String::as_str).collect();
         let _ = run("iptables", &args);
