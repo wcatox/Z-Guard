@@ -993,7 +993,7 @@ mod imp {
         };
         buf.extend_from_slice(unsafe { as_bytes(&hdr) });
         buf.extend_from_slice(data);
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
     }
@@ -1004,4 +1004,5 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unused_imports)]
 pub use imp::{start, teardown_dpi_queue, LinuxDpiGuard};

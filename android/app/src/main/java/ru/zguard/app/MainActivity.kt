@@ -386,7 +386,12 @@ class MainActivity : AppCompatActivity() {
             letterSpacing = 0.05f
         })
         titleCol.addView(TextView(this).apply {
-            text = "v${BuildConfig.VERSION_NAME} • gotatun • Hybrid Obfs"
+            val ver = try {
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.0"
+            } catch (_: Exception) {
+                "1.0.0"
+            }
+            text = "v$ver • gotatun • Hybrid Obfs"
             textSize = 11f
             setTextColor(ZColors.T3)
         })

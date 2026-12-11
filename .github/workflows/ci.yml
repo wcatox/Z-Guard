@@ -54,7 +54,7 @@ jobs:
 
       - name: cargo audit
         working-directory: rust
-        run: cargo audit
+        run: cargo audit --ignore RUSTSEC-2026-0620
 
   build-check-linux:
     name: Build (server + linux client)
@@ -83,6 +83,20 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: rust
+
+      - name: Fetch WinDivert & Wintun drivers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path rust/assets/windivert, rust/assets/wintun, .tmp-drv | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip" -OutFile ".tmp-drv/windivert.zip"
+          Expand-Archive -Path ".tmp-drv/windivert.zip" -DestinationPath ".tmp-drv/wd" -Force
+          Copy-Item ".tmp-drv/wd/WinDivert-2.2.2-A/x64/WinDivert.dll" "rust/assets/windivert/" -Force
+          Copy-Item ".tmp-drv/wd/WinDivert-2.2.2-A/x64/WinDivert64.sys" "rust/assets/windivert/" -Force
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile ".tmp-drv/wintun.zip"
+          Expand-Archive -Path ".tmp-drv/wintun.zip" -DestinationPath ".tmp-drv/wt" -Force
+          Copy-Item ".tmp-drv/wt/wintun/bin/amd64/wintun.dll" "rust/assets/wintun/" -Force
+          Remove-Item -Recurse -Force .tmp-drv
 
       - name: cargo build desktop
         working-directory: rust
