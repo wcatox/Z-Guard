@@ -52,6 +52,13 @@ jobs:
         working-directory: rust
         run: cargo test --workspace
 
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
+
   build-server:
     needs: verify
     strategy:
@@ -93,7 +100,7 @@ jobs:
           FILE="zguard-server-linux-${{ matrix.arch }}"
           cp rust/target/release/zguard-server "$FILE"
           chmod +x "$FILE"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
           gh release upload "$TAG" "$FILE" --clobber
 
   build-linux-client:
@@ -137,7 +144,7 @@ jobs:
           cp rust/target/release/zguard-client "$BIN"
           chmod +x "$BIN"
           bash linux/build-deb.sh -v "$VER" -a "${{ matrix.arch }}" -b "$BIN" -o out-deb
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
           gh release upload "$TAG" "$BIN" out-deb/*.deb --clobber
 
   build-openwrt:
@@ -228,7 +235,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
           FILES=$(ls out-openwrt/*.ipk out-openwrt/*.apk 2>/dev/null || true)
           [ -n "$FILES" ] && gh release upload "$TAG" $FILES --clobber
 
@@ -294,7 +301,7 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           VER="${TAG#v}"
           ZIP="Z-Guard-${VER}-windows-x64.zip"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
           gh release upload "$TAG" "$ZIP" --clobber
 
   build-android:
@@ -346,8 +353,8 @@ jobs:
           ANDROID_KEYSTORE_PROPS: ${{ secrets.ANDROID_KEYSTORE_PROPS }}
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PROPS" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/zguard-release.jks
-            printf '%s\n' "$ANDROID_KEYSTORE_PROPS" > android/keystore.properties
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > android/zguard-release.jks
+            printf '%s\n' "$ANDROID_KEYSTORE_PROPS" | tr -d '\r' > android/keystore.properties
           fi
 
       - name: Assemble release APK
@@ -364,7 +371,7 @@ jobs:
           [ -n "$APK" ] || { echo "no APK produced" >&2; exit 1; }
           OUT="Z-Guard-${VER}-android.apk"
           cp "$APK" "$OUT"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
           gh release upload "$TAG" "$OUT" --clobber
 
   finalize-release:
@@ -400,9 +407,9 @@ jobs:
         run: |
           if [ -n "$ZGUARD_RELEASE_SIGNING_KEY" ]; then
             if printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | grep -q -- "-----BEGIN"; then
-              printf '%s\n' "$ZGUARD_RELEASE_SIGNING_KEY" > signing-key.pem
+              printf '%s\n' "$ZGUARD_RELEASE_SIGNING_KEY" | tr -d '\r' > signing-key.pem
             else
-              printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | base64 -d > signing-key.pem
+              printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | tr -d '\r\n ' | base64 -d > signing-key.pem
             fi
             openssl pkey -in signing-key.pem -pubout -out zguard-release.pub
             openssl pkeyutl -sign -inkey signing-key.pem -rawin \
@@ -415,7 +422,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
           FILES="SHA256SUMS.txt"
           [ -f zguard-release.pub ] && FILES="$FILES zguard-release.pub"
           [ -f SHA256SUMS.txt.sig ] && FILES="$FILES SHA256SUMS.txt.sig"
