@@ -365,17 +365,17 @@ openssl pkeyutl -verify -pubin -inkey zguard-release.pub \
 
 ## 🛡 Проверка безопасности (VirusTotal)
 
-Результаты проверки бинарников релиза `v0.3.0`:
+Результаты проверки бинарников релиза `v1.0.0`:
 
 | Файл | Результат | Отчёт VirusTotal |
 | :--- | :--- | :--- |
-| `Z-Guard-v0.3.0-android.apk` | **0 / 64** | [Открыть отчёт](https://www.virustotal.com/gui/file/3c0ce4347e035cf21fa981fbe7420e04b57db098305bc774facbaa27054ec3f4) |
-| `zguard_0.3.0-1_aarch64_cortex-a53.ipk` | **0 / 61** | [Открыть отчёт](https://www.virustotal.com/gui/file/7766825f08dcd9e566a024bd0e9094cee8a1aa5d0c6a15404d0b308e765c2e37) |
-| `zguard-client-linux-arm64` | **0 / 59** | [Открыть отчёт](https://www.virustotal.com/gui/file/3317ec6a500b1fb51f01deb63ca6c0daee9284e1834a7f6159f72bff61a002f4) |
+| `Z-Guard.exe` | **0 / 69** | [Открыть отчёт](https://www.virustotal.com/gui/file/886fbd2f7d333d4197f9b393e22be6336684d4dafa6b5cf8309e62f3ee6c4bb3) |
+| `Z-Guard-1.0.0-android.apk` | **0 / 67** | [Открыть отчёт](https://www.virustotal.com/gui/file/de2dcab30c13a07874e562713aeb5303cf3da359f5b721a0a697be686b22b198) |
+| `zguard-client-linux-amd64` | **0 / 63** | [Открыть отчёт](https://www.virustotal.com/gui/file/0ec4534b5a307df2ad945482668840a8ae30ffa396fc20d11d8d9bb6556aba67) |
+| `zguard-client_1.0.0-1_amd64.deb` | **0 / 60** | [Открыть отчёт](https://www.virustotal.com/gui/file/ab67d5aaea0550f8aff3c7c647f865a8d843530179d4069f45d1d5e424aade02) |
+| `zguard-server-linux-amd64` | **0 / 47** | [Открыть отчёт](https://www.virustotal.com/gui/file/55a882321957c775fcc4c9277e25e25f797a5d036d2000f6898b3b49f6bc247e) |
 | `WinDivert.dll` | **0 / 60** | [Открыть отчёт](https://www.virustotal.com/gui/file/16abd6a029e65557c6a309bea7b13bf81fff4e193567582e1cddbf6719f323e0) |
-| `Z-Guard.exe` | **1 / 69** | [Открыть отчёт](https://www.virustotal.com/gui/file/06d3159cc6bfac5aaab4a423d57927aaadc3042cdd0454d6c912c35fd4c5aed2) |
-| `zguard-server-linux-arm64` | **1 / 63** | [Открыть отчёт](https://www.virustotal.com/gui/file/0daa38f80732587d3641b7648c4b9154223ef264a858f1d34e7c7d5c97c3972a) |
-| `Z-Guard-v0.3.0-windows-x64.zip` | **2 / 64** | [Открыть отчёт](https://www.virustotal.com/gui/file/aa7e8c534296d7b7b3b26b7e7c2cac69067521196b1a10061a93cfed04487559) |
+| `Z-Guard-1.0.0-windows-x64.zip` | **2 / 66** | [Открыть отчёт](https://www.virustotal.com/gui/file/8cf6c8bc9e477e266ac03cc74498d4f71840a0abdb945ed90c35430ae5048785) |
 
 <details>
 <summary><b>Пояснение по единичным срабатываниям (False Positives)</b></summary>
