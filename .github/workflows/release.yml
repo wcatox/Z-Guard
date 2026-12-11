@@ -341,13 +341,14 @@ jobs:
           gradle-version: "8.11.1"
 
       - name: Decode signing keystore (when secrets present)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PROPS != '' }}
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PROPS: ${{ secrets.ANDROID_KEYSTORE_PROPS }}
         run: |
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/zguard-release.jks
-          printf '%s\n' "$ANDROID_KEYSTORE_PROPS" > android/keystore.properties
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PROPS" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/zguard-release.jks
+            printf '%s\n' "$ANDROID_KEYSTORE_PROPS" > android/keystore.properties
+          fi
 
       - name: Assemble release APK
         working-directory: android
@@ -394,19 +395,20 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Sign SHA256SUMS.txt (Ed25519)
-        if: ${{ secrets.ZGUARD_RELEASE_SIGNING_KEY != '' }}
         env:
           ZGUARD_RELEASE_SIGNING_KEY: ${{ secrets.ZGUARD_RELEASE_SIGNING_KEY }}
         run: |
-          if printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | grep -q -- "-----BEGIN"; then
-            printf '%s\n' "$ZGUARD_RELEASE_SIGNING_KEY" > signing-key.pem
-          else
-            printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | base64 -d > signing-key.pem
+          if [ -n "$ZGUARD_RELEASE_SIGNING_KEY" ]; then
+            if printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | grep -q -- "-----BEGIN"; then
+              printf '%s\n' "$ZGUARD_RELEASE_SIGNING_KEY" > signing-key.pem
+            else
+              printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | base64 -d > signing-key.pem
+            fi
+            openssl pkey -in signing-key.pem -pubout -out zguard-release.pub
+            openssl pkeyutl -sign -inkey signing-key.pem -rawin \
+              -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+            rm -f signing-key.pem
           fi
-          openssl pkey -in signing-key.pem -pubout -out zguard-release.pub
-          openssl pkeyutl -sign -inkey signing-key.pem -rawin \
-            -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
-          rm -f signing-key.pem
 
       - name: Upload SHA256SUMS + signature to Release
         env:
