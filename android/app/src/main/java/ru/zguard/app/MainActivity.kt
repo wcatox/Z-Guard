@@ -244,9 +244,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun makeDpadFocusable(view: View): View {
         view.isFocusable = true
-        view.isFocusableInTouchMode = true
+        view.isFocusableInTouchMode = false
         view.onFocusChangeListener = View.OnFocusChangeListener { v, hasFocus ->
-            if (hasFocus) {
+            if (hasFocus && (isTvMode() || !v.isInTouchMode)) {
                 v.foreground = boxBg(Color.TRANSPARENT, ZColors.TEAL, 2, 12)
                 v.elevation = dp(6).toFloat()
             } else {
