@@ -271,10 +271,10 @@ return view.extend({
 
 		var dpiSec = map.section(form.NamedSection, 'main', 'zguard', _('DPI Strategy (dpi-config.lua)'));
 		dpiSec.addremove = false;
-		dpiSec.depends('dpi', '1');
 
 		o = dpiSec.option(form.TextValue, '_dpi_config', _('DPI config (dpi-config.lua)'),
 			_('zapret-style Lua strategy: TCP split/fake rules and UDP fake blobs applied to direct-dpi.txt and the autohostlist.'));
+		o.depends('dpi', '1');
 		o.rows = 16;
 		o.cfgvalue = function() { return dpiConfig; };
 		o.write = function(section_id, formvalue) {
