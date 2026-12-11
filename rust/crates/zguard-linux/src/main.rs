@@ -66,6 +66,9 @@ mod client {
         let logs = Arc::new(LogBuffer::new(500));
         let profile = load_profile(&args)?;
         let mode = select_transport(&args, &profile)?;
+        if matches!(mode, TransportMode::IcmpCgnat) {
+            enable_ping_group_range();
+        }
         let routing = select_routing(&args, &profile)?;
         let lists = Arc::new(ListStore::new(args.lists_dir.clone()).context("list store")?);
 
@@ -229,6 +232,14 @@ mod client {
         } else {
             Profile::load(&args.profile)
                 .map_err(|error| anyhow!("load {}: {error}", args.profile.display()))
+        }
+    }
+
+    /// The ICMP transport needs an unprivileged ping socket; OpenWrt ships a
+    /// restrictive `ping_group_range`, so widen it best-effort when root.
+    fn enable_ping_group_range() {
+        if unsafe { libc::geteuid() } == 0 {
+            let _ = std::fs::write("/proc/sys/net/ipv4/ping_group_range", "0 2147483647\n");
         }
     }
 

@@ -243,6 +243,32 @@ mod imp {
             );
         }
 
+        fn on_incoming_rst(
+            &mut self,
+            remote_ip: Ipv4Addr,
+            remote_port: u16,
+            local_ip: Ipv4Addr,
+            local_port: u16,
+        ) {
+            let key = FlowKey {
+                src_ip: local_ip,
+                src_port: local_port,
+                dst_ip: remote_ip,
+                dst_port: remote_port,
+            };
+            let Some(flow) = self.pending.get(&key) else {
+                return;
+            };
+            if flow.hello_seq.is_none() && flow.syn_seq.is_none() {
+                return;
+            }
+            let Some(domain) = flow.domain.clone() else {
+                return;
+            };
+            self.pending.remove(&key);
+            self.record_failure(&domain, remote_ip, "TCP RST");
+        }
+
         fn record_failure(&mut self, domain: &str, ip: Ipv4Addr, reason: &str) {
             let now = Instant::now();
             let window = Duration::from_secs(self.cfg.fail_time_secs.max(10));
@@ -408,6 +434,33 @@ mod imp {
         Ok(())
     }
 
+    /// One `-t mangle INPUT` rule (add or delete) queueing incoming TCP RST
+    /// packets, mirroring the `nft` input-chain rule.
+    fn iptables_rst_input_rule(verb: &str, queue_num: u16, ifname: &str) -> Vec<String> {
+        vec![
+            "-t".into(),
+            "mangle".into(),
+            verb.into(),
+            "PREROUTING".into(),
+            "!".into(),
+            "-i".into(),
+            ifname.into(),
+            "!".into(),
+            "-i".into(),
+            "lo".into(),
+            "-p".into(),
+            "tcp".into(),
+            "--tcp-flags".into(),
+            "RST".into(),
+            "RST".into(),
+            "-j".into(),
+            "NFQUEUE".into(),
+            "--queue-num".into(),
+            queue_num.to_string(),
+            "--queue-bypass".into(),
+        ]
+    }
+
     pub fn setup_dpi_iptables(queue_num: u16, ifname: &str) -> Result<()> {
         teardown_dpi_iptables(queue_num, ifname);
         for (proto, dports) in [("tcp", DPI_TCP_DPORTS), ("udp", DPI_UDP_DPORTS)] {
@@ -425,6 +478,11 @@ mod imp {
                 ));
             }
         }
+        let rst = iptables_rst_input_rule("-A", queue_num, ifname);
+        if let Err(error) = run_iptables(&rst) {
+            teardown_dpi_iptables(queue_num, ifname);
+            return Err(error).context("iptables NFQUEUE DPI unavailable for incoming TCP RST");
+        }
         Ok(())
     }
 
@@ -434,7 +492,9 @@ mod imp {
             "add table inet {DPI_TABLE}\n\
              add chain inet {DPI_TABLE} postrouting {{ type filter hook postrouting priority -10 ; policy accept ; }}\n\
              add rule inet {DPI_TABLE} postrouting oifname != \"{ifname}\" oifname != \"lo\" meta mark & 0x{INJECT_MARK:x} == 0 tcp dport {{ 443, 2053, 2083, 2087, 2096, 8443 }} ct bytes < 16384 queue num {queue_num} bypass\n\
-             add rule inet {DPI_TABLE} postrouting oifname != \"{ifname}\" oifname != \"lo\" meta mark & 0x{INJECT_MARK:x} == 0 udp dport {{ 443, 19294-19344, 50000-65535 }} ct bytes < 16384 queue num {queue_num} bypass\n"
+             add rule inet {DPI_TABLE} postrouting oifname != \"{ifname}\" oifname != \"lo\" meta mark & 0x{INJECT_MARK:x} == 0 udp dport {{ 443, 19294-19344, 50000-65535 }} ct bytes < 16384 queue num {queue_num} bypass\n\
+             add chain inet {DPI_TABLE} prerouting {{ type filter hook prerouting priority -10 ; policy accept ; }}\n\
+             add rule inet {DPI_TABLE} prerouting iifname != \"{ifname}\" iifname != \"lo\" tcp flags & rst != 0 queue num {queue_num} bypass\n"
         );
         let mut child = Command::new("nft")
             .args(["-f", "-"])
@@ -479,6 +539,7 @@ mod imp {
                 let _ = run_iptables(&args);
             }
         }
+        let _ = run_iptables(&iptables_rst_input_rule("-D", queue_num, ifname));
     }
 
     fn open_nfqueue_socket(queue_num: u16) -> Result<OwnedFd> {
@@ -766,6 +827,13 @@ mod imp {
                 dst_port,
             };
 
+            if (flags & 0x04) != 0 {
+                // Incoming RST (queued from the INPUT hook) resets the reverse
+                // flow; outgoing RSTs simply find no pending entry. Accept
+                // immediately, RST packets are never mangled.
+                auto.on_incoming_rst(src_ip, src_port, dst_ip, dst_port);
+                return NF_ACCEPT;
+            }
             if (flags & 0x02) != 0 && (flags & 0x10) == 0 {
                 auto.on_syn(key, seq);
                 return NF_ACCEPT;
