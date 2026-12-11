@@ -18,9 +18,6 @@ jobs:
   verify:
     name: Verify (fmt / clippy / test)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - name: Resolve tag
         id: meta
@@ -44,12 +41,15 @@ jobs:
           workspaces: rust
 
       - name: cargo fmt --check
+        working-directory: rust
         run: cargo fmt --check
 
       - name: cargo clippy
+        working-directory: rust
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: cargo test
+        working-directory: rust
         run: cargo test --workspace
 
   build-server:
