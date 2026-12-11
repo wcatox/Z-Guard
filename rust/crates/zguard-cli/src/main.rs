@@ -10,6 +10,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,9 @@ use gotatun::device::{DeviceBuilder, Peer};
 use gotatun::x25519::{PublicKey, StaticSecret};
 use tokio::time::timeout;
 
-use zguard_core::{tun_channel, LogBuffer, ObfsTransportFactory, TransportMode};
+#[cfg(windows)]
+use zguard_core::LogBuffer;
+use zguard_core::{tun_channel, ObfsTransportFactory, TransportMode};
 use zguard_proto::{checksum, Profile};
 
 struct Args {
