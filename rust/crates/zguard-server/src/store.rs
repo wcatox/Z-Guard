@@ -160,6 +160,8 @@ pub struct Store {
 
 impl Store {
     pub fn load_or_init(path: &Path, web_port: u16) -> Result<Arc<Self>> {
+        #[cfg(unix)]
+        fix_startup_permissions(path);
         if path.exists() {
             let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
             let mut cfg: PanelConfig = serde_json::from_slice(&bytes)
@@ -210,7 +212,7 @@ impl Store {
             }
         };
 
-        let admin_pass = rand_hex(6);
+        let admin_pass = rand_hex(8);
         let subnet = "10.66.66".to_string();
         let mut clients = Vec::new();
         let c_priv = read_trim("/etc/wireguard/client_private.key");
@@ -279,7 +281,14 @@ impl Store {
         let cred_text =
             format!("URL: http://{subnet}.1:{web_port}\nUser: admin\nPassword: {admin_pass}\n");
         if let Some(parent) = path.parent() {
-            let _ = fs::write(parent.join("panel-credentials.txt"), &cred_text);
+            let cred_path = parent.join("panel-credentials.txt");
+            if fs::write(&cred_path, &cred_text).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600));
+                }
+            }
         }
         println!("=== Z-GUARD PANEL INITIALIZED ===");
         print!("{cred_text}");
@@ -307,6 +316,17 @@ impl Store {
     pub fn save(&self) -> Result<()> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         save_config_to_path(&self.path, &guard)
+    }
+
+    /// Rotates the session secret (invalidating every existing cookie) and drops
+    /// the plaintext `panel-credentials.txt` so starter credentials never linger
+    /// after the admin password is changed or reset. Call with the config guard
+    /// already held (e.g. inside `Store::write`).
+    pub fn rotate_session_and_clean_creds(&self, cfg: &mut PanelConfig) {
+        cfg.session_secret = rand_hex(32);
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::remove_file(parent.join("panel-credentials.txt"));
+        }
     }
 
     pub fn sub_url(&self, cfg: &PanelConfig) -> String {
@@ -414,16 +434,49 @@ pub fn rand_hex(bytes_len: usize) -> String {
 }
 
 pub fn hash_pass(pass: &str) -> String {
-    let salt = rand_hex(16);
-    format!("{salt}:{}", derive_hash(pass, &salt))
+    hash_argon2(pass).unwrap_or_else(|_| {
+        let salt = rand_hex(16);
+        format!("{salt}:{}", derive_hash(pass, &salt))
+    })
 }
 
 pub fn verify_pass(pass: &str, stored: &str) -> bool {
-    let Some((salt, expected_hex)) = stored.split_once(':') else {
-        return false;
-    };
-    let got = derive_hash(pass, salt);
-    ct_eq(got.as_bytes(), expected_hex.as_bytes())
+    if stored.starts_with("$argon2") {
+        verify_argon2(pass, stored)
+    } else {
+        let Some((salt, expected_hex)) = stored.split_once(':') else {
+            return false;
+        };
+        let got = derive_hash(pass, salt);
+        ct_eq(got.as_bytes(), expected_hex.as_bytes())
+    }
+}
+
+/// Returns true when the stored hash is a legacy HMAC value that should be
+/// transparently upgraded to Argon2id on the next successful login.
+pub fn needs_rehash(stored: &str) -> bool {
+    !stored.starts_with("$argon2")
+}
+
+fn hash_argon2(pass: &str) -> Result<String> {
+    use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
+    use argon2::Argon2;
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(pass.as_bytes(), &salt)
+        .map_err(|e| anyhow!("argon2 hash failed: {e}"))?;
+    Ok(hash.to_string())
+}
+
+fn verify_argon2(pass: &str, stored: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+    use argon2::Argon2;
+    match PasswordHash::new(stored) {
+        Ok(parsed) => Argon2::default()
+            .verify_password(pass.as_bytes(), &parsed)
+            .is_ok(),
+        Err(_) => false,
+    }
 }
 
 fn derive_hash(pass: &str, salt: &str) -> String {
@@ -519,17 +572,54 @@ fn read_trim(path: &str) -> String {
 fn save_config_to_path(path: &Path, cfg: &PanelConfig) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let json = serde_json::to_string_pretty(cfg)?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json.as_bytes())?;
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
+}
+
+/// On startup, re-assert restrictive permissions on the data directory, the panel
+/// config, and any lingering credentials file (in case an earlier run or an
+/// external tool loosened them). Unix only.
+#[cfg(unix)]
+fn fix_startup_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if parent.exists() {
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    if path.exists() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    let creds = parent.join("panel-credentials.txt");
+    if creds.exists() {
+        let _ = fs::set_permissions(&creds, fs::Permissions::from_mode(0o600));
+    }
 }
 
 fn detect_wan_iface() -> String {

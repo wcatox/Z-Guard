@@ -1,0 +1,25 @@
+#!/bin/sh
+# /etc/hotplug.d/iface/95-zguard
+#
+# When the WAN interface (re)connects, the tunnel's bypass route, /32 injections
+# and the VPS path are all stale: the old gateway may be gone. Reload Z-Guard so
+# NAT and routes never vanish after a PPPoE/DHCP re-auth.
+
+[ "$ACTION" = "ifup" ] || exit 0
+case "$INTERFACE" in
+	wan | wan*) ;;
+	*) exit 0 ;;
+esac
+
+[ "$(uci -q get zguard.main.enabled)" = "1" ] || exit 0
+[ -x /etc/init.d/zguard ] || exit 0
+
+# Debounce: a single link bounce fires iface hotplug several times.
+now=$(date +%s)
+last=$(cat /tmp/.zguard-hotplug 2>/dev/null)
+[ -n "$last" ] || last=0
+[ $((now - last)) -ge 10 ] || exit 0
+echo "$now" >/tmp/.zguard-hotplug
+
+logger -t zguard "WAN ($INTERFACE) is up, reloading Z-Guard routes/NAT"
+/etc/init.d/zguard restart >/dev/null 2>&1

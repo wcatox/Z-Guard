@@ -45,6 +45,11 @@ class ZGuardPrefs(ctx: Context) {
         get() = sp.getBoolean("cloud_sync", true)
         set(v) = sp.edit().putBoolean("cloud_sync", v).apply()
 
+    /** Автообучение: прямой probe-релей (198.19.x.x) + ведение autohostlist.txt. */
+    var autohostlistEnabled: Boolean
+        get() = sp.getBoolean("autohostlist_enabled", true)
+        set(v) = sp.edit().putBoolean("autohostlist_enabled", v).apply()
+
     var vpnDns: String
         get() = sp.getString("vpn_dns", "1.1.1.1").orEmpty().ifBlank { "1.1.1.1" }
         set(v) = sp.edit().putString("vpn_dns", v.trim().ifBlank { "1.1.1.1" }).apply()

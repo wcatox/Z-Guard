@@ -29,12 +29,14 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
@@ -109,6 +111,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var syncCountsView: TextView
     private lateinit var syncBtn: TextView
     private lateinit var cloudSyncCheck: CheckBox
+    private lateinit var autohostlistCheck: CheckBox
+    private lateinit var autoListBtn: TextView
     private lateinit var customVpnEdit: EditText
     private lateinit var customDirectEdit: EditText
     private lateinit var subnetsEdit: EditText
@@ -382,7 +386,7 @@ class MainActivity : AppCompatActivity() {
             letterSpacing = 0.05f
         })
         titleCol.addView(TextView(this).apply {
-            text = "gotatun • Hybrid Obfs"
+            text = "v${BuildConfig.VERSION_NAME} • gotatun • Hybrid Obfs"
             textSize = 11f
             setTextColor(ZColors.T3)
         })
@@ -719,6 +723,33 @@ class MainActivity : AppCompatActivity() {
             setOnCheckedChangeListener { _, isChecked -> prefs.cloudSync = isChecked }
         }
         syncCard.addView(cloudSyncCheck)
+
+        // --- Автообучение (autohostlist) ---
+        autohostlistCheck = CheckBox(this).apply {
+            text = "Автообучение (autohostlist)"
+            textSize = 13f
+            setTextColor(ZColors.T1)
+            buttonTintList = ColorStateList.valueOf(ZColors.GREEN)
+            isChecked = prefs.autohostlistEnabled
+            setOnCheckedChangeListener { _, isChecked ->
+                if (prefs.autohostlistEnabled != isChecked) {
+                    prefs.autohostlistEnabled = isChecked
+                    if (TunnelState.state == "connected" || TunnelState.state == "connecting") {
+                        applyRestartIfRunning("Автообучение ${if (isChecked) "включено" else "выключено"}")
+                    }
+                }
+            }
+            makeDpadFocusable(this)
+        }
+        syncCard.addView(autohostlistCheck, lpMatch(2, 0))
+        syncCard.addView(TextView(this).apply {
+            text = "Неизвестные иностранные домены проверяются напрямую (198.19.x.x): при DPI-блоке домен автоматически попадает в автосписок и уходит через VPN."
+            textSize = 11.5f
+            setTextColor(ZColors.T3)
+        }, lpMatch(0, 8))
+
+        autoListBtn = actionButton("Автосписок (autohostlist)", false) { showAutoHostListDialog() }
+        syncCard.addView(autoListBtn, lpMatch(0, 8))
 
         syncCountsView = TextView(this).apply {
             textSize = 12f
@@ -1204,10 +1235,161 @@ class MainActivity : AppCompatActivity() {
             val v = obj.optInt("vpn_domains", 0)
             val d = obj.optInt("direct_domains", 0)
             val s = obj.optInt("smart_domains", 0)
+            val av = obj.optInt("auto_domains", 0)
             val subCnt = obj.optJSONArray("subnets")?.length() ?: 0
-            syncCountsView.text = "VPN доменов: $v  •  Прямых: $d  •  Smart: $s  •  Подсетей с панели: $subCnt"
+            TunnelState.autoDomains = av
+            syncCountsView.text =
+                "VPN доменов: $v  •  Прямых: $d  •  Smart: $s  •  Автосписок: $av  •  Подсетей с панели: $subCnt"
         } else {
             syncCountsView.text = "Списки пока не загружены — подключатся при входе в туннель"
+        }
+    }
+
+    private fun fetchAutoDomains(): List<String> {
+        val obj = try {
+            JSONObject(ZGuardNative.getAutoDomains(filesDir.absolutePath))
+        } catch (_: Exception) {
+            null
+        } ?: return emptyList()
+        if (!obj.optBoolean("ok", false)) return emptyList()
+        val arr = obj.optJSONArray("domains") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+    }
+
+    private fun autoActionText(res: JSONObject?, fallback: String): String =
+        if (res != null && res.optBoolean("ok", false)) {
+            "Осталось в автосписке: ${res.optInt("count", 0)}"
+        } else {
+            res?.optString("error", fallback)?.ifBlank { fallback } ?: fallback
+        }
+
+    private fun smallListAction(label: String, color: Int, onTap: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(color)
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+            background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 8)
+            isClickable = true
+            setOnClickListener { onTap() }
+            makeDpadFocusable(this)
+        }
+
+    /** Экран автосписка: просмотр, удаление, очистка, перенос в vpn-domains.txt / direct-dpi.txt. */
+    private fun showAutoHostListDialog() {
+        val counter = TextView(this).apply {
+            textSize = 12f
+            setTextColor(ZColors.T2)
+        }
+        val listWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            addView(listWrap)
+        }
+
+        lateinit var dialog: AlertDialog
+
+        fun reload() {
+            val domains = fetchAutoDomains()
+            counter.text = "Выучено доменов: ${domains.size}"
+            listWrap.removeAllViews()
+            if (domains.isEmpty()) {
+                listWrap.addView(TextView(this).apply {
+                    text = "Пока пусто. Домены появятся, когда туннель увидит DPI-блокировку TLS."
+                    textSize = 12.5f
+                    setTextColor(ZColors.T3)
+                    setPadding(dp(4), dp(10), dp(4), dp(10))
+                })
+                return
+            }
+            for (dom in domains) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 10)
+                    setPadding(dp(10), dp(7), dp(8), dp(7))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(5) }
+                }
+                row.addView(TextView(this).apply {
+                    text = dom
+                    textSize = 12.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(ZColors.T1)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                val moveTap: (String, String) -> Unit = { target, okMsg ->
+                    val res = try {
+                        JSONObject(ZGuardNative.moveAutoDomain(filesDir.absolutePath, dom, target))
+                    } catch (_: Exception) {
+                        null
+                    }
+                    toast(autoActionText(res, okMsg))
+                    refreshSyncCountsFromDisk()
+                    dialog.setTitle("Автосписок (autohostlist.txt) — ${fetchAutoDomains().size}")
+                    reload()
+                }
+                row.addView(
+                    smallListAction("→ VPN", ZColors.GREEN) { moveTap("vpn", "Перенесён в vpn-domains.txt") },
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { leftMargin = dp(4) }
+                )
+                row.addView(
+                    smallListAction("→ Direct", ZColors.WARN) { moveTap("direct", "Перенесён в direct-dpi.txt") },
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { leftMargin = dp(4) }
+                )
+                row.addView(
+                    smallListAction("✕", ZColors.ERR) {
+                        val res = try {
+                            JSONObject(ZGuardNative.removeAutoDomain(filesDir.absolutePath, dom))
+                        } catch (_: Exception) {
+                            null
+                        }
+                        toast(autoActionText(res, "Удалён"))
+                        refreshSyncCountsFromDisk()
+                        reload()
+                    },
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { leftMargin = dp(4) }
+                )
+                makeDpadFocusable(row)
+                listWrap.addView(row)
+            }
+        }
+        reload()
+
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Автосписок (autohostlist.txt) — ${fetchAutoDomains().size}")
+            .setView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(counter)
+                addView(scroll, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(340)
+                ).apply { topMargin = dp(6) })
+            })
+            .setNeutralButton("Очистить всё") { _, _ ->
+                val res = try {
+                    JSONObject(ZGuardNative.clearAutoDomains(filesDir.absolutePath))
+                } catch (_: Exception) {
+                    null
+                }
+                toast(autoActionText(res, "Автосписок очищен"))
+                refreshSyncCountsFromDisk()
+            }
+            .setPositiveButton("Закрыть") { d, _ -> d.dismiss() }
+            .create()
+        dialog.show()
+        if (isTvMode()) {
+            listWrap.getChildAt(0)?.requestFocus()
         }
     }
 
@@ -1387,7 +1569,7 @@ class MainActivity : AppCompatActivity() {
         metricTxVal.text = fmtBytes(TunnelState.txBytes)
         metricTxSub.text = "${fmtBytes(TunnelState.txSpeedBps)}/с"
 
-        diagBar.text = "Режим: $rtLabel  |  Fake-IP: ${TunnelState.fakeIpCount}  |  VPN: ${TunnelState.vpnDomains} / Direct: ${TunnelState.directDomains}"
+        diagBar.text = "Режим: $rtLabel  |  Fake-IP: ${TunnelState.fakeIpCount}  |  VPN: ${TunnelState.vpnDomains} / Direct: ${TunnelState.directDomains}  |  Обучено: ${TunnelState.autoDomains}"
         logsView.text = TunnelState.logs.ifBlank { "Журнал появится после подключения к туннелю…" }
     }
 

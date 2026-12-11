@@ -7,12 +7,34 @@
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use zguard_core::{LogBuffer, RouteSink};
 
 pub const NAT_TABLE: &str = "zguard_client";
+
+/// Which firewall userspace the host actually has. `nft` is preferred; when it
+/// is absent (OpenWrt `fw3`, older kernels, Keenetic/Entware) we fall back to a
+/// clean `iptables` ruleset that is fully reversible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirewallBackend {
+    Nft,
+    Iptables,
+}
+
+/// Probe once, then cache: a router does not swap firewall backends mid-run.
+#[cfg(target_os = "linux")]
+pub fn firewall_backend() -> FirewallBackend {
+    static BACKEND: OnceLock<FirewallBackend> = OnceLock::new();
+    *BACKEND.get_or_init(|| match run_capture("nft", &["list", "ruleset"]) {
+        // A working `nft` that can read the live ruleset means the kernel has
+        // nf_tables; anything else (missing binary, unsupported subsystem)
+        // points at the iptables fallback.
+        Ok(_) => FirewallBackend::Nft,
+        Err(_) => FirewallBackend::Iptables,
+    })
+}
 
 /// The interface Z-Guard creates, e.g. `zg0`.
 #[cfg(target_os = "linux")]
@@ -36,14 +58,16 @@ impl LinuxRouteSink {
     /// `ip route replace <ip>/<prefix> dev <ifname>`
     pub fn add(&self, ip: Ipv4Addr, prefix: u8, label: &str) {
         let key = (ip, prefix);
-        if !self.added.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+        if !self
+            .added
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+        {
             return;
         }
         let dest = format!("{ip}/{prefix}");
-        match run(
-            "ip",
-            &["route", "replace", &dest, "dev", &self.ifname],
-        ) {
+        match run("ip", &["route", "replace", &dest, "dev", &self.ifname]) {
             Ok(()) => self
                 .logs
                 .log(format!("[ROUTE] {label}: {dest} dev {}", self.ifname)),
@@ -173,10 +197,19 @@ pub fn remove_full_routes(ifname: &str) {
 
 /// Masquerade + forward/MSS rules for `<ifname>` (`--router-nat`), so LAN
 /// hosts on OpenWrt (`fw4` drops unknown forward interfaces by default) can
-/// route through the tunnel cleanly.
+/// route through the tunnel cleanly. Dispatches to `nftables` or, when `nft`
+/// is unavailable, an `iptables` fallback.
 #[cfg(target_os = "linux")]
 pub fn setup_nat(ifname: &str) -> Result<()> {
-    teardown_nat();
+    teardown_nat(ifname);
+    match firewall_backend() {
+        FirewallBackend::Nft => setup_nat_nft(ifname),
+        FirewallBackend::Iptables => setup_nat_iptables(ifname),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn setup_nat_nft(ifname: &str) -> Result<()> {
     let script = format!(
         "add table inet {NAT_TABLE}\n\
          add chain inet {NAT_TABLE} forward {{ type filter hook forward priority -5 ; policy accept ; }}\n\
@@ -207,10 +240,72 @@ pub fn setup_nat(ifname: &str) -> Result<()> {
     Ok(())
 }
 
+/// The exact iptables rules `setup_nat_iptables` installs (verb-parameterised),
+/// so teardown removes precisely what was added and nothing else.
 #[cfg(target_os = "linux")]
-pub fn teardown_nat() {
+fn iptables_nat_rules(verb: &str, ifname: &str) -> Vec<Vec<String>> {
+    vec![
+        vec![
+            "-t".into(),
+            "nat".into(),
+            verb.into(),
+            "POSTROUTING".into(),
+            "-o".into(),
+            ifname.into(),
+            "-j".into(),
+            "MASQUERADE".into(),
+        ],
+        vec![
+            verb.into(),
+            "FORWARD".into(),
+            "-i".into(),
+            ifname.into(),
+            "-j".into(),
+            "ACCEPT".into(),
+        ],
+        vec![
+            verb.into(),
+            "FORWARD".into(),
+            "-o".into(),
+            ifname.into(),
+            "-j".into(),
+            "ACCEPT".into(),
+        ],
+        vec![
+            verb.into(),
+            "FORWARD".into(),
+            "-o".into(),
+            ifname.into(),
+            "-p".into(),
+            "tcp".into(),
+            "--tcp-flags".into(),
+            "SYN,RST".into(),
+            "SYN".into(),
+            "-j".into(),
+            "TCPMSS".into(),
+            "--clamp-mss-to-pmtu".into(),
+        ],
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn setup_nat_iptables(ifname: &str) -> Result<()> {
+    for rule in iptables_nat_rules("-A", ifname) {
+        let args: Vec<&str> = rule.iter().map(String::as_str).collect();
+        run("iptables", &args)
+            .with_context(|| format!("iptables masquerade: {}", args.join(" ")))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn teardown_nat(ifname: &str) {
     let _ = run("nft", &["delete", "table", "inet", NAT_TABLE]);
     let _ = run("nft", &["delete", "table", "ip", NAT_TABLE]);
+    for rule in iptables_nat_rules("-D", ifname) {
+        let args: Vec<&str> = rule.iter().map(String::as_str).collect();
+        let _ = run("iptables", &args);
+    }
 }
 
 #[cfg(target_os = "linux")]

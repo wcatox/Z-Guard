@@ -1,10 +1,11 @@
 mod dns;
+mod probe;
 mod transport;
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use gotatun::packet::{Ip, Packet, PacketBufPool};
 use gotatun::tun::{IpRecv, IpSend, MtuWatcher};
 use gotatun::x25519::{PublicKey, StaticSecret};
 use jni::objects::{JClass, JObject, JString, JValue};
-use jni::sys::{jint, jlong, jstring};
+use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 use serde::{Deserialize, Serialize};
 use tokio::io::unix::AsyncFd;
@@ -24,7 +25,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use zguard_core::dns::SmartResolver;
-use zguard_core::lists::{DomainSet, ListStore};
+use zguard_core::lists::{is_auto_eligible, normalize_domain, DomainSet, ListStore};
 use zguard_core::sync::CloudSync;
 use zguard_core::{LogBuffer, RoutingMode, TransportMode};
 use zguard_proto::{Profile, Transport};
@@ -33,11 +34,15 @@ use dns::{
     build_a_response, build_empty_noerror, extract_a_records, parse_question, wrap_ipv4_udp,
     FakeIpNat,
 };
+use probe::ProbeRelayHandle;
 use transport::{ProtectFd, ProtectedObfsFactory};
 
 const SMART_DNS_LISTEN_IP: Ipv4Addr = Ipv4Addr::new(10, 66, 66, 254);
 
 static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+
+/// ListStore of the live tunnel — auto-list edits from the UI reload the same instance.
+static TUNNEL_STORE: RwLock<Option<Arc<ListStore>>> = RwLock::new(None);
 
 fn set_last_error(msg: impl Into<String>) {
     let lock = LAST_ERROR.get_or_init(|| Mutex::new(String::new()));
@@ -157,6 +162,7 @@ struct StatusSnapshot {
     vpn_domains: usize,
     direct_domains: usize,
     smart_domains: usize,
+    auto_domains: usize,
     sync_gen: u64,
     synced_subnets: Vec<String>,
     logs: String,
@@ -238,6 +244,7 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_startTunnel(
     link: JString,
     resolved_ip: JString,
     options_json: JString,
+    autohostlist_enabled: jboolean,
 ) -> jlong {
     set_last_error("");
     let raw_link: String = match env.get_string(&link) {
@@ -284,7 +291,14 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_startTunnel(
         }
     });
 
-    match start_inner(tun_fd, &raw_link, &ip_hint, opts, protect) {
+    match start_inner(
+        tun_fd,
+        &raw_link,
+        &ip_hint,
+        opts,
+        autohostlist_enabled != 0,
+        protect,
+    ) {
         Ok(handle) => Box::into_raw(Box::new(handle)) as jlong,
         Err(e) => {
             set_last_error(format!("{e:#}"));
@@ -354,6 +368,207 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_getListsSummary(
         .unwrap_or(std::ptr::null_mut())
 }
 
+// ---------------------------------------------------------------------------
+// autohostlist / list-file editing for the Kotlin UI
+// ---------------------------------------------------------------------------
+
+/// The live store if its dir matches, otherwise a fresh one on the same directory.
+fn store_for(dir: &str) -> Arc<ListStore> {
+    let base = list_dir_from(dir);
+    if let Ok(guard) = TUNNEL_STORE.read() {
+        if let Some(store) = guard.as_ref() {
+            if store.dir() == base.as_path() {
+                return store.clone();
+            }
+        }
+    }
+    let make = |d: &Path| ListStore::new(d).unwrap_or_else(|e| panic!("ListStore({d:?}): {e}"));
+    Arc::new(match ListStore::new(&base) {
+        Ok(s) => s,
+        Err(_) => make(&std::env::temp_dir().join("zguard_lists")),
+    })
+}
+
+fn read_list_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| {
+            l.split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn write_list_lines(path: &Path, lines: &[String]) -> std::io::Result<()> {
+    let mut body = String::new();
+    for l in lines {
+        body.push_str(l);
+        body.push('\n');
+    }
+    std::fs::write(path, body)
+}
+
+fn auto_domains_json(dir: &str) -> String {
+    let base = list_dir_from(dir);
+    let domains = read_list_lines(&base.join(zguard_core::lists::AUTO_FILE));
+    serde_json::json!({ "ok": true, "count": domains.len(), "domains": domains }).to_string()
+}
+
+fn remove_auto_domain_impl(dir: &str, domain: &str) -> String {
+    let domain = normalize_domain(domain);
+    if domain.is_empty() {
+        return serde_json::json!({ "ok": false, "error": "пустой домен" }).to_string();
+    }
+    let base = list_dir_from(dir);
+    let path = base.join(zguard_core::lists::AUTO_FILE);
+    let lines = read_list_lines(&path);
+    let kept: Vec<String> = lines.iter().filter(|l| **l != domain).cloned().collect();
+    if kept.len() == lines.len() {
+        return serde_json::json!({ "ok": false, "error": format!("нет такого: {domain}") })
+            .to_string();
+    }
+    match write_list_lines(&path, &kept) {
+        Ok(()) => {
+            store_for(dir).reload();
+            serde_json::json!({ "ok": true, "count": kept.len() }).to_string()
+        }
+        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+    }
+}
+
+fn clear_auto_domains_impl(dir: &str) -> String {
+    let base = list_dir_from(dir);
+    let path = base.join(zguard_core::lists::AUTO_FILE);
+    match write_list_lines(&path, &[]) {
+        Ok(()) => {
+            store_for(dir).reload();
+            serde_json::json!({ "ok": true, "count": 0 }).to_string()
+        }
+        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+    }
+}
+
+/// Move `domain` out of `from_file` into `to_file` (both plain hostlist files).
+fn move_domain_impl(dir: &str, domain: &str, from_file: &str, to_file: &str) -> String {
+    let domain = normalize_domain(domain);
+    if domain.is_empty() {
+        return serde_json::json!({ "ok": false, "error": "пустой домен" }).to_string();
+    }
+    let base = list_dir_from(dir);
+    let from_path = base.join(from_file);
+    let to_path = base.join(to_file);
+
+    let src = read_list_lines(&from_path);
+    let kept: Vec<String> = src.iter().filter(|l| **l != domain).cloned().collect();
+    if write_list_lines(&from_path, &kept).is_err() {
+        return serde_json::json!({ "ok": false, "error": "не удалось перезаписать список" })
+            .to_string();
+    }
+
+    let mut dst = read_list_lines(&to_path);
+    if !dst.iter().any(|l| l == &domain) {
+        dst.push(domain.clone());
+    }
+    if write_list_lines(&to_path, &dst).is_err() {
+        let _ = write_list_lines(&from_path, &src);
+        return serde_json::json!({ "ok": false, "error": "не удалось записать целевой список" })
+            .to_string();
+    }
+
+    store_for(dir).reload();
+    serde_json::json!({ "ok": true, "count": kept.len() }).to_string()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_getAutoDomains(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) -> jstring {
+    let dir: String = env
+        .get_string(&data_dir)
+        .map(Into::into)
+        .unwrap_or_default();
+    let json = auto_domains_json(&dir);
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_clearAutoDomains(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) -> jstring {
+    let dir: String = env
+        .get_string(&data_dir)
+        .map(Into::into)
+        .unwrap_or_default();
+    let json = clear_auto_domains_impl(&dir);
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_removeAutoDomain(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    domain: JString,
+) -> jstring {
+    let dir: String = env
+        .get_string(&data_dir)
+        .map(Into::into)
+        .unwrap_or_default();
+    let dom: String = env.get_string(&domain).map(Into::into).unwrap_or_default();
+    let json = remove_auto_domain_impl(&dir, &dom);
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_moveAutoDomain(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    domain: JString,
+    target: JString,
+) -> jstring {
+    let dir: String = env
+        .get_string(&data_dir)
+        .map(Into::into)
+        .unwrap_or_default();
+    let dom: String = env.get_string(&domain).map(Into::into).unwrap_or_default();
+    let target: String = env.get_string(&target).map(Into::into).unwrap_or_default();
+    let json = match target.as_str() {
+        "vpn" => move_domain_impl(
+            &dir,
+            &dom,
+            zguard_core::lists::AUTO_FILE,
+            zguard_core::lists::VPN_FILE,
+        ),
+        "direct" => move_domain_impl(
+            &dir,
+            &dom,
+            zguard_core::lists::AUTO_FILE,
+            zguard_core::lists::DIRECT_FILE,
+        ),
+        _ => serde_json::json!({ "ok": false, "error": format!("неизвестная цель: {target}") })
+            .to_string(),
+    };
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub extern "system" fn Java_ru_zguard_app_ZGuardNative_pollState(
     env: JNIEnv,
@@ -370,6 +585,7 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_pollState(
             vpn_domains: 0,
             direct_domains: 0,
             smart_domains: 0,
+            auto_domains: 0,
             sync_gen: 0,
             synced_subnets: Vec::new(),
             logs: String::new(),
@@ -394,6 +610,7 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_pollState(
             vpn_domains: lsnap.vpn.len(),
             direct_domains: lsnap.direct.len(),
             smart_domains: lsnap.smart.len(),
+            auto_domains: lsnap.auto.len(),
             sync_gen: h.lists.sync_generation(),
             synced_subnets,
             logs: lines[start..].join("\n"),
@@ -464,6 +681,7 @@ fn sync_once_blocking(lists_url: &str, data_dir: &str) -> Result<serde_json::Val
         "vpn_domains": snap.vpn.len(),
         "direct_domains": snap.direct.len(),
         "smart_domains": snap.smart.len(),
+        "auto_domains": snap.auto.len(),
         "subnets": subnets,
     }))
 }
@@ -504,6 +722,7 @@ fn start_inner(
     raw_link: &str,
     ip_hint: &str,
     opts: TunnelOptions,
+    autohostlist_enabled: bool,
     protect: ProtectFd,
 ) -> Result<TunnelHandle> {
     if tun_fd < 0 {
@@ -537,6 +756,8 @@ fn start_inner(
     } else {
         RoutingMode::Split
     };
+    // Прямой probe-релей имеет смысл только в Split-режиме с включённым автообучением.
+    let auto_probe = autohostlist_enabled && routing_mode == RoutingMode::Split;
 
     let peer_ip: Ipv4Addr = ip_hint
         .trim()
@@ -569,6 +790,9 @@ fn start_inner(
 
     let list_dir = list_dir_from(&opts.data_dir);
     let lists = Arc::new(ListStore::new(&list_dir).context("init ListStore")?);
+    if let Ok(mut w) = TUNNEL_STORE.write() {
+        *w = Some(lists.clone());
+    }
     let custom_vpn = Arc::new(DomainSet::from_text(&opts.custom_vpn));
     let custom_direct = Arc::new(DomainSet::from_text(&opts.custom_direct));
     let smart_dns_target = Arc::new(opts.smart_dns.trim().to_string());
@@ -607,6 +831,7 @@ fn start_inner(
     let mut stop_rx_p = stop.subscribe();
     let stop_rx_s = stop.subscribe();
     let mut stop_rx_sub = stop.subscribe();
+    let stop_rx_probe = stop.subscribe();
 
     let connected = Arc::new(AtomicBool::new(false));
     let ping_ms = Arc::new(AtomicI64::new(-1));
@@ -643,6 +868,9 @@ fn start_inner(
     let subnets_sub = synced_subnets.clone();
     let lists_url = profile.routing.lists_url.clone();
     let cloud_sync_enabled = opts.cloud_sync;
+    let nat_probe = nat.clone();
+    let lists_probe = lists.clone();
+    let logs_probe = logs.clone();
 
     let device = runtime.block_on(async move {
         let dev = DeviceBuilder::new()
@@ -714,6 +942,26 @@ fn start_inner(
             });
         }
 
+        // Прямой probe-релей + автообучение: 198.19.x.x-пакеты уходят в probe.rs,
+        // его ответы пишутся в TUN мимо NAT (уже в fake-IP форме).
+        let (relay_tx, mut relay_rx) = mpsc::channel::<Vec<u8>>(512);
+        let relay: Option<ProbeRelayHandle> = if auto_probe {
+            let h = probe::spawn(
+                profile.wg.mtu.clamp(1280, 1420),
+                true,
+                relay_tx.clone(),
+                nat_probe,
+                lists_probe,
+                logs_probe.clone(),
+                protect.clone(),
+                stop_rx_probe,
+            );
+            logs_probe.log("[AUTO-DPI] probe-релей запущен (198.19.0.0/16)");
+            Some(h)
+        } else {
+            None
+        };
+
         // SAFETY: owned_fd — единственный владелец TUN fd, не зарегистрирован в другом reactor.
         let tun_async = Arc::new(
             unsafe { AsyncFd::register(owned_fd) }
@@ -723,6 +971,11 @@ fn start_inner(
         let tun_r = tun_async.clone();
         let tx_b = tx_c.clone();
         let logs_r = logs_c.clone();
+        let relay_h = Arc::new(Mutex::new(relay));
+        let relay_send = relay_h
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| h.tun_in.clone()));
 
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
@@ -765,6 +1018,8 @@ fn start_inner(
                                                 let smart_t = smart_dns_target.clone();
                                                 let smart_res = smart_resolver.clone();
                                                 let logs_d = logs_r.clone();
+                                                let relay_d = relay_h.clone();
+                                                let auto_probe_d = auto_probe;
                                                 tokio::spawn(async move {
                                                     if let Some(reply) = handle_dns_query(
                                                         &dns_req,
@@ -779,6 +1034,8 @@ fn start_inner(
                                                         &nat_d,
                                                         &protect_d,
                                                         &logs_d,
+                                                        &relay_d,
+                                                        auto_probe_d,
                                                     )
                                                     .await
                                                     {
@@ -788,6 +1045,23 @@ fn start_inner(
                                                 if drained >= 16 { break; }
                                                 continue;
                                             }
+                                        }
+
+                                        let is_active_probe = routing_mode == RoutingMode::Split
+                                            && nat_r
+                                                .lock()
+                                                .map(|m| m.is_active_probe(dst))
+                                                .unwrap_or(false);
+                                        if is_active_probe {
+                                            // Пакет на активный probe-пул 198.19.x.x:
+                                            // терминацией занимается userspace-релей из probe.rs.
+                                            if let Some(ref tx) = relay_send {
+                                                let _ = tx.try_send(buf[..n].to_vec());
+                                            }
+                                            if drained >= 16 {
+                                                break;
+                                            }
+                                            continue;
                                         }
 
                                         let mut pkt = buf[..n].to_vec();
@@ -833,6 +1107,11 @@ fn start_inner(
                     },
                     d = dns_reply_rx.recv() => match d {
                         Some(d) => (d, false),
+                        None => continue,
+                    },
+                    r = relay_rx.recv() => match r {
+                        // Ответы probe-релея пишутся как есть: src уже = 198.19.x.x.
+                        Some(p) => (p, false),
                         None => continue,
                     }
                 };
@@ -914,6 +1193,8 @@ async fn handle_dns_query(
     nat: &Mutex<FakeIpNat>,
     protect: &ProtectFd,
     _logs: &LogBuffer,
+    relay: &Mutex<Option<ProbeRelayHandle>>,
+    auto_probe: bool,
 ) -> Option<Vec<u8>> {
     let q = parse_question(dns_req)?;
     let lsnap = lists.snapshot();
@@ -929,6 +1210,23 @@ async fn handle_dns_query(
     let is_smart =
         !is_vpn && !is_direct && !smart_target.is_empty() && lsnap.smart.matches(&q.qname);
 
+    // Неизвестный иностранный домен: отдаём relay-адрес 198.19.x.x, чтобы TLS ClientHello
+    // прошёл напрямую и AutoLearn увидел DPI-блок. known-direct/CIS/IP — мимо релей.
+    let probe_eligible = auto_probe
+        && !is_vpn
+        && !is_direct
+        && is_auto_eligible(&q.qname, &lsnap, Some(custom_direct));
+    if probe_eligible && q.qtype == 28 {
+        // Probe-релей слушает только IPv4 — гасим AAAA, приложение уйдёт на A-запись.
+        return Some(wrap_ipv4_udp(
+            SMART_DNS_LISTEN_IP,
+            53,
+            client_ip,
+            client_port,
+            &build_empty_noerror(dns_req, q.q_end),
+        ));
+    }
+
     let dns_resp = if is_vpn {
         if q.qtype == 28 {
             // Return empty NOERROR for AAAA so Android uses IPv4 Fake-IP immediately
@@ -938,7 +1236,7 @@ async fn handle_dns_query(
             let raw = udp_query(SocketAddr::new(vpn_dns.into(), 53), dns_req, None).await?;
             let ips = extract_a_records(&raw);
             if let Some(&real_ip) = ips.first() {
-                let fake_ip = nat.lock().ok()?.alloc_fake(real_ip);
+                let fake_ip = nat.lock().ok()?.alloc_vpn_fake(real_ip, &q.qname);
                 build_a_response(dns_req, q.q_end, fake_ip, 30)
             } else {
                 raw
@@ -975,14 +1273,47 @@ async fn handle_dns_query(
             .await?
         }
     } else {
-        // Direct domain: bypass TUN via protected socket
-        udp_query(
+        // Direct: bypass TUN via protected socket.
+        let raw = match udp_query(
             SocketAddr::from(([77, 88, 8, 8], 53)),
             dns_req,
             Some(protect),
         )
         .await
-        .or(udp_query(SocketAddr::from(([8, 8, 8, 8], 53)), dns_req, Some(protect)).await)?
+        {
+            Some(r) => r,
+            None => udp_query(SocketAddr::from(([8, 8, 8, 8], 53)), dns_req, Some(protect)).await?,
+        };
+
+        // Неизвестный иностранный хост → probe-пул 198.19.x.x: TLS/QUIC идёт через
+        // userspace-релей, где AutoLearn ловит DPI-блок и учит домен в autohostlist.
+        if probe_eligible && q.qtype == 1 {
+            if let Some(&real_ip) = extract_a_records(&raw).first() {
+                let fake_ip = {
+                    let mut n = nat.lock().ok()?;
+                    n.alloc_probe_fake(real_ip, &q.qname)
+                };
+                if let Some(fake_ip) = fake_ip {
+                    if let Some(h) = relay.lock().ok()?.as_ref() {
+                        h.relay.register(fake_ip);
+                    }
+                    return Some(wrap_ipv4_udp(
+                        SMART_DNS_LISTEN_IP,
+                        53,
+                        client_ip,
+                        client_port,
+                        &build_a_response(dns_req, q.q_end, fake_ip, 30),
+                    ));
+                }
+            }
+        }
+        return Some(wrap_ipv4_udp(
+            SMART_DNS_LISTEN_IP,
+            53,
+            client_ip,
+            client_port,
+            &raw,
+        ));
     };
 
     Some(wrap_ipv4_udp(

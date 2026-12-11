@@ -51,13 +51,20 @@ if [ "$ARCH" = "all" ]; then
 else
     [ -f "$BIN_PATH" ] || { echo "[ERROR] Binary not found: $BIN_PATH" >&2; exit 1; }
     ROOT="$WORK/pkg-root"
-    mkdir -p "$ROOT/usr/bin" "$ROOT/etc/init.d" "$ROOT/etc/config" "$ROOT/etc/zguard"
+    mkdir -p "$ROOT/usr/bin" "$ROOT/usr/libexec" "$ROOT/etc/init.d" "$ROOT/etc/config" \
+             "$ROOT/etc/zguard" "$ROOT/etc/hotplug.d/iface" "$ROOT/etc/hotplug.d/firewall"
     cp "$BIN_PATH" "$ROOT/usr/bin/zguard-client"
     chmod 0755 "$ROOT/usr/bin/zguard-client"
     cp "$SCRIPT_DIR/zguard/files/zguard.init" "$ROOT/etc/init.d/zguard"
     chmod 0755 "$ROOT/etc/init.d/zguard"
     cp "$SCRIPT_DIR/zguard/files/zguard.config" "$ROOT/etc/config/zguard"
     chmod 0600 "$ROOT/etc/config/zguard"
+    cp "$SCRIPT_DIR/zguard/files/zguard.dns-watch" "$ROOT/usr/libexec/zguard-dns-watch"
+    chmod 0755 "$ROOT/usr/libexec/zguard-dns-watch"
+    cp "$SCRIPT_DIR/zguard/files/zguard.hotplug-iface" "$ROOT/etc/hotplug.d/iface/95-zguard"
+    chmod 0755 "$ROOT/etc/hotplug.d/iface/95-zguard"
+    cp "$SCRIPT_DIR/zguard/files/zguard.hotplug-firewall" "$ROOT/etc/hotplug.d/firewall/95-zguard"
+    chmod 0755 "$ROOT/etc/hotplug.d/firewall/95-zguard"
 
     OUT_FILE="$OUT_DIR/zguard-${VERSION}-r1-${ARCH}.apk"
     apk mkpkg \

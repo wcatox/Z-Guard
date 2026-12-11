@@ -27,6 +27,7 @@ object TunnelState {
     @Volatile var vpnDomains: Int = 0
     @Volatile var directDomains: Int = 0
     @Volatile var smartDomains: Int = 0
+    @Volatile var autoDomains: Int = 0
     @Volatile var syncedSubnets: List<String> = emptyList()
     @Volatile var logs: String = ""
     @Volatile var endpointInfo: String = ""
@@ -128,6 +129,7 @@ class ZGuardVpnService : VpnService() {
                 TunnelState.vpnDomains = sumObj.optInt("vpn_domains", 0)
                 TunnelState.directDomains = sumObj.optInt("direct_domains", 0)
                 TunnelState.smartDomains = sumObj.optInt("smart_domains", 0)
+                TunnelState.autoDomains = sumObj.optInt("auto_domains", 0)
                 val arr = sumObj.optJSONArray("subnets")
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
@@ -198,7 +200,14 @@ class ZGuardVpnService : VpnService() {
                 put("data_dir", filesDir.absolutePath)
             }.toString()
 
-            val handle = ZGuardNative.startTunnel(this, fd, link, resolvedIp, optionsJson)
+            val handle = ZGuardNative.startTunnel(
+                this,
+                fd,
+                link,
+                resolvedIp,
+                optionsJson,
+                prefs.autohostlistEnabled
+            )
             if (handle == 0L) {
                 val err = ZGuardNative.lastError().ifBlank { "Ошибка запуска туннеля" }
                 throw IllegalStateException(err)
@@ -229,6 +238,7 @@ class ZGuardVpnService : VpnService() {
                     TunnelState.vpnDomains = st.optInt("vpn_domains", TunnelState.vpnDomains)
                     TunnelState.directDomains = st.optInt("direct_domains", TunnelState.directDomains)
                     TunnelState.smartDomains = st.optInt("smart_domains", TunnelState.smartDomains)
+                    TunnelState.autoDomains = st.optInt("auto_domains", TunnelState.autoDomains)
                     TunnelState.logs = st.optString("logs", "")
 
                     val sArr = st.optJSONArray("synced_subnets")

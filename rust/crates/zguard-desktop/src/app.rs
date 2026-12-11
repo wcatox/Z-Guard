@@ -1102,7 +1102,7 @@ impl App {
             icons::render(Icon::Brand, p.px(20.0), Color::WHITE),
             text("Z-Guard").font(font).size(p.font(13.0)),
             container(
-                text("0.2")
+                text(concat!("v", env!("CARGO_PKG_VERSION")))
                     .font(font)
                     .size(p.font(10.0))
                     .style(theme::muted)

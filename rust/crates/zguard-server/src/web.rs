@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -14,8 +17,8 @@ use zguard_dpi::DpiStrategy;
 
 use crate::store::{
     clean_lines, clean_lines_preserve_case, ct_eq, gen_wg_keypair, hash_pass, iso_now,
-    next_free_ip, rand_hex, sign_session, unix_now, verify_pass, verify_session, Client,
-    DomainLists, ServerTransportMode, Store,
+    needs_rehash, next_free_ip, rand_hex, sign_session, unix_now, verify_pass, verify_session,
+    Client, DomainLists, ServerTransportMode, Store,
 };
 use crate::updater::{apply_update, check_github, CURRENT_VERSION, DEFAULT_REPO};
 use crate::wg_engine::WgEngine;
@@ -28,6 +31,13 @@ pub struct AppState {
     pub wg: Arc<WgEngine>,
     pub logs: Arc<LogBuffer>,
 }
+
+/// Per-IP login throttle state: (failed_attempts, locked_until_unix).
+type LoginMap = Arc<Mutex<HashMap<IpAddr, (u32, i64)>>>;
+
+const LOGIN_FAIL_LIMIT: u32 = 5;
+const LOGIN_LOCKOUT_SECS: i64 = 60;
+const LOGIN_TRACK_MAX_IPS: usize = 4096;
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
@@ -60,7 +70,9 @@ pub fn build_router(state: AppState) -> Router {
             get(sub_get_handler).post(sub_post_handler),
         )
         .with_state(state)
-        .layer(Extension(Arc::new(Mutex::new((0u32, 0i64)))))
+        .layer(Extension(Arc::new(Mutex::new(
+            HashMap::<IpAddr, (u32, i64)>::new(),
+        ))))
         .layer(middleware::from_fn(security_headers))
 }
 
@@ -73,6 +85,12 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:",
+        ),
+    );
     h.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -127,33 +145,53 @@ struct LoginReq {
 
 async fn login_handler(
     State(st): State<AppState>,
-    Extension(guard): Extension<Arc<Mutex<(u32, i64)>>>,
+    Extension(guard): Extension<LoginMap>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<LoginReq>,
 ) -> Response {
+    // Key strictly on the peer socket address; X-Forwarded-For is intentionally
+    // ignored so a client cannot spoof its way past the throttle.
+    let ip = peer.ip();
     let now = unix_now();
     {
-        let g = guard.lock().unwrap_or_else(|e| e.into_inner());
-        if g.1 > now {
-            let wait = (g.1 - now).max(1);
-            return json_err(
-                StatusCode::TOO_MANY_REQUESTS,
-                format!("Слишком много попыток входа. Подождите {wait} сек."),
-            );
+        let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= LOGIN_TRACK_MAX_IPS {
+            g.retain(|_, entry| entry.1 > now);
+            if g.len() >= LOGIN_TRACK_MAX_IPS {
+                g.clear();
+            }
+        }
+        if let Some(entry) = g.get(&ip) {
+            if entry.1 > now {
+                let wait = (entry.1 - now).max(1);
+                return json_err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("Слишком много попыток входа. Подождите {wait} сек."),
+                );
+            }
         }
     }
     let cfg = st.store.snapshot();
     if req.user != cfg.admin_user || !verify_pass(&req.pass, &cfg.admin_pass_hash) {
         let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
-        g.0 = g.0.saturating_add(1);
-        if g.0 >= 5 {
-            g.1 = now + 60;
-            g.0 = 0;
+        let entry = g.entry(ip).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= LOGIN_FAIL_LIMIT {
+            entry.1 = now + LOGIN_LOCKOUT_SECS;
+            entry.0 = 0;
         }
         return json_err(StatusCode::UNAUTHORIZED, "Неверный логин или пароль");
     }
+    if needs_rehash(&cfg.admin_pass_hash) {
+        let pass = req.pass.clone();
+        let _ = st.store.write(|c| {
+            c.admin_pass_hash = hash_pass(&pass);
+            Ok(())
+        });
+    }
     {
         let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
-        *g = (0, 0);
+        g.remove(&ip);
     }
     let exp = now + 7 * 86400;
     let tok = sign_session(&cfg.session_secret, &req.user, exp);
@@ -579,19 +617,29 @@ async fn set_password_handler(
     if !is_authed(&headers, &st.store) {
         return unauth();
     }
-    if req.password.len() < 6 {
+    if req.password.len() < 10 {
         return json_err(
             StatusCode::BAD_REQUEST,
-            "Пароль должен быть не короче 6 символов",
+            "Пароль должен быть не короче 10 символов",
         );
     }
     if let Err(e) = st.store.write(|cfg| {
         cfg.admin_pass_hash = hash_pass(&req.password);
+        st.store.rotate_session_and_clean_creds(cfg);
         Ok(())
     }) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    Json(json!({ "ok": true })).into_response()
+    // The secret just rotated, so hand the current admin a fresh valid cookie.
+    let cfg = st.store.snapshot();
+    let tok = sign_session(&cfg.session_secret, &cfg.admin_user, unix_now() + 7 * 86400);
+    let cookie = format!("zg_sess={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
 }
 
 async fn logs_handler(State(st): State<AppState>, headers: HeaderMap) -> Response {

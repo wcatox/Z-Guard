@@ -119,7 +119,7 @@ mod client {
             routes::add_full_routes(&args.ifname).context("full-tunnel routes")?;
         }
         if args.router_nat {
-            routes::setup_nat(&args.ifname).context("nftables masquerade")?;
+            routes::setup_nat(&args.ifname).context("firewall masquerade")?;
         }
 
         let device = match build_device(&profile, mode, endpoint, tun_tx, tun_rx).await {
@@ -143,7 +143,12 @@ mod client {
         let mut ip_cache = None;
         if routing == RoutingMode::Split {
             let proxy = Arc::new(build_dns_proxy(
-                &profile, lists.clone(), peer_ip, dyn_routes.clone(), &logs, args.upstream_dns,
+                &profile,
+                lists.clone(),
+                peer_ip,
+                dyn_routes.clone(),
+                &logs,
+                args.upstream_dns,
             )?);
             ip_cache = Some(proxy.ip_cache());
             let serve = proxy.clone();
@@ -162,7 +167,7 @@ mod client {
 
         let _dpi_guard = if args.dpi {
             match dpi::start(dpi::LinuxDpiConfig {
-                queue_num: 200,
+                queue_num: dpi::DPI_QUEUE_NUM,
                 ifname: args.ifname.clone(),
                 vps_ip: peer_ip,
                 lists_dir: args.lists_dir.clone(),
@@ -208,7 +213,11 @@ mod client {
     fn load_profile(args: &Args) -> Result<Profile> {
         if let Some(link) = &args.link {
             let profile = Profile::decode_link(link).map_err(|error| anyhow!("--link: {error}"))?;
-            if let Some(parent) = args.profile.parent().filter(|path| !path.as_os_str().is_empty()) {
+            if let Some(parent) = args
+                .profile
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+            {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("create {}", parent.display()))?;
             }
@@ -373,10 +382,10 @@ mod client {
         }
         let _ = routes::remove_bypass_route(endpoint_ip);
         if args.router_nat {
-            routes::teardown_nat();
+            routes::teardown_nat(&args.ifname);
         }
         if args.dpi {
-            dpi::teardown_dpi_nft();
+            dpi::teardown_dpi_queue(dpi::DPI_QUEUE_NUM, &args.ifname);
         }
     }
 
@@ -398,9 +407,7 @@ mod client {
             let mut iterator = std::env::args().skip(1);
             while let Some(arg) = iterator.next() {
                 match arg.as_str() {
-                    "--profile" => {
-                        args.profile = PathBuf::from(value(&mut iterator, "--profile")?)
-                    }
+                    "--profile" => args.profile = PathBuf::from(value(&mut iterator, "--profile")?),
                     "--link" => args.link = Some(value(&mut iterator, "--link")?),
                     "--mode" => args.mode = Some(value(&mut iterator, "--mode")?),
                     "--transport" => {

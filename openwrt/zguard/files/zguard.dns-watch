@@ -1,0 +1,59 @@
+#!/bin/sh
+# Enforces that /tmp/dnsmasq.d/zguard.conf (no-resolv + upstream to the
+# Z-Guard DNS proxy) is present ONLY while zguard-client is actually running.
+#
+# Started as a second procd instance by /etc/init.d/zguard, so a crash or a
+# respawn-storm of the client cannot leave dnsmasq pointed at a dead proxy.
+#
+#   zguard-dns-watch          # check + reconcile once
+#   zguard-dns-watch loop     # reconcile forever (watchdog instance)
+#   zguard-dns-watch off      # tear the override down unconditionally
+CONF=/tmp/dnsmasq.d/zguard.conf
+PROG=zguard-client
+INTERVAL="${ZGUARD_DNS_WATCH_INTERVAL:-3}"
+
+uci_get() { uci -q get "zguard.main.$1"; }
+restart_dnsmasq() { [ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true; }
+
+write_conf() {
+	local listen port
+	listen="$(uci_get dns_listen)"; listen="${listen:-127.0.0.1:5353}"
+	port="${listen##*:}"; [ -n "$port" ] || port="5353"
+	mkdir -p /tmp/dnsmasq.d
+	printf 'no-resolv\nserver=127.0.0.1#%s\n' "$port" >"$CONF"
+	restart_dnsmasq
+}
+
+remove_conf() {
+	[ -f "$CONF" ] || return 0
+	rm -f "$CONF"
+	restart_dnsmasq
+}
+
+check() {
+	local mode redirect listen port want
+	mode="$(uci_get mode)"; mode="${mode:-split}"
+	redirect="$(uci_get dns_redirect)"; redirect="${redirect:-1}"
+
+	want=0
+	[ "$(uci_get enabled)" = "1" ] &&
+		pidof "$PROG" >/dev/null 2>&1 &&
+		[ "$mode" = "split" ] && [ "$redirect" = "1" ] && want=1
+
+	if [ "$want" = "1" ]; then
+		listen="$(uci_get dns_listen)"; listen="${listen:-127.0.0.1:5353}"
+		port="${listen##*:}"
+		# (re)apply only on a transition to avoid needless dnsmasq restarts.
+		if [ ! -f "$CONF" ] || ! grep -q "127.0.0.1#$port" "$CONF" 2>/dev/null; then
+			write_conf
+		fi
+	else
+		remove_conf
+	fi
+}
+
+case "$1" in
+	loop) while :; do check; sleep "$INTERVAL"; done ;;
+	off) remove_conf ;;
+	*) check ;;
+esac

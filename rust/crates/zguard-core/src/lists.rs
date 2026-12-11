@@ -1,9 +1,9 @@
 //! Domain lists, split-routing decisions, self-learning autohostlist, and DNS->IP cache.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -17,8 +17,33 @@ pub const AUTO_FILE: &str = "autohostlist.txt";
 pub const SMART_FILE: &str = "smart-dns-domains.txt";
 pub const DPI_CONFIG_FILE: &str = "dpi-config.lua";
 
+/// Максимум записей в `autohostlist.txt` (старые вытесняются).
+pub const AUTO_MAX_ENTRIES: usize = 5000;
 const IP_CACHE_MAX: usize = 4096;
 const IP_CACHE_TTL: Duration = Duration::from_secs(7200);
+const AUTO_WRITE_DEBOUNCE: Duration = Duration::from_millis(1500);
+const AUTO_FLUSH_THRESHOLD: usize = 32;
+
+const LOCAL_SUFFIXES: &[&str] = &[
+    ".local",
+    ".lan",
+    ".home",
+    ".internal",
+    ".arpa",
+    ".localhost",
+];
+
+/// Домены связности и системного push — никогда не должны попадать в автосписок.
+const SYSTEM_PUSH_DOMAINS: &[&str] = &[
+    "connectivitycheck.gstatic.com",
+    "clients3.google.com",
+    "mtalk.google.com",
+    "msftconnecttest.com",
+    "www.msftconnecttest.com",
+    "captive.apple.com",
+    "detectportal.firefox.com",
+    "nmcheck.gnome.org",
+];
 
 pub fn normalize_domain(raw: &str) -> String {
     let token = raw
@@ -39,13 +64,42 @@ pub fn normalize_domain(raw: &str) -> String {
         .to_string()
 }
 
+const CIS_SUFFIXES: &[&str] = &[".ru", ".рф", ".su", ".by", ".kz", ".uz", ".xn--p1ai"];
+
 pub fn is_cis_tld(host: &str) -> bool {
     let host = host.trim_end_matches('.');
-    host.ends_with(".ru")
-        || host.ends_with(".su")
-        || host.ends_with(".by")
-        || host.ends_with(".kz")
-        || host.ends_with(".xn--p1ai")
+    CIS_SUFFIXES.iter().any(|suffix| host.ends_with(suffix))
+}
+
+/// Единый для Core / Windows / Linux фильтр доменов, пригодных для autohostlist.
+pub fn is_auto_eligible(
+    host: &str,
+    lists: &DomainLists,
+    custom_direct: Option<&DomainSet>,
+) -> bool {
+    let host = normalize_domain(host);
+    if host.is_empty() || !host.contains('.') {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if LOCAL_SUFFIXES.iter().any(|suffix| host.ends_with(suffix)) {
+        return false;
+    }
+    if is_cis_tld(&host) {
+        return false;
+    }
+    if SYSTEM_PUSH_DOMAINS
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+    {
+        return false;
+    }
+    if lists.direct.matches(&host) || custom_direct.is_some_and(|set| set.matches(&host)) {
+        return false;
+    }
+    !lists.vpn.matches(&host) && !lists.auto.matches(&host)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -95,6 +149,14 @@ impl DomainSet {
 
     pub fn contains(&self, host: &str) -> bool {
         self.matches(&host.to_ascii_lowercase())
+    }
+
+    pub fn insert(&mut self, domain: String) -> bool {
+        self.names.insert(domain)
+    }
+
+    pub fn remove(&mut self, domain: &str) -> bool {
+        self.names.remove(domain)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &str> {
@@ -231,13 +293,41 @@ impl DnsIpCache {
     }
 }
 
+#[derive(Debug, Default)]
+struct AutoBuffer {
+    /// Порядок вставки записей автосписка (домены и IPv4 в одном списке).
+    order: VecDeque<String>,
+    members: HashSet<String>,
+    /// Записи, ещё не записанные на диск.
+    pending: Vec<String>,
+    /// Записи, вытесненные из-за лимита: их нужно убрать с диска.
+    evicted: Vec<String>,
+    last_write: Option<Instant>,
+}
+
 #[derive(Debug)]
 pub struct ListStore {
     dir: PathBuf,
     current: RwLock<Arc<DomainLists>>,
     write_lock: Mutex<()>,
+    auto_buffer: Mutex<AutoBuffer>,
     auto_generation: AtomicU64,
     sync_generation: AtomicU64,
+}
+
+fn read_auto_entries(path: impl AsRef<Path>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in fs::read_to_string(path).unwrap_or_default().lines() {
+        let entry = normalize_domain(line);
+        if entry.is_empty() {
+            continue;
+        }
+        if seen.insert(entry.clone()) {
+            out.push(entry);
+        }
+    }
+    out
 }
 
 impl ListStore {
@@ -245,10 +335,19 @@ impl ListStore {
         let dir = dir.into();
         ensure_files(&dir)?;
         let lists = DomainLists::load_dir(&dir);
+        let entries = read_auto_entries(dir.join(AUTO_FILE));
+        let members: HashSet<String> = entries.iter().cloned().collect();
         Ok(Self {
             dir,
             current: RwLock::new(Arc::new(lists)),
             write_lock: Mutex::new(()),
+            auto_buffer: Mutex::new(AutoBuffer {
+                order: entries.into(),
+                members,
+                pending: Vec::new(),
+                evicted: Vec::new(),
+                last_write: None,
+            }),
             auto_generation: AtomicU64::new(0),
             sync_generation: AtomicU64::new(0),
         })
@@ -285,38 +384,78 @@ impl ListStore {
 
     pub fn append_auto(&self, host: &str) -> io::Result<bool> {
         let normalized = normalize_domain(host);
-        if normalized.is_empty()
-            || !normalized.contains('.')
-            || normalized.parse::<Ipv4Addr>().is_ok()
-            || is_cis_tld(&normalized)
-        {
+        let snap = self.snapshot();
+        if !is_auto_eligible(&normalized, &snap, None) {
             return Ok(false);
         }
 
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let snap = self.snapshot();
-        if snap.direct.matches(&normalized)
-            || snap.vpn.matches(&normalized)
-            || snap.auto.matches(&normalized)
+        let mut should_flush = false;
         {
-            return Ok(false);
+            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            if !buf.members.insert(normalized.clone()) {
+                return Ok(false);
+            }
+            buf.order.push_back(normalized.clone());
+            buf.pending.push(normalized.clone());
+            while buf.order.len() > AUTO_MAX_ENTRIES {
+                if let Some(old) = buf.order.pop_front() {
+                    buf.members.remove(&old);
+                    buf.evicted.push(old);
+                }
+            }
+            if buf.pending.len() >= AUTO_FLUSH_THRESHOLD
+                || !buf.evicted.is_empty()
+                || buf
+                    .last_write
+                    .is_none_or(|t| t.elapsed() >= AUTO_WRITE_DEBOUNCE)
+            {
+                should_flush = true;
+            }
+        }
+
+        // Update in-memory snapshot immediately so routing reacts right away.
+        {
+            let mut cur = self.current.write().unwrap_or_else(|e| e.into_inner());
+            let mut updated = (**cur).clone();
+            updated.auto.names.insert(normalized);
+            *cur = Arc::new(updated);
+        }
+        self.auto_generation.fetch_add(1, Ordering::Relaxed);
+
+        if should_flush {
+            self.flush_auto()?;
+        }
+        Ok(true)
+    }
+
+    /// Сбрасывает накопленные записи автосписка на диск (с учётом лимита `AUTO_MAX_ENTRIES`).
+    pub fn flush_auto(&self) -> io::Result<()> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (entries, has_changes) = {
+            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            if buf.pending.is_empty() && buf.evicted.is_empty() {
+                (Vec::new(), false)
+            } else {
+                buf.pending.clear();
+                buf.evicted.clear();
+                buf.last_write = Some(Instant::now());
+                (buf.order.iter().cloned().collect::<Vec<_>>(), true)
+            }
+        };
+        if !has_changes {
+            return Ok(());
         }
 
         let path = self.dir.join(AUTO_FILE);
-        let mut content = fs::read_to_string(&path).unwrap_or_default();
-        if !content.is_empty() && !content.ends_with('\n') {
+        let mut content = entries.join("\n");
+        if !content.is_empty() {
             content.push('\n');
         }
-        content.push_str(&normalized);
-        content.push('\n');
-
         let tmp = path.with_extension("tmp");
         fs::write(&tmp, content.as_bytes())?;
         fs::rename(&tmp, &path)?;
-
         self.reload();
-        self.auto_generation.fetch_add(1, Ordering::Relaxed);
-        Ok(true)
+        Ok(())
     }
 
     /// Объединяет входящий автосписок с локальным, не удаляя локальные записи.
@@ -466,6 +605,55 @@ mod tests {
         assert!(!store
             .snapshot()
             .is_vpn("cdn.discord.com", RoutingMode::Split));
+    }
+
+    #[test]
+    fn auto_filter_rejects_cis_local_ips_connectivity_and_direct() {
+        let l = lists("vpn.example", "direct.example", "already.example", "");
+        let custom = DomainSet::from_text("custom-direct.example");
+
+        assert!(!is_auto_eligible("yandex.ru", &l, Some(&custom)));
+        assert!(!is_auto_eligible("site.рф", &l, Some(&custom)));
+        assert!(!is_auto_eligible("gov.by", &l, Some(&custom)));
+        assert!(!is_auto_eligible("portal.kz", &l, Some(&custom)));
+        assert!(!is_auto_eligible("news.uz", &l, Some(&custom)));
+        assert!(!is_auto_eligible("printer.local", &l, Some(&custom)));
+        assert!(!is_auto_eligible("router.lan", &l, Some(&custom)));
+        assert!(!is_auto_eligible("localhost", &l, Some(&custom)));
+        assert!(!is_auto_eligible("1.1.1.1", &l, Some(&custom)));
+        assert!(!is_auto_eligible("2001:db8::1", &l, Some(&custom)));
+        assert!(!is_auto_eligible(
+            "connectivitycheck.gstatic.com",
+            &l,
+            Some(&custom)
+        ));
+        assert!(!is_auto_eligible("captive.apple.com", &l, Some(&custom)));
+        assert!(!is_auto_eligible("sub.direct.example", &l, Some(&custom)));
+        assert!(!is_auto_eligible(
+            "sub.custom-direct.example",
+            &l,
+            Some(&custom)
+        ));
+        assert!(!is_auto_eligible("vpn.example", &l, Some(&custom)));
+        assert!(!is_auto_eligible("already.example", &l, Some(&custom)));
+
+        assert!(is_auto_eligible("blocked.example", &l, Some(&custom)));
+    }
+
+    #[test]
+    fn auto_buffer_caps_at_5000_and_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ListStore::new(dir.path()).unwrap();
+        for i in 0..5010 {
+            let dom = format!("d{i}.example");
+            assert!(store.append_auto(&dom).unwrap());
+        }
+        store.flush_auto().unwrap();
+        let saved = fs::read_to_string(dir.path().join(AUTO_FILE)).unwrap();
+        let lines: Vec<&str> = saved.lines().collect();
+        assert_eq!(lines.len(), AUTO_MAX_ENTRIES);
+        assert_eq!(lines.first().copied(), Some("d10.example"));
+        assert_eq!(lines.last().copied(), Some("d5009.example"));
     }
 
     #[test]

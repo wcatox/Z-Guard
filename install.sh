@@ -51,22 +51,37 @@ else
 fi
 
 echo ""
-echo "[1/5] Снимаем ограничения firewall и ставим базовые пакеты..."
-iptables -P INPUT ACCEPT 2>/dev/null || true
-iptables -P FORWARD ACCEPT 2>/dev/null || true
-iptables -P OUTPUT ACCEPT 2>/dev/null || true
-iptables -F 2>/dev/null || true
-netfilter-persistent save 2>/dev/null || true
+echo "[1/5] Устанавливаем зависимости и настраиваем firewall точечно (без flush, OUTPUT/InstanceServices не трогаем)..."
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq nftables iproute2 curl git build-essential pkg-config python3
+apt-get install -y -qq iptables nftables iproute2 curl git build-essential pkg-config python3
+
+# Вставляем правила строго в начало цепочки — выше любых REJECT/DROP,
+# не меняя политику по умолчанию и не удаляя чужие правила.
+ensure_ipt_rule() {
+    local chain="$1"
+    shift
+    if ! iptables -C "$chain" "$@" 2>/dev/null; then
+        iptables -I "$chain" 1 "$@"
+    fi
+}
+
+ensure_ipt_rule INPUT -p udp --dport "$WG_PORT" -m comment --comment zguard -j ACCEPT
+ensure_ipt_rule INPUT -p icmp --icmp-type echo-request -m comment --comment zguard -j ACCEPT
+ensure_ipt_rule INPUT -p icmp --icmp-type echo-reply -m comment --comment zguard -j ACCEPT
+ensure_ipt_rule FORWARD -i zg0 -j ACCEPT
+ensure_ipt_rule FORWARD -o zg0 -j ACCEPT
+if [ "$PANEL_LISTEN" = "0.0.0.0:8080" ]; then
+    echo "[WARN] Панель будет доступна по ПЛОХОМУ HTTP на 0.0.0.0:8080 — пароль и куки идут открытым текстом."
+    echo "[WARN] Рекомендовано: доступ только из туннеля 10.66.66.1:8080 (перезапустите install.sh и выберите вариант 1)."
+    ensure_ipt_rule INPUT -p tcp --dport 8080 -m comment --comment zguard -j ACCEPT
+fi
 
 echo "[2/5] Настраиваем sysctl и останавливаем старые сервисы (данные panel.json сохраняются)..."
 modprobe tcp_bbr 2>/dev/null || true
 cat << 'EOF' > /etc/sysctl.d/99-zguard.conf
 net.ipv4.ip_forward=1
-net.ipv4.icmp_echo_ignore_all=1
 net.ipv4.icmp_ratelimit=0
 net.core.rmem_max=26214400
 net.core.wmem_max=26214400
@@ -74,6 +89,9 @@ net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 EOF
 sysctl --system >/dev/null 2>&1 || true
+# icmp_echo_ignore_all теперь управляется zguard-server в рантайме
+# (IcmpEchoSysctlGuard) — сбрасываем возможный унаследованный "=1".
+sysctl -w net.ipv4.icmp_echo_ignore_all=0 >/dev/null 2>&1 || true
 
 systemctl disable --now wg-quick@wg0 2>/dev/null || true
 systemctl disable --now zguard.service 2>/dev/null || true
@@ -90,6 +108,28 @@ fi
 echo "[3/5] Устанавливаем zguard-server..."
 DL_URL="https://github.com/${REPO}/releases/latest/download/zguard-server-linux-${DL_ARCH}"
 if curl -fsSL -o /opt/zguard/zguard-server.new "$DL_URL" 2>/dev/null; then
+    # Сверяем SHA-256 с SHA256SUMS.txt, если он есть в релизе.
+    SUMS_URL="https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt"
+    if curl -fsSL -o /tmp/zguard-SHA256SUMS.txt "$SUMS_URL" 2>/dev/null; then
+        EXPECTED_SHA="$(awk -v f="zguard-server-linux-${DL_ARCH}" \
+            '{ name = $2; sub(/^\*?\.?\//, "", name); if (name == f || name ~ ("/" f "$")) { print $1; exit } }' \
+            /tmp/zguard-SHA256SUMS.txt)"
+        ACTUAL_SHA="$(sha256sum /opt/zguard/zguard-server.new | awk '{print $1}')"
+        if [ -z "$EXPECTED_SHA" ]; then
+            echo "[ERROR] zguard-server-linux-${DL_ARCH} не найден в SHA256SUMS.txt — обновитесь до более нового релиза или соберите из исходников"
+            rm -f /opt/zguard/zguard-server.new /tmp/zguard-SHA256SUMS.txt
+            exit 1
+        fi
+        if [ "$(echo "$EXPECTED_SHA" | tr '[:upper:]' '[:lower:]')" != "$ACTUAL_SHA" ]; then
+            echo "[ERROR] SHA-256 скачанного бинарника не совпадает с SHA256SUMS.txt — установка прервана"
+            rm -f /opt/zguard/zguard-server.new /tmp/zguard-SHA256SUMS.txt
+            exit 1
+        fi
+        echo "[OK] SHA-256 релиза сверен с SHA256SUMS.txt"
+    else
+        echo "[WARN] SHA256SUMS.txt в релизе не найден — целостность бинарника не проверена"
+    fi
+    rm -f /tmp/zguard-SHA256SUMS.txt
     chmod +x /opt/zguard/zguard-server.new
     mv /opt/zguard/zguard-server.new /opt/zguard/zguard-server
 else

@@ -11,7 +11,9 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use zguard_core::LogBuffer;
-use zguard_proto::{decap_server, encap_server, IcmpMessage, WgObfs, ICMP_ECHO_REQUEST};
+use zguard_proto::{
+    decap_server, encap_server, IcmpMessage, WgObfs, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST,
+};
 
 use crate::store::ServerTransportMode;
 
@@ -19,6 +21,56 @@ const MAX_UDP_DATAGRAM: usize = 65_535;
 const ICMP_CHANNEL_CAP: usize = 2048;
 const SOCKET_BUF_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_TTL: Duration = Duration::from_secs(300);
+const PING_REPLY_MIN_INTERVAL: Duration = Duration::from_millis(200);
+const PING_REPLY_PEERS_MAX: usize = 4096;
+
+/// Temporarily sets `net.ipv4.icmp_echo_ignore_all=1` so the kernel does not
+/// answer pings before our raw-socket pipeline sees them, and restores the
+/// previous value when the transport shuts down.
+#[cfg(target_os = "linux")]
+struct IcmpEchoSysctlGuard {
+    path: &'static str,
+    original: String,
+}
+
+#[cfg(target_os = "linux")]
+impl IcmpEchoSysctlGuard {
+    const SYSCTL_PATH: &'static str = "/proc/sys/net/ipv4/icmp_echo_ignore_all";
+
+    /// Returns `None` when the sysctl is unreadable or unwritable (container
+    /// without `/proc/sys` access, non-root, ...).
+    fn activate() -> Option<Self> {
+        let original = std::fs::read_to_string(Self::SYSCTL_PATH).ok()?;
+        std::fs::write(Self::SYSCTL_PATH, "1\n").ok()?;
+        Some(Self {
+            path: Self::SYSCTL_PATH,
+            original,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for IcmpEchoSysctlGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.path, self.original.as_bytes());
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct IcmpEchoSysctlGuard;
+
+#[cfg(not(target_os = "linux"))]
+impl IcmpEchoSysctlGuard {
+    fn activate() -> Option<Self> {
+        None
+    }
+}
+
+/// Heuristic: the inner datagram must at least reach the smallest WireGuard
+/// message (key confirm = 32 bytes) and carry a valid message type (1..=4).
+fn looks_like_wireguard(payload: &[u8]) -> bool {
+    payload.len() >= 32 && matches!(payload.first(), Some(1..=4))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct IcmpKey {
@@ -264,6 +316,19 @@ impl UdpTransportFactory for ServerObfsFactory {
             }
         };
 
+        // ICMP режим: забираем у себя ядровые ping-ответы на время жизни
+        // транспорта (restore on Drop), обычные пинги отвечаем сами.
+        let icmp_guard = if icmp_socket.is_some() && self.control.mode().allows_icmp() {
+            let guard = IcmpEchoSysctlGuard::activate().map(Arc::new);
+            if guard.is_some() {
+                self.logs
+                    .log("[TRANSPORT] icmp_echo_ignore_all=1 (будет восстановлен при остановке)");
+            }
+            guard
+        } else {
+            None
+        };
+
         self.logs.log(format!(
             "[TRANSPORT] Rust hybrid listener готов: UDP :{} + ICMP RAW (режим={})",
             self.control.wg_port,
@@ -273,16 +338,20 @@ impl UdpTransportFactory for ServerObfsFactory {
         Ok((
             ServerObfsSend {
                 udp: udp_socket.clone(),
-                icmp: icmp_socket,
+                icmp: icmp_socket.clone(),
                 obfs: self.obfs.clone(),
                 control: self.control.clone(),
+                _icmp_guard: icmp_guard.clone(),
             },
             ServerObfsRecv {
                 udp: udp_socket,
+                icmp: icmp_socket,
                 icmp_rx,
                 obfs: self.obfs.clone(),
                 control: self.control.clone(),
                 udp_buf: vec![0u8; MAX_UDP_DATAGRAM],
+                ping_replies: HashMap::new(),
+                _icmp_guard: icmp_guard,
             },
         ))
     }
@@ -294,6 +363,7 @@ pub struct ServerObfsSend {
     icmp: Option<Arc<Socket>>,
     obfs: Arc<WgObfs>,
     control: TransportControl,
+    _icmp_guard: Option<Arc<IcmpEchoSysctlGuard>>,
 }
 
 impl UdpSend for ServerObfsSend {
@@ -344,10 +414,13 @@ impl UdpSend for ServerObfsSend {
 
 pub struct ServerObfsRecv {
     udp: Arc<UdpSocket>,
+    icmp: Option<Arc<Socket>>,
     icmp_rx: Option<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     obfs: Arc<WgObfs>,
     control: TransportControl,
     udp_buf: Vec<u8>,
+    ping_replies: HashMap<Ipv4Addr, Instant>,
+    _icmp_guard: Option<Arc<IcmpEchoSysctlGuard>>,
 }
 
 impl UdpRecv for ServerObfsRecv {
@@ -403,15 +476,19 @@ impl UdpRecv for ServerObfsRecv {
                     if msg.icmp_type != ICMP_ECHO_REQUEST || msg.code != 0 {
                         continue;
                     }
-                    let Some(udp_view) = decap_server(&msg, true) else {
+                    let payload = decap_server(&msg, true).and_then(|udp_view| {
+                        match self.obfs.open(&udp_view.payload) {
+                            Some(dec) => Some(dec),
+                            None if looks_like_wireguard(&udp_view.payload) => {
+                                Some(udp_view.payload)
+                            }
+                            None => None,
+                        }
+                    });
+                    let Some(payload) = payload else {
+                        // Обычный ping: ядро заглушено guard'ом, отвечаем сами.
+                        self.reply_to_plain_ping(src_ip, &msg);
                         continue;
-                    };
-                    if udp_view.payload.len() < 32 {
-                        continue;
-                    }
-                    let payload = match self.obfs.open(&udp_view.payload) {
-                        Some(dec) => dec,
-                        None => udp_view.payload,
                     };
                     self.control.icmp_rx_pkts.fetch_add(1, Ordering::Relaxed);
                     let vaddr = self
@@ -426,6 +503,32 @@ impl UdpRecv for ServerObfsRecv {
                     self.icmp_rx = None;
                 }
             }
+        }
+    }
+}
+
+impl ServerObfsRecv {
+    /// Answer a non-Z-Guard echo request ourselves (type 0, same id/seq/payload)
+    /// so the VPS still responds to normal `ping` while `icmp_echo_ignore_all`
+    /// is set. Rate-limited per source to avoid ICMP floods through the raw
+    /// socket.
+    fn reply_to_plain_ping(&mut self, src_ip: Ipv4Addr, req: &IcmpMessage) {
+        let Some(socket) = &self.icmp else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(last) = self.ping_replies.get(&src_ip) {
+            if now.duration_since(*last) < PING_REPLY_MIN_INTERVAL {
+                return;
+            }
+        }
+        if self.ping_replies.len() >= PING_REPLY_PEERS_MAX {
+            self.ping_replies.clear();
+        }
+        let reply = IcmpMessage::new(ICMP_ECHO_REPLY, 0, req.id, req.seq, req.payload.clone());
+        let dst = socket2::SockAddr::from(SocketAddr::new(IpAddr::V4(src_ip), 0));
+        if socket.send_to(&reply.to_bytes(), &dst).is_ok() {
+            self.ping_replies.insert(src_ip, now);
         }
     }
 }

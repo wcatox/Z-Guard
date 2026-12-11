@@ -39,6 +39,40 @@ WireGuard-совместимый протокол (`gotatun`) поверх об�
 
 ---
 
+## 🧭 Архитектура
+
+```mermaid
+flowchart LR
+  subgraph CL["Клиенты"]
+    W["Windows · Z-Guard.exe + WinDivert"]
+    A["Android / TV · Probe + AutoHostList"]
+    R["OpenWrt / Keenetic · NFQUEUE"]
+    L["Linux Desktop · zguard-client"]
+  end
+
+  subgraph TR["Транспорты"]
+    U["UDP wgobfs"]
+    I["ICMP CGNAT"]
+    H["Hybrid"]
+  end
+
+  SRV["zguard-server · gotatun<br/>Web Panel 10.66.66.1:8080"]
+
+  W --> U
+  W --> I
+  A --> U
+  A --> I
+  R --> U
+  L --> I
+  U --> SRV
+  I --> SRV
+  H --> SRV
+```
+
+Клиенты подключаются к серверу через один из трёх транспортов обфускации; сервер на `gotatun` поднимает WireGuard-туннель и внутреннюю веб-панель `http://10.66.66.1:8080`.
+
+---
+
 ## 🔀 Режимы маршрутизации и транспорты
 
 ### Режимы маршрутизации
@@ -78,6 +112,13 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/ins
 - Пароль от веб-панели сохраняется в `/opt/zguard/panel-credentials.txt`.
 - Подключитесь клиентом и откройте веб-панель: **`http://10.66.66.1:8080`**.
 
+> [!CAUTION]
+> **Что делает `install.sh` на VPS и требования к файрволу:**
+> - **Системные изменения:** устанавливает пакеты (`iptables`, `nftables`, `iproute2`, `curl`, `git`, `build-essential`, `pkg-config`, `python3`), записывает `/etc/sysctl.d/99-zguard.conf` (`ip_forward=1`, `icmp_ratelimit=0`, `tcp_bbr`), создаёт каталог `/opt/zguard` (`0700`) и systemd-службу `zguard-server.service`.
+> - **Правила `iptables`:** точечно добавляет в начало `INPUT`/`FORWARD` правила `ACCEPT` для `UDP 51820` (выбранного порта), `ICMP echo-request/reply` и интерфейса `zg0` (без сброса существующих правил провайдера).
+> - **Облачный файрвол VPS:** на **Oracle Cloud, AWS, GCP, Hetzner** и аналогичных площадках обязательно откройте в веб-панели провайдера (Security Lists / Firewall) входящий **UDP 51820** и **ICMP** (Echo Request/Reply), иначе клиенты не смогут подключиться. Если на VPS включён `ufw` или `firewalld`, разрешите эти же порты/ICMP или отключите конфликтующий файрвол.
+> - **Веб-панель `0.0.0.0:8080`:** при выборе внешнего доступа панель работает по **нешифрованному HTTP** — пароль и cookie передаются открытым текстом. Для повседневной работы оставляйте доступ только внутри туннеля (`10.66.66.1:8080`).
+
 > [!TIP]
 > Нужен бесплатный VPS? Подробная пошаговая инструкция по развёртыванию на **Oracle Cloud Always Free** (лимиты, настройка Security Lists и `nftables`/`iptables`) находится в [`docs/oracle-cloud.md`](docs/oracle-cloud.md) и на [сайте документации](https://wcatox.github.io/Z-Guard/oracle-cloud/).
 
@@ -110,6 +151,9 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/ins
 3. Вставьте ссылку **`zguard://...`** (или отсканируйте QR-код из веб-панели).
 4. Нажмите кнопку подключения и подтвердите системный запрос на создание VPN (`VpnService`).
 5. При необходимости выберите режим (**Умная (списки)** с Fake-IP или **Весь трафик**), транспорт (`Из профиля`, `ICMP CGNAT`, `UDP wgobfs`) и фильтр по приложениям.
+
+> [!NOTE]
+> **Android AutoHostList (Probe).** Клиент раздаёт два разных Fake-IP-диапазона, чтобы разделить туннель и прямые подключения: `198.18.0.0/16` — адреса доменов из `vpn-domains.txt` и `autohostlist.txt`, трафик которых идёт **через WireGuard-туннель**; `198.19.0.0/16` — адреса для **прямой пробы (probe)** неизвестных зарубежных доменов: соединение идёт **напрямую мимо туннеля**, а при сбое или DPI-блокировке (таймаут / TCP `RST` после `ClientHello`) домен автоматически добавляется в `autohostlist.txt` и переводится в **WireGuard-туннель**. Благодаря этому маршрутизация настраивается автоматически, без ручного ведения списков.
 
 ---
 
@@ -146,6 +190,9 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/ins
    ```
 3. Откройте веб-интерфейс роутера **LuCI → VPN → Z-Guard**, вставьте ссылку `zguard://...`, выберите режим (`Split` / `Full`), включите **Masquerade LAN clients** и нажмите **Save & Apply**.
 
+> [!NOTE]
+> **fw3 / fw4 и Keenetic (Entware).** Пакеты одинаково работают с классическим **fw3** (iptables) и современным **fw4** (nftables): интерфейс `zg0`, маршруты и NAT настраиваются через `nftables`, а hotplug-скрипты `zguard` восстанавливают конфигурацию после `fw3`/`fw4 reload` и переподключения WAN. На **Keenetic** с установленным **Entware** тот же статический (`musl`) `zguard-client` запускается как демон Entware (`/opt/etc/init.d`) и использует NFQUEUE-обход DPI поверх транспортов `udp_wgobfs` / `icmp_cgnat` / `hybrid`.
+
 > [!TIP]
 > Сервер и клиент также можно запускать в **Docker** (`docker/Dockerfile.server`, `docker/Dockerfile.client`, `docker/docker-compose.yml`).
 
@@ -163,7 +210,7 @@ Z-Guard/
 ├── docs/                          # Документация MkDocs Material
 │   ├── index.md
 │   └── oracle-cloud.md
-├── rust/                          # Cargo workspace (v0.3.0)
+├── rust/                          # Cargo workspace (v1.0.0)
 │   ├── crates/
 │   │   ├── zguard-proto/          # Протокол, ссылки zguard://, wgobfs, udp2icmp
 │   │   ├── zguard-core/           # Списки доменов, Smart DNS (DoT/DoH/plain), CloudSync
@@ -287,6 +334,32 @@ cd android
 Подключитесь к VPS по SSH, запустите `zguard` и выберите пункт **6) Проверить и установить обновление с GitHub**, либо обновитесь из веб-панели `http://10.66.66.1:8080`. Настройки и клиенты в `/opt/zguard/panel.json` сохраняются.
 
 </details>
+
+---
+
+## 🔐 Проверка подлинности обновлений (SHA-256 + Ed25519)
+
+Каждый релиз сопровождается контрольными суммами и криптографической подписью, которые собирает CI (workflow **Release** → job **finalize-release**):
+
+- **`SHA256SUMS.txt`** — SHA-256 всех артефактов релиза;
+- **`SHA256SUMS.txt.sig`** — подпись `SHA256SUMS.txt` ключом **Ed25519** (закрытый ключ хранится в секрете `ZGUARD_RELEASE_SIGNING_KEY`);
+- **`zguard-release.pub`** — публичный Ed25519-ключ для проверки подписи.
+
+Проверка скачанных файлов:
+
+```bash
+# 1. Целостность по SHA-256
+sha256sum -c SHA256SUMS.txt
+
+# 2. Подлинность подписи Ed25519
+openssl pkeyutl -verify -pubin -inkey zguard-release.pub \
+  -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+Меню `zguard` и веб-панель при самообновлении сверяют хеш загруженного бинарника с `SHA256SUMS.txt` и проверяют подпись `SHA256SUMS.txt.sig`, прежде чем заменить рабочий файл — это защищает от подмены артефакта при обновлении.
+
+> [!TIP]
+> Если подпись недоступна (секрет `ZGUARD_RELEASE_SIGNING_KEY` не задан), выкладывается только `SHA256SUMS.txt`, и обновление проверяется по SHA-256. Все файлы — со страницы [**Releases**](https://github.com/wcatox/Z-Guard/releases/latest).
 
 ---
 

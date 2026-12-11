@@ -1,9 +1,20 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use zguard_core::lists::normalize_domain;
+
 const FLOW_TTL: Duration = Duration::from_secs(300);
 const FLOW_MAX: usize = 8192;
+
+/// Second octet of the WireGuard fake-IP pool (198.18.0.0/16).
+const VPN_OCTET: u32 = 18;
+/// Second octet of the local direct-probe relay pool (198.19.0.0/16).
+const PROBE_OCTET: u32 = 19;
+/// Allocatable host range inside each /16: `.0.10` .. `.255.250`.
+const POOL_START: u32 = 10;
+const POOL_END: u32 = 65_530;
+const POOL_SPAN: u32 = POOL_END - POOL_START + 1;
 
 #[derive(Debug, Clone)]
 pub struct DnsQuestion {
@@ -247,24 +258,44 @@ fn csum_replace4(old_csum: u16, old_ip: Ipv4Addr, new_ip: Ipv4Addr) -> u16 {
     finish_csum(acc)
 }
 
+/// Any address in the `198.18.0.0/15` fake range (VPN + probe pools).
 pub fn is_fake_ip(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
-    a == 198 && (b == 18 || b == 19)
+    a == 198 && (b == VPN_OCTET as u8 || b == PROBE_OCTET as u8)
+}
+
+/// Mapping of a fake-IP to its real destination and originating domain.
+#[derive(Debug, Clone)]
+pub struct ProbeTarget {
+    pub real: Ipv4Addr,
+    pub domain: String,
 }
 
 pub struct FakeIpNat {
-    next_offset: u32,
+    vpn_next: u32,
+    probe_next: u32,
+    /// Both pools feed the outbound rewrite path so promoted entries flow to gotatun.
     fake_to_real: HashMap<Ipv4Addr, Ipv4Addr>,
-    real_to_fake: HashMap<Ipv4Addr, Ipv4Addr>,
+    real_to_vpn: HashMap<Ipv4Addr, Ipv4Addr>,
+    real_to_probe: HashMap<Ipv4Addr, Ipv4Addr>,
+    /// Fake-IPs currently owned by the direct-probe relay (subset of the probe pool).
+    probe_fakes: HashSet<Ipv4Addr>,
+    fake_domain: HashMap<Ipv4Addr, String>,
+    domain_fake: HashMap<String, Ipv4Addr>,
     flows: HashMap<(u8, u16, Ipv4Addr), (Ipv4Addr, Instant)>,
 }
 
 impl FakeIpNat {
     pub fn new() -> Self {
         Self {
-            next_offset: 10,
+            vpn_next: 0,
+            probe_next: 0,
             fake_to_real: HashMap::new(),
-            real_to_fake: HashMap::new(),
+            real_to_vpn: HashMap::new(),
+            real_to_probe: HashMap::new(),
+            probe_fakes: HashSet::new(),
+            fake_domain: HashMap::new(),
+            domain_fake: HashMap::new(),
             flows: HashMap::new(),
         }
     }
@@ -273,28 +304,87 @@ impl FakeIpNat {
         self.fake_to_real.len()
     }
 
-    pub fn alloc_fake(&mut self, real: Ipv4Addr) -> Ipv4Addr {
-        if let Some(&existing) = self.real_to_fake.get(&real) {
-            return existing;
-        }
-        // Pool size 198.18.0.10 .. 198.19.255.250 (~131k slots)
-        const POOL_SPAN: u32 = 130_800;
-        let idx = self.next_offset % POOL_SPAN;
-        self.next_offset = self.next_offset.wrapping_add(1);
+    fn next_slot(counter: &mut u32, octet: u32) -> Ipv4Addr {
+        let idx = POOL_START + (*counter % POOL_SPAN);
+        *counter = counter.wrapping_add(1);
+        Ipv4Addr::from((198u32 << 24) | (octet << 16) | idx)
+    }
 
-        let val = (198u32 << 24) | (18u32 << 16) | (idx + 10);
-        let fake = Ipv4Addr::from(val);
+    fn bind_fake(&mut self, fake: Ipv4Addr, real: Ipv4Addr, domain: &str) {
+        let domain = normalize_domain(domain);
         if let Some(old_real) = self.fake_to_real.insert(fake, real) {
-            if self.real_to_fake.get(&old_real) == Some(&fake) {
-                self.real_to_fake.remove(&old_real);
+            if self.real_to_probe.get(&old_real) == Some(&fake) {
+                self.real_to_probe.remove(&old_real);
             }
         }
-        self.real_to_fake.insert(real, fake);
+        if !domain.is_empty() {
+            self.fake_domain.insert(fake, domain.clone());
+            self.domain_fake.insert(domain, fake);
+        }
+    }
+
+    /// Allocate a WireGuard fake-IP (`198.18.x.x`) for `real`/`domain`.
+    pub fn alloc_vpn_fake(&mut self, real: Ipv4Addr, domain: &str) -> Ipv4Addr {
+        if let Some(&existing) = self.real_to_vpn.get(&real) {
+            self.probe_fakes.remove(&existing);
+            return existing;
+        }
+        let fake = Self::next_slot(&mut self.vpn_next, VPN_OCTET);
+        self.bind_fake(fake, real, domain);
+        self.probe_fakes.remove(&fake);
+        self.real_to_vpn.insert(real, fake);
         fake
     }
 
+    /// Allocate a direct-probe relay fake-IP (`198.19.x.x`) for `real`/`domain`.
+    /// Returns `None` once the active probe pool reaches 512 entries so callers fall back to real IPs.
+    pub fn alloc_probe_fake(&mut self, real: Ipv4Addr, domain: &str) -> Option<Ipv4Addr> {
+        if let Some(&existing) = self.real_to_probe.get(&real) {
+            self.probe_fakes.insert(existing);
+            return Some(existing);
+        }
+        if self.probe_fakes.len() >= 512 {
+            return None;
+        }
+        let fake = Self::next_slot(&mut self.probe_next, PROBE_OCTET);
+        self.bind_fake(fake, real, domain);
+        self.real_to_probe.insert(real, fake);
+        self.probe_fakes.insert(fake);
+        Some(fake)
+    }
+
+    /// True while `ip` is a still-active probe fake (route it to the relay).
+    pub fn is_active_probe(&self, ip: Ipv4Addr) -> bool {
+        self.probe_fakes.contains(&ip)
+    }
+
+    /// Resolve the relay target for an active probe fake-IP.
+    pub fn probe_target(&self, ip: Ipv4Addr) -> Option<ProbeTarget> {
+        if !self.probe_fakes.contains(&ip) {
+            return None;
+        }
+        let real = *self.fake_to_real.get(&ip)?;
+        let domain = self.fake_domain.get(&ip).cloned().unwrap_or_default();
+        Some(ProbeTarget { real, domain })
+    }
+
+    /// Move a domain's probe fake-IP onto the WireGuard path so any already-resolved
+    /// `198.19.x.x` connection (and retries) is NAT'd straight to gotatun.
+    /// Returns the promoted real IP if a probe entry existed.
+    pub fn promote_to_vpn(&mut self, domain: &str) -> Option<Ipv4Addr> {
+        let domain = normalize_domain(domain);
+        let &fake = self.domain_fake.get(&domain)?;
+        if !self.probe_fakes.remove(&fake) {
+            return None;
+        }
+        let real = *self.fake_to_real.get(&fake)?;
+        self.real_to_probe.retain(|_, v| *v != fake);
+        self.real_to_vpn.insert(real, fake);
+        Some(real)
+    }
+
     /// Rewrites destination Fake-IP -> real IP before sending packet to gotatun.
-    /// Returns false if destination is an unmapped Fake-IP (packet should be dropped).
+    /// Returns false if destination is an unmapped/active-probe Fake-IP (packet dropped).
     pub fn rewrite_outbound(&mut self, pkt: &mut [u8]) -> bool {
         if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
             return true;
@@ -306,6 +396,10 @@ impl FakeIpNat {
         let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
         if !is_fake_ip(dst) {
             return true;
+        }
+        // Live probe fakes belong to the relay, never to gotatun.
+        if self.probe_fakes.contains(&dst) {
+            return false;
         }
         let Some(&real) = self.fake_to_real.get(&dst) else {
             return false;

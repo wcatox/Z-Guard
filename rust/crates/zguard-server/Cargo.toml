@@ -12,8 +12,10 @@ path = "src/main.rs"
 [dependencies]
 aes-gcm.workspace = true
 anyhow.workspace = true
+argon2 = "0.5"
 axum.workspace = true
 base64.workspace = true
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 gotatun.workspace = true
 hex.workspace = true
 hmac.workspace = true

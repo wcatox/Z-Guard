@@ -70,14 +70,15 @@ fn main() -> Result<()> {
     }
 
     if let Some(pass) = cli.reset_pass {
-        if pass.len() < 6 {
-            bail!("password must be at least 6 characters");
+        if pass.len() < 10 {
+            bail!("password must be at least 10 characters");
         }
         store.write(|cfg| {
             cfg.admin_pass_hash = hash_pass(&pass);
+            store.rotate_session_and_clean_creds(cfg);
             Ok(())
         })?;
-        println!("Admin password updated.");
+        println!("Admin password updated. Session rotated and panel-credentials.txt removed.");
         return Ok(());
     }
 
@@ -125,6 +126,13 @@ async fn run_server(cli: Cli, store: Arc<Store>) -> Result<()> {
         .with_context(|| format!("bind panel {}", addr))?;
     logs.log(format!("[PANEL] веб-панель доступна на http://{addr}"));
     println!("Z-Guard Server v{CURRENT_VERSION} listening on http://{addr}");
+    if addr.ip().is_unspecified() {
+        let warn = "panel is bound to ALL interfaces (0.0.0.0/::) over plain HTTP with NO TLS; \
+                    login credentials and session cookies travel in clear text. Bind to loopback or \
+                    the VPN address, or terminate TLS in front of it.";
+        eprintln!("WARNING: {warn}");
+        logs.log(format!("[PANEL] WARNING: {warn}"));
+    }
 
     let app = build_router(AppState {
         store,
@@ -132,9 +140,12 @@ async fn run_server(cli: Cli, store: Arc<Store>) -> Result<()> {
         logs,
     });
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     if let Ok(wg_owned) = Arc::try_unwrap(wg) {
         wg_owned.stop().await;

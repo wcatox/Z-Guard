@@ -133,6 +133,22 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
 </head>
 <body>
 
+<div id="insecureBanner" class="hidden" style="position:fixed;top:0;left:0;right:0;z-index:9999;background:var(--warn,#D99B26);color:#1a1a1a;padding:10px 16px;text-align:center;font-weight:600;font-size:14px">
+  Панель открыта по незащищённому HTTP с внешнего адреса: логин и сессия передаются в открытом виде. Используйте HTTPS или доступ с доверенного адреса.
+</div>
+<script>
+(function () {
+  try {
+    var h = location.hostname;
+    var trusted = h === "10.66.66.1" || h === "127.0.0.1" || h === "localhost";
+    if (location.protocol === "http:" && !trusted) {
+      var b = document.getElementById("insecureBanner");
+      if (b) b.classList.remove("hidden");
+    }
+  } catch (e) {}
+})();
+</script>
+
 <div id="loginView" class="login-wrap hidden">
   <div class="login-card">
     <div class="login-brand">
@@ -156,7 +172,7 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
         <span class="logo-slot" data-size="24"></span>
         <span>Z-Guard</span>
       </div>
-      <span id="srvVer" class="brand-tag">v0.2.0</span>
+      <span id="srvVer" class="brand-tag">v1.0.0</span>
     </div>
     <div class="nav-lbl">Управление узлом</div>
     <nav class="nav">
@@ -296,7 +312,7 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
           <div class="card">
             <div class="card-hd">
               <div>
-                <div class="card-title">Обновление с GitHub (<span class="mono">wcatox/z-guard</span>)</div>
+                <div class="card-title">Обновление с GitHub (<span class="mono">wcatox/Z-Guard</span>)</div>
                 <div class="card-sub" id="updStatus">Нажмите «Проверить» для сверки с GitHub</div>
               </div>
               <div class="row">
@@ -310,7 +326,7 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
               <div><div class="card-title">Смена пароля панели</div></div>
             </div>
             <div class="row">
-              <input id="newPass" class="inp" type="password" style="flex:1" placeholder="Новый пароль (мин. 6 символов)">
+              <input id="newPass" class="inp" type="password" style="flex:1" placeholder="Новый пароль (мин. 10 символов)">
               <button class="btn primary" onclick="changePass()">Сменить</button>
             </div>
           </div>
@@ -444,7 +460,7 @@ function trLabel(t){
 
 async function refreshStatus(){
   state = await api('/api/status');
-  document.getElementById('srvVer').textContent = 'v' + (state.version || '0.2.0');
+  document.getElementById('srvVer').textContent = 'v' + (state.version || '1.0.0');
   document.getElementById('kTransportName').textContent = trLabel(state.server.transport);
   document.getElementById('kEndpoint').textContent = `${state.server.public_ip || '—'}:${state.server.port} · WAN ${state.server.wan_iface}`;
   document.getElementById('kOnline').textContent = state.online_count;

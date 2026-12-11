@@ -7,15 +7,53 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach binaries to (e.g. v0.2.0)"
+        description: "Release tag to attach binaries to (e.g. v1.0.0)"
         required: true
-        default: "v0.2.0"
+        default: "v1.0.0"
 
 permissions:
   contents: write
 
 jobs:
+  verify:
+    name: Verify (fmt / clippy / test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Resolve tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: cargo fmt --check
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace
+
   build-server:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +81,8 @@ jobs:
 
       - name: Build zguard-server (${{ matrix.arch }})
         working-directory: rust
+        env:
+          ZGUARD_RELEASE_PUBKEY_HEX: ${{ secrets.ZGUARD_RELEASE_PUBKEY_HEX }}
         run: cargo build --release -p zguard-server
 
       - name: Upload zguard-server to Release
@@ -57,6 +97,7 @@ jobs:
           gh release upload "$TAG" "$FILE" --clobber
 
   build-linux-client:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -100,6 +141,7 @@ jobs:
           gh release upload "$TAG" "$BIN" out-deb/*.deb --clobber
 
   build-openwrt:
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - name: Resolve tag
@@ -189,3 +231,176 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
           FILES=$(ls out-openwrt/*.ipk out-openwrt/*.apk 2>/dev/null || true)
           [ -n "$FILES" ] && gh release upload "$TAG" $FILES --clobber
+
+  build-windows:
+    name: Build Windows client
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Resolve tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Z-Guard.exe
+        working-directory: rust
+        run: cargo build --release -p zguard-desktop
+
+      - name: Package Z-Guard-windows-x64.zip
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = $tag -replace '^v', ''
+          $stage = "stage-windows"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          # Only the app binary + required drivers; never personal configs.
+          Copy-Item "rust/target/release/Z-Guard.exe" $stage
+          Copy-Item "rust/assets/windivert/WinDivert.dll" $stage
+          Copy-Item "rust/assets/windivert/WinDivert64.sys" $stage
+          Copy-Item "rust/assets/wintun/wintun.dll" $stage
+          $zip = "Z-Guard-$ver-windows-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+
+      - name: Upload Windows archive to Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${TAG#v}"
+          ZIP="Z-Guard-${VER}-windows-x64.zip"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
+          gh release upload "$TAG" "$ZIP" --clobber
+
+  build-android:
+    name: Build Android APK
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build JNI libs (cargo ndk)
+        working-directory: android/rust-jni
+        run: |
+          export NDK_HOME="${NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}}"
+          cargo ndk \
+            -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            -o ../app/src/main/jniLibs \
+            build --release
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Decode signing keystore (when secrets present)
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PROPS != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PROPS: ${{ secrets.ANDROID_KEYSTORE_PROPS }}
+        run: |
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/zguard-release.jks
+          printf '%s\n' "$ANDROID_KEYSTORE_PROPS" > android/keystore.properties
+
+      - name: Assemble release APK
+        working-directory: android
+        run: gradle assembleRelease --no-daemon
+
+      - name: Upload Android APK to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${TAG#v}"
+          APK="$(ls android/app/build/outputs/apk/release/*.apk 2>/dev/null | head -n1)"
+          [ -n "$APK" ] || { echo "no APK produced" >&2; exit 1; }
+          OUT="Z-Guard-${VER}-android.apk"
+          cp "$APK" "$OUT"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
+          gh release upload "$TAG" "$OUT" --clobber
+
+  finalize-release:
+    name: Finalize release (checksums + signature)
+    needs: [verify, build-server, build-linux-client, build-openwrt, build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download all release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p assets
+          gh release download "$TAG" -D assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          ( cd assets && sha256sum -- * > ../SHA256SUMS.txt )
+          cat SHA256SUMS.txt
+
+      - name: Sign SHA256SUMS.txt (Ed25519)
+        if: ${{ secrets.ZGUARD_RELEASE_SIGNING_KEY != '' }}
+        env:
+          ZGUARD_RELEASE_SIGNING_KEY: ${{ secrets.ZGUARD_RELEASE_SIGNING_KEY }}
+        run: |
+          if printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | grep -q -- "-----BEGIN"; then
+            printf '%s\n' "$ZGUARD_RELEASE_SIGNING_KEY" > signing-key.pem
+          else
+            printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | base64 -d > signing-key.pem
+          fi
+          openssl pkey -in signing-key.pem -pubout -out zguard-release.pub
+          openssl pkeyutl -sign -inkey signing-key.pem -rawin \
+            -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+          rm -f signing-key.pem
+
+      - name: Upload SHA256SUMS + signature to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG"
+          FILES="SHA256SUMS.txt"
+          [ -f zguard-release.pub ] && FILES="$FILES zguard-release.pub"
+          [ -f SHA256SUMS.txt.sig ] && FILES="$FILES SHA256SUMS.txt.sig"
+          gh release upload "$TAG" $FILES --clobber

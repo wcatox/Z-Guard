@@ -9,6 +9,9 @@ use std::sync::Arc;
 
 use zguard_core::{DnsIpCache, ListStore, LogBuffer, RouteSink};
 
+/// NFQUEUE number shared by the firewall rule and the userspace handler.
+pub const DPI_QUEUE_NUM: u16 = 200;
+
 #[derive(Clone)]
 pub struct LinuxDpiConfig {
     pub queue_num: u16,
@@ -35,7 +38,7 @@ mod imp {
 
     use anyhow::{bail, Context, Result};
     use zguard_core::is_unsafe_ip;
-    use zguard_core::lists::{is_cis_tld, normalize_domain};
+    use zguard_core::lists::normalize_domain;
     use zguard_dpi::assets::{DISCORD_DISCOVERY, QUIC_INITIAL, STUN, TLS_CLIENT_HELLO};
     use zguard_dpi::checksum::fix_ipv4_checksums;
     use zguard_dpi::strategy::{
@@ -161,12 +164,11 @@ mod imp {
         }
 
         fn is_eligible(&self, domain: &str) -> bool {
-            let d = normalize_domain(domain);
-            if !self.cfg.enabled || d.is_empty() || is_cis_tld(&d) {
+            if !self.cfg.enabled {
                 return false;
             }
-            let snap = self.lists.snapshot();
-            !snap.direct.matches(&d) && !snap.vpn.matches(&d) && !snap.auto.matches(&d)
+            let d = normalize_domain(domain);
+            zguard_core::lists::is_auto_eligible(&d, &self.lists.snapshot(), None)
         }
 
         fn on_syn(&mut self, key: FlowKey, seq: u32) {
@@ -244,6 +246,12 @@ mod imp {
         fn record_failure(&mut self, domain: &str, ip: Ipv4Addr, reason: &str) {
             let now = Instant::now();
             let window = Duration::from_secs(self.cfg.fail_time_secs.max(10));
+            self.pending
+                .retain(|_, flow| flow.started.elapsed() <= window);
+            self.failures.retain(|_, list| {
+                list.retain(|t| t.elapsed() <= window);
+                !list.is_empty()
+            });
             let entries = self.failures.entry(domain.to_string()).or_default();
             entries.retain(|t| now.duration_since(*t) <= window);
             entries.push(now);
@@ -252,9 +260,8 @@ mod imp {
                 self.failures.remove(domain);
                 if let Ok(added) = self.lists.append_auto(domain) {
                     if added {
-                        self.logs.log(format!(
-                            "[DPI-AUTO] + {domain} ({ip}, {reason})"
-                        ));
+                        self.logs
+                            .log(format!("[DPI-AUTO] + {domain} ({ip}, {reason})"));
                     }
                 }
                 if let Some(ref routes) = self.routes {
@@ -269,6 +276,8 @@ mod imp {
     pub struct LinuxDpiGuard {
         stop: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
+        queue_num: u16,
+        ifname: String,
     }
 
     impl Drop for LinuxDpiGuard {
@@ -277,16 +286,18 @@ mod imp {
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
-            teardown_dpi_nft();
+            teardown_dpi_queue(self.queue_num, &self.ifname);
         }
     }
 
     pub fn start(cfg: LinuxDpiConfig) -> Result<LinuxDpiGuard> {
         let strategy = load_strategy(&cfg.lists_dir);
-        setup_dpi_nft(cfg.queue_num, &cfg.ifname)?;
+        setup_dpi_queue(cfg.queue_num, &cfg.ifname)?;
         let nl_fd = open_nfqueue_socket(cfg.queue_num)?;
         let raw_fd = open_raw_send_socket()?;
 
+        let queue_num = cfg.queue_num;
+        let ifname = cfg.ifname.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let handle = std::thread::Builder::new()
@@ -299,6 +310,8 @@ mod imp {
         Ok(LinuxDpiGuard {
             stop,
             handle: Some(handle),
+            queue_num,
+            ifname,
         })
     }
 
@@ -310,6 +323,109 @@ mod imp {
             }
         }
         DpiStrategy::parse(DEFAULT_DPI_CONFIG_LUA).expect("valid default dpi-config.lua")
+    }
+
+    /// Install the NFQUEUE capture rule using whichever firewall backend the
+    /// host provides (`nft`, else a clean `iptables` fallback).
+    pub fn setup_dpi_queue(queue_num: u16, ifname: &str) -> Result<()> {
+        match crate::routes::firewall_backend() {
+            crate::routes::FirewallBackend::Nft => setup_dpi_nft(queue_num, ifname),
+            crate::routes::FirewallBackend::Iptables => setup_dpi_iptables(queue_num, ifname),
+        }
+    }
+
+    const DPI_TCP_DPORTS: &str = "443,2053,2083,2087,2096,8443";
+    const DPI_UDP_DPORTS: &str = "443,19294:19344,50000:65535";
+
+    /// One `-t mangle POSTROUTING` rule (add or delete), mirroring the `nft`
+    /// rules: skip the tunnel/loopback egress, skip re-injected (marked)
+    /// packets, match the DPI port sets, queue only young flows.
+    fn iptables_dpi_rule(
+        verb: &str,
+        proto: &str,
+        dports: &str,
+        queue_num: u16,
+        ifname: &str,
+        connbytes: bool,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "-t".into(),
+            "mangle".into(),
+            verb.into(),
+            "POSTROUTING".into(),
+            "!".into(),
+            "-o".into(),
+            ifname.into(),
+            "!".into(),
+            "-o".into(),
+            "lo".into(),
+            "-m".into(),
+            "mark".into(),
+            "!".into(),
+            "--mark".into(),
+            format!("0x{INJECT_MARK:x}/0x{INJECT_MARK:x}"),
+            "-p".into(),
+            proto.into(),
+            "-m".into(),
+            "multiport".into(),
+            "--dports".into(),
+            dports.into(),
+        ];
+        if connbytes {
+            args.extend([
+                "-m".into(),
+                "connbytes".into(),
+                "--connbytes".into(),
+                "0:16384".into(),
+                "--connbytes-mode".into(),
+                "bytes".into(),
+                "--connbytes-dir".into(),
+                "original".into(),
+            ]);
+        }
+        args.extend([
+            "-j".into(),
+            "NFQUEUE".into(),
+            "--queue-num".into(),
+            queue_num.to_string(),
+            "--queue-bypass".into(),
+        ]);
+        args
+    }
+
+    fn run_iptables(args: &[String]) -> Result<()> {
+        let out = Command::new("iptables")
+            .args(args)
+            .output()
+            .context("spawn iptables")?;
+        if !out.status.success() {
+            bail!(
+                "iptables {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn setup_dpi_iptables(queue_num: u16, ifname: &str) -> Result<()> {
+        teardown_dpi_iptables(queue_num, ifname);
+        for (proto, dports) in [("tcp", DPI_TCP_DPORTS), ("udp", DPI_UDP_DPORTS)] {
+            // Prefer a connbytes-limited rule (mirrors `ct bytes < 16384`);
+            // fall back to an unrestricted one when xt_connbytes is absent.
+            let with_cb = iptables_dpi_rule("-A", proto, dports, queue_num, ifname, true);
+            if run_iptables(&with_cb).is_ok() {
+                continue;
+            }
+            let plain = iptables_dpi_rule("-A", proto, dports, queue_num, ifname, false);
+            if let Err(error) = run_iptables(&plain) {
+                teardown_dpi_iptables(queue_num, ifname);
+                return Err(error).with_context(|| format!(
+                    "iptables NFQUEUE DPI unavailable for {proto} (kernel xt_NFQUEUE/xt_multiport or the iptables package missing?)"
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn setup_dpi_nft(queue_num: u16, ifname: &str) -> Result<()> {
@@ -347,10 +463,29 @@ mod imp {
             .output();
     }
 
+    /// Remove the capture rule for both backends; each silently no-ops when the
+    /// backend is not the one that installed it.
+    pub fn teardown_dpi_queue(queue_num: u16, ifname: &str) {
+        teardown_dpi_nft();
+        teardown_dpi_iptables(queue_num, ifname);
+    }
+
+    fn teardown_dpi_iptables(queue_num: u16, ifname: &str) {
+        for (proto, dports) in [("tcp", DPI_TCP_DPORTS), ("udp", DPI_UDP_DPORTS)] {
+            // The rule may have been installed with or without the optional
+            // connbytes match, so try deleting both exact specs.
+            for connbytes in [true, false] {
+                let args = iptables_dpi_rule("-D", proto, dports, queue_num, ifname, connbytes);
+                let _ = run_iptables(&args);
+            }
+        }
+    }
+
     fn open_nfqueue_socket(queue_num: u16) -> Result<OwnedFd> {
         let raw = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, NETLINK_NETFILTER) };
         if raw < 0 {
-            return Err(io::Error::last_os_error()).context("socket(AF_NETLINK, NETLINK_NETFILTER)");
+            return Err(io::Error::last_os_error())
+                .context("socket(AF_NETLINK, NETLINK_NETFILTER)");
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
@@ -385,8 +520,7 @@ mod imp {
         send_nfq_config(fd.as_raw_fd(), queue_num, NFQNL_CFG_CMD_UNBIND, None).ok();
         send_nfq_config(fd.as_raw_fd(), queue_num, NFQNL_CFG_CMD_BIND, None)
             .context("NFQNL_CFG_CMD_BIND")?;
-        send_nfq_config(fd.as_raw_fd(), queue_num, 0, Some(4096))
-            .context("NFQNL_COPY_PACKET")?;
+        send_nfq_config(fd.as_raw_fd(), queue_num, 0, Some(4096)).context("NFQNL_COPY_PACKET")?;
 
         Ok(fd)
     }
@@ -394,7 +528,8 @@ mod imp {
     fn open_raw_send_socket() -> Result<OwnedFd> {
         let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_RAW) };
         if raw < 0 {
-            return Err(io::Error::last_os_error()).context("socket(AF_INET, SOCK_RAW, IPPROTO_RAW)");
+            return Err(io::Error::last_os_error())
+                .context("socket(AF_INET, SOCK_RAW, IPPROTO_RAW)");
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
@@ -463,7 +598,11 @@ mod imp {
             res_id: queue_num.to_be(),
         };
         unsafe {
-            std::ptr::copy_nonoverlapping(as_bytes(&nl).as_ptr(), buf.as_mut_ptr(), size_of::<NlMsgHdr>());
+            std::ptr::copy_nonoverlapping(
+                as_bytes(&nl).as_ptr(),
+                buf.as_mut_ptr(),
+                size_of::<NlMsgHdr>(),
+            );
             std::ptr::copy_nonoverlapping(
                 as_bytes(&gen).as_ptr(),
                 buf.as_mut_ptr().add(size_of::<NlMsgHdr>()),
@@ -502,7 +641,11 @@ mod imp {
             res_id: queue_num.to_be(),
         };
         unsafe {
-            std::ptr::copy_nonoverlapping(as_bytes(&nl).as_ptr(), buf.as_mut_ptr(), size_of::<NlMsgHdr>());
+            std::ptr::copy_nonoverlapping(
+                as_bytes(&nl).as_ptr(),
+                buf.as_mut_ptr(),
+                size_of::<NlMsgHdr>(),
+            );
             std::ptr::copy_nonoverlapping(
                 as_bytes(&gen).as_ptr(),
                 buf.as_mut_ptr().add(size_of::<NlMsgHdr>()),
@@ -530,17 +673,24 @@ mod imp {
             let mut offset = 0usize;
             let total = n as usize;
             while offset + size_of::<NlMsgHdr>() <= total {
-                let nl = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const NlMsgHdr) };
+                let nl = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const NlMsgHdr)
+                };
                 let msg_len = nl.nlmsg_len as usize;
                 if msg_len < size_of::<NlMsgHdr>() || offset + msg_len > total {
                     break;
                 }
                 let subsys = (nl.nlmsg_type >> 8) as u16;
                 let msg_type = (nl.nlmsg_type & 0xff) as u8;
-                if nl.nlmsg_type != NLMSG_ERROR && subsys == NFNL_SUBSYS_QUEUE && msg_type == NFQNL_MSG_PACKET {
+                if nl.nlmsg_type != NLMSG_ERROR
+                    && subsys == NFNL_SUBSYS_QUEUE
+                    && msg_type == NFQNL_MSG_PACKET
+                {
                     let attr_start = offset + size_of::<NlMsgHdr>() + size_of::<NfGenMsg>();
                     if attr_start <= offset + msg_len {
-                        if let Some((pkt_id, payload)) = parse_packet_attrs(&buf[attr_start..offset + msg_len]) {
+                        if let Some((pkt_id, payload)) =
+                            parse_packet_attrs(&buf[attr_start..offset + msg_len])
+                        {
                             let verdict = handle_packet(
                                 raw_fd.as_raw_fd(),
                                 payload,
@@ -704,7 +854,12 @@ mod imp {
                 if let Some(ttl) = rule.fake_ttl {
                     fake[8] = ttl;
                 }
-                let orig_seq = u32::from_be_bytes([fake[ihl + 4], fake[ihl + 5], fake[ihl + 6], fake[ihl + 7]]);
+                let orig_seq = u32::from_be_bytes([
+                    fake[ihl + 4],
+                    fake[ihl + 5],
+                    fake[ihl + 6],
+                    fake[ihl + 7],
+                ]);
                 let fake_seq = orig_seq.wrapping_add_signed(rule.fake_seq_offset);
                 fake[ihl + 4..ihl + 8].copy_from_slice(&fake_seq.to_be_bytes());
                 fix_ipv4_checksums(&mut fake);
@@ -745,7 +900,13 @@ mod imp {
         true
     }
 
-    fn build_tcp_segment(pkt: &[u8], ihl: usize, data_off: usize, seq_add: u32, data: &[u8]) -> Vec<u8> {
+    fn build_tcp_segment(
+        pkt: &[u8],
+        ihl: usize,
+        data_off: usize,
+        seq_add: u32,
+        data: &[u8],
+    ) -> Vec<u8> {
         let hdr_len = ihl + data_off;
         let mut seg = Vec::with_capacity(hdr_len + data.len());
         seg.extend_from_slice(&pkt[..hdr_len]);
@@ -807,10 +968,15 @@ mod imp {
 
     fn udp_payload_matches(kind: UdpFakeKind, payload: &[u8]) -> bool {
         match kind {
-            UdpFakeKind::QuicInitial => !payload.is_empty() && (payload[0] & 0x80) != 0 && payload.len() >= 1200,
+            UdpFakeKind::QuicInitial => {
+                !payload.is_empty() && (payload[0] & 0x80) != 0 && payload.len() >= 1200
+            }
             UdpFakeKind::DiscordStun => {
-                (payload.len() >= 70 && payload[0] == 0x00 && payload[1] == 0x01)
-                    || (payload.len() >= 20 && payload[0] == 0x00 && payload[1] == 0x01)
+                payload.len() >= 20
+                    && payload.len() <= 256
+                    && payload[0] == 0x00
+                    && payload[1] == 0x01
+                    && payload[4..8] == [0x21, 0x12, 0xa4, 0x42]
             }
         }
     }
@@ -838,4 +1004,4 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::{start, teardown_dpi_nft, LinuxDpiGuard};
+pub use imp::{start, teardown_dpi_queue, LinuxDpiGuard};

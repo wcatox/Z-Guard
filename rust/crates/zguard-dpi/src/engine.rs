@@ -19,7 +19,7 @@ use windivert_sys::{
 };
 use windows::Win32::Foundation::HANDLE;
 
-use zguard_core::lists::{is_cis_tld, normalize_domain, ListStore};
+use zguard_core::lists::{normalize_domain, ListStore};
 use zguard_core::{is_unsafe_ip, DnsIpCache, LogBuffer, RouteSink};
 
 use crate::assets;
@@ -243,12 +243,11 @@ impl AutoLearn {
     }
 
     fn is_eligible(&self, domain: &str) -> bool {
-        let domain = learn_domain_name(domain);
-        if !self.cfg.enabled || domain.is_empty() || is_cis_tld(&domain) {
+        if !self.cfg.enabled {
             return false;
         }
-        let snap = self.lists.snapshot();
-        !snap.direct.matches(&domain) && !snap.vpn.matches(&domain) && !snap.auto.matches(&domain)
+        let domain = learn_domain_name(domain);
+        zguard_core::lists::is_auto_eligible(&domain, &self.lists.snapshot(), None)
     }
 
     fn resolve_target(&self, remote_ip: Ipv4Addr) -> Option<FlowTarget> {
@@ -531,6 +530,16 @@ impl AutoLearn {
     }
 
     fn record_target_failure(&self, target: FlowTarget, key: FlowKey, reason: &str) {
+        let window = Duration::from_secs(self.cfg.fail_time_secs.max(10));
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending
+                .retain(|_, flow| flow.started.elapsed() <= window);
+            st.failures.retain(|_, list| {
+                list.retain(|t| t.elapsed() <= window);
+                !list.is_empty()
+            });
+        }
         match target {
             FlowTarget::Domain(domain) => self.record_failure(&domain, key.remote_ip, reason),
             FlowTarget::RawIp => self.record_raw_ip(key, reason),

@@ -78,10 +78,12 @@ mod imp {
         std::mem::forget(file);
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
-        run("ip", &["link", "set", "dev", ifname, "mtu", &mtu.to_string()])
-            .context("set TUN mtu")?;
-        run("ip", &["addr", "replace", address, "dev", ifname])
-            .context("set TUN address")?;
+        run(
+            "ip",
+            &["link", "set", "dev", ifname, "mtu", &mtu.to_string()],
+        )
+        .context("set TUN mtu")?;
+        run("ip", &["addr", "replace", address, "dev", ifname]).context("set TUN address")?;
         run("ip", &["link", "set", "dev", ifname, "up"]).context("bring TUN up")?;
 
         // SAFETY: `owned` is a freshly opened TUN fd, not registered in any other
@@ -112,8 +114,7 @@ mod imp {
                 match guard.try_io(|inner| {
                     let fd = inner.get_ref().as_raw_fd();
                     // SAFETY: `slice` is valid for `slice.len()` bytes for the call.
-                    let written =
-                        unsafe { libc::write(fd, slice.as_ptr().cast(), slice.len()) };
+                    let written = unsafe { libc::write(fd, slice.as_ptr().cast(), slice.len()) };
                     if written < 0 {
                         Err(io::Error::last_os_error())
                     } else {
@@ -189,9 +190,12 @@ mod imp {
     }
 
     pub fn open_tun(_ifname: &str, _address: &str, mtu: u16) -> Result<(ClientTunTx, ClientTunRx)> {
-        Ok((ClientTunTx, ClientTunRx {
-            mtu: MtuWatcher::new(mtu),
-        }))
+        Ok((
+            ClientTunTx,
+            ClientTunRx {
+                mtu: MtuWatcher::new(mtu),
+            },
+        ))
     }
 
     impl IpSend for ClientTunTx {

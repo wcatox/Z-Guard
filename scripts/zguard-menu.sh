@@ -91,7 +91,7 @@ while true; do
             ;;
         4)
             echo ""
-            read -rsp "Новый пароль (мин. 6 символов): " NP </dev/tty
+            read -rsp "Новый пароль (мин. 10 символов): " NP </dev/tty
             echo ""
             if "$BIN" --data "$DATA" --reset-password "$NP"; then
                 echo -e "${GREEN}Пароль обновлён${NC}"
