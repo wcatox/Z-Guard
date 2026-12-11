@@ -394,7 +394,8 @@ jobs:
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           mkdir -p assets
-          gh release download "$TAG" -D assets
+          gh release download "$TAG" -R "${{ github.repository }}" -D assets
+          rm -f assets/SHA256SUMS.txt assets/SHA256SUMS.txt.sig assets/zguard-release.pub
 
       - name: Generate SHA256SUMS.txt
         run: |
@@ -422,8 +423,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
+          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 || gh release create "$TAG" -R "${{ github.repository }}" --title "Z-Guard $TAG" --notes "Release $TAG" || true
           FILES="SHA256SUMS.txt"
           [ -f zguard-release.pub ] && FILES="$FILES zguard-release.pub"
           [ -f SHA256SUMS.txt.sig ] && FILES="$FILES SHA256SUMS.txt.sig"
-          gh release upload "$TAG" $FILES --clobber
+          gh release upload "$TAG" -R "${{ github.repository }}" $FILES --clobber
