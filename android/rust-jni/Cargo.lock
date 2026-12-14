@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-proto"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "aes-gcm",
  "base64",

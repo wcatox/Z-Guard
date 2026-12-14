@@ -37,14 +37,20 @@ const WG_CMD_SET_DEVICE: u8 = 1;
 
 const WGDEVICE_A_IFNAME: u16 = 2;
 const WGDEVICE_A_PRIVATE_KEY: u16 = 3;
+const WGDEVICE_A_FLAGS: u16 = 4;
 const WGDEVICE_A_LISTEN_PORT: u16 = 5;
 const WGDEVICE_A_FWMARK: u16 = 6;
 const WGDEVICE_A_PEERS: u16 = 7 | NLA_F_NESTED;
 
+const WGDEVICE_F_REPLACE_PEERS: u32 = 1;
+
 const WGPEER_A_PUBLIC_KEY: u16 = 1;
+const WGPEER_A_FLAGS: u16 = 3;
 const WGPEER_A_ENDPOINT: u16 = 4;
 const WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL: u16 = 5;
 const WGPEER_A_ALLOWEDIPS: u16 = 9 | NLA_F_NESTED;
+
+const WGPEER_F_REPLACE_ALLOWEDIPS: u32 = 2;
 
 const WGALLOWEDIP_A_FAMILY: u16 = 1;
 const WGALLOWEDIP_A_IPADDR: u16 = 2;
@@ -232,6 +238,7 @@ fn get_wireguard_family_id(sock: &NlSocket) -> Result<u16> {
         if err < 0 {
             return Err(io::Error::from_raw_os_error(-err)).context("CTRL_CMD_GETFAMILY failed");
         }
+        bail!("unexpected NLMSG_ERROR ACK for CTRL_CMD_GETFAMILY");
     }
 
     let genl_data = &resp[NLMSG_HDRLEN + GENL_HDRLEN..];
@@ -260,12 +267,22 @@ fn build_set_device_msg(
     ifname_bytes.push(0);
     write_nla(&mut buf, WGDEVICE_A_IFNAME, &ifname_bytes);
     write_nla(&mut buf, WGDEVICE_A_PRIVATE_KEY, priv_key);
+    write_nla(
+        &mut buf,
+        WGDEVICE_A_FLAGS,
+        &WGDEVICE_F_REPLACE_PEERS.to_ne_bytes(),
+    );
     write_nla(&mut buf, WGDEVICE_A_LISTEN_PORT, &0u16.to_ne_bytes());
     write_nla(&mut buf, WGDEVICE_A_FWMARK, &0u32.to_ne_bytes());
 
     let peers_start = write_nla_nested_start(&mut buf, WGDEVICE_A_PEERS);
     let peer_start = write_nla_nested_start(&mut buf, 1 | NLA_F_NESTED);
     write_nla(&mut buf, WGPEER_A_PUBLIC_KEY, server_pub);
+    write_nla(
+        &mut buf,
+        WGPEER_A_FLAGS,
+        &WGPEER_F_REPLACE_ALLOWEDIPS.to_ne_bytes(),
+    );
 
     let mut sockaddr_in: libc::sockaddr_in = unsafe { mem::zeroed() };
     sockaddr_in.sin_family = libc::AF_INET as sa_family_t;
@@ -564,7 +581,20 @@ impl KernelWgDevice {
         if self.handshake_seen.load(Ordering::Acquire) {
             return Ok(());
         }
-        let _ = timeout(Duration::from_secs(15), notified).await;
+        if timeout(Duration::from_secs(3), &mut notified)
+            .await
+            .is_err()
+        {
+            if self.handshake_seen.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let retry_notified = self.handshake_rx.notified();
+            tokio::pin!(retry_notified);
+            let _ = udp
+                .send_to(&[0u8; 1], SocketAddr::from((server_ip, 9)))
+                .await;
+            let _ = timeout(Duration::from_secs(12), retry_notified).await;
+        }
         if self.handshake_seen.load(Ordering::Acquire) {
             Ok(())
         } else {

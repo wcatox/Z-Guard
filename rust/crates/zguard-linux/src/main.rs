@@ -79,12 +79,77 @@ mod client {
         dpi: bool,
     }
 
+    const DIAG_LOG_PATH: &str = "/tmp/zguard-last.log";
+
+    fn diag_reset() {
+        let _ = std::fs::write(DIAG_LOG_PATH, "");
+    }
+
+    fn diag_log(msg: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(DIAG_LOG_PATH)
+        {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+
     pub fn main() -> Result<()> {
         let args = Args::parse()?;
-        tokio::runtime::Builder::new_multi_thread()
+        diag_reset();
+        diag_log(&format!(
+            "starting zguard-client (engine={:?}, mode={:?}, transport={:?}, ifname={})",
+            args.engine, args.mode, args.transport, args.ifname
+        ));
+        let res = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?
-            .block_on(run(args))
+            .block_on(run(args));
+        if let Err(ref err) = res {
+            diag_log(&format!("[FATAL] {err:#}"));
+        }
+        res
+    }
+
+    fn install_routes_and_nat(
+        args: &Args,
+        routes: &Arc<LinuxRouteSink>,
+        routing: RoutingMode,
+        peer_ip: Ipv4Addr,
+        server_ip: Ipv4Addr,
+        subnet: Ipv4Addr,
+    ) -> Result<()> {
+        // The VPS has to stay reachable through the physical gateway, otherwise
+        // the tunnel routes would swallow its own datagrams.
+        if let Err(error) = routes::add_bypass_route(peer_ip) {
+            let msg = format!("warning: no VPS bypass route: {error:#}");
+            println!("{msg}");
+            diag_log(&msg);
+        }
+        routes.add(server_ip, 32, "vpn-server");
+        routes.add(subnet, 24, "zguard-subnet");
+        if routing == RoutingMode::Split {
+            if let Ok(app_cfg) =
+                zguard_proto::AppConfig::load(args.lists_dir.join("app-config.json"))
+            {
+                for cidr in &app_cfg.subnets {
+                    if let Some(net) = zguard_core::parse_cidr(cidr) {
+                        if !is_unsafe_ip(peer_ip, net.addr()) {
+                            routes.add(net.addr(), net.prefix_len(), "app-subnet");
+                        }
+                    }
+                }
+            }
+        }
+        if routing == RoutingMode::Full {
+            routes::add_full_routes(&args.ifname).context("full-tunnel routes")?;
+        }
+        if args.router_nat {
+            routes::setup_nat(&args.ifname).context("firewall masquerade")?;
+        }
+        Ok(())
     }
 
     async fn run(args: Args) -> Result<()> {
@@ -115,9 +180,13 @@ mod client {
 
         let client_priv = decode_key(&profile.wg.client_priv)?;
         let server_pub = decode_key(&profile.wg.server_pub)?;
+        let server_pub_key = PublicKey::from(server_pub);
 
+        let mut routes = Arc::new(LinuxRouteSink::new(args.ifname.clone(), logs.clone()));
         let mut engine_label = "userspace";
-        let device = if matches!(args.engine, EngineMode::Auto | EngineMode::Kernel) {
+        let mut kernel_device = None;
+
+        if matches!(args.engine, EngineMode::Auto | EngineMode::Kernel) {
             match KernelWgDevice::start(KernelWgConfig {
                 ifname: &args.ifname,
                 client_ip,
@@ -132,83 +201,76 @@ mod client {
             .await
             {
                 Ok(kdev) => {
-                    engine_label = "kernel";
-                    ActiveDevice::Kernel(kdev)
+                    let setup_res =
+                        install_routes_and_nat(&args, &routes, routing, peer_ip, server_ip, subnet);
+                    let hs_res = match setup_res {
+                        Ok(()) => kdev.wait_handshake(server_ip).await,
+                        Err(e) => Err(e),
+                    };
+                    match hs_res {
+                        Ok(()) => {
+                            engine_label = "kernel";
+                            kernel_device = Some(kdev);
+                        }
+                        Err(err) => {
+                            kdev.stop().await;
+                            cleanup(&args, &routes, routing, peer_ip);
+                            if args.engine == EngineMode::Kernel {
+                                return Err(err);
+                            }
+                            let msg = format!(
+                                "info: kernel wireguard handshake/setup failed ({err:#}), falling back to userspace gotatun"
+                            );
+                            println!("{msg}");
+                            diag_log(&msg);
+                            routes =
+                                Arc::new(LinuxRouteSink::new(args.ifname.clone(), logs.clone()));
+                        }
+                    }
                 }
                 Err(err) => {
                     if args.engine == EngineMode::Kernel {
                         return Err(err);
                     }
-                    println!(
+                    let msg = format!(
                         "info: kernel wireguard unavailable ({err:#}), falling back to userspace gotatun"
                     );
-                    let (tun_tx, tun_rx) =
-                        tun::open_tun(&args.ifname, &format!("{client_ip}/24"), profile.wg.mtu)?;
-                    let udev = build_device(&profile, mode, endpoint, tun_tx, tun_rx).await?;
-                    ActiveDevice::Userspace(udev)
+                    println!("{msg}");
+                    diag_log(&msg);
                 }
             }
+        }
+
+        let device = if let Some(kdev) = kernel_device {
+            ActiveDevice::Kernel(kdev)
         } else {
             let (tun_tx, tun_rx) =
                 tun::open_tun(&args.ifname, &format!("{client_ip}/24"), profile.wg.mtu)?;
             let udev = build_device(&profile, mode, endpoint, tun_tx, tun_rx).await?;
+            if let Err(error) =
+                install_routes_and_nat(&args, &routes, routing, peer_ip, server_ip, subnet)
+            {
+                udev.stop().await;
+                cleanup(&args, &routes, routing, peer_ip);
+                return Err(error);
+            }
+            if let Err(error) = handshake(&udev, &server_pub_key).await {
+                udev.stop().await;
+                cleanup(&args, &routes, routing, peer_ip);
+                return Err(error);
+            }
             ActiveDevice::Userspace(udev)
         };
 
-        let routes = Arc::new(LinuxRouteSink::new(args.ifname.clone(), logs.clone()));
         let dyn_routes: Arc<dyn RouteSink> = routes.clone();
-
-        // The VPS has to stay reachable through the physical gateway, otherwise
-        // the tunnel routes would swallow its own datagrams.
-        if let Err(error) = routes::add_bypass_route(peer_ip) {
-            println!("warning: no VPS bypass route: {error:#}");
-        }
-        routes.add(server_ip, 32, "vpn-server");
-        routes.add(subnet, 24, "zguard-subnet");
-        if routing == RoutingMode::Split {
-            if let Ok(app_cfg) =
-                zguard_proto::AppConfig::load(args.lists_dir.join("app-config.json"))
-            {
-                for cidr in &app_cfg.subnets {
-                    if let Some(net) = zguard_core::parse_cidr(cidr) {
-                        if !is_unsafe_ip(peer_ip, net.addr()) {
-                            routes.add(net.addr(), net.prefix_len(), "app-subnet");
-                        }
-                    }
-                }
-            }
-        }
-        if routing == RoutingMode::Full {
-            if let Err(error) = routes::add_full_routes(&args.ifname).context("full-tunnel routes")
-            {
-                device.stop().await;
-                cleanup(&args, &routes, routing, peer_ip);
-                return Err(error);
-            }
-        }
-        if args.router_nat {
-            if let Err(error) = routes::setup_nat(&args.ifname).context("firewall masquerade") {
-                device.stop().await;
-                cleanup(&args, &routes, routing, peer_ip);
-                return Err(error);
-            }
-        }
-
-        let server_pub_key = PublicKey::from(server_pub);
-        let handshake_result = match &device {
-            ActiveDevice::Kernel(kdev) => kdev.wait_handshake(server_ip).await,
-            ActiveDevice::Userspace(udev) => handshake(udev, &server_pub_key).await,
-        };
-        if let Err(error) = handshake_result {
-            device.stop().await;
-            cleanup(&args, &routes, routing, peer_ip);
-            return Err(error);
-        }
-        println!(
+        let banner = format!(
             "{}: {client_ip} -> {endpoint} via {mode:?} ({engine_label}), {routing:?} on {}",
             profile.name, args.ifname
         );
+        println!("{banner}");
+        diag_log(&banner);
         println!("handshake ok ({client_ip} -> {server_ip})");
+        diag_log(&format!("handshake ok ({client_ip} -> {server_ip})"));
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut dns_task = None;

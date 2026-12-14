@@ -19,11 +19,11 @@ var callDeviceStatus = rpc.declare({
 	expect: { '': {} }
 });
 
-var callInitRestart = rpc.declare({
-	object: 'init',
-	method: 'restart',
-	params: [ 'name' ],
-	expect: {}
+var callInitAction = rpc.declare({
+	object: 'luci',
+	method: 'setInitAction',
+	params: [ 'name', 'action' ],
+	expect: { result: false }
 });
 
 var ZGUARD_DIR = '/etc/zguard';
@@ -56,7 +56,7 @@ function countEntries(text) {
 	return n;
 }
 
-function renderStatus(status, dev, counts) {
+function renderStatus(status, dev, counts, lastLog) {
 	var running = (status != null && status.running === true),
 	    enabled = (uci.get('zguard', 'main', 'enabled') === '1');
 
@@ -122,9 +122,13 @@ function renderStatus(status, dev, counts) {
 					return;
 				ev.target.blur();
 				ev.target.disabled = true;
-				callInitRestart('zguard').then(function() {
+				callInitAction('zguard', 'restart').then(function() {
 					L.notice(_('Z-Guard'), _('Service restart requested.'));
-					return L.refresh();
+					return new Promise(function(resolve) {
+						window.setTimeout(resolve, 1800);
+					}).then(function() {
+						return L.refresh();
+					});
 				}, function(e) {
 					L.notice(_('Z-Guard'), _('Restart failed: %s').format(e));
 					ev.target.disabled = false;
@@ -133,6 +137,15 @@ function renderStatus(status, dev, counts) {
 		}, _('Restart Z-Guard'))
 	]);
 	wrapper.appendChild(btnRow);
+
+	if (lastLog && lastLog.trim() !== '') {
+		wrapper.appendChild(E('div', { style: 'margin-top: 10px;' }, [
+			E('div', { style: 'font-weight: 600; margin-bottom: 4px;' }, _('Last client log (/tmp/zguard-last.log)')),
+			E('pre', {
+				style: 'max-height: 180px; overflow: auto; font-size: 12px; padding: 8px; border-radius: 4px; border: 1px solid var(--border-color-medium, #444);'
+			}, lastLog.trim())
+		]));
+	}
 
 	return wrapper;
 }
@@ -148,7 +161,8 @@ return view.extend({
 				L.resolveDefault(fs.read(ZGUARD_DIR + '/direct-dpi.txt'), ''),
 				L.resolveDefault(fs.read(ZGUARD_DIR + '/autohostlist.txt'), ''),
 				L.resolveDefault(fs.read(ZGUARD_DIR + '/smart-dns-domains.txt'), ''),
-				L.resolveDefault(fs.read(ZGUARD_DIR + '/dpi-config.lua'), '')
+				L.resolveDefault(fs.read(ZGUARD_DIR + '/dpi-config.lua'), ''),
+				L.resolveDefault(fs.read('/tmp/zguard-last.log'), '')
 			]);
 		});
 	},
@@ -160,12 +174,13 @@ return view.extend({
 		    directDpiDomains = data[3] || '',
 		    autoDomains = data[4] || '',
 		    smartDomains = data[5] || '',
-		    dpiConfig = data[6] || '';
+		    dpiConfig = data[6] || '',
+		    lastLog = data[7] || '';
 
 		var map, section, o;
 
-	map = new form.Map('zguard', _('Z-Guard v1.1.0'),
-		_('Routes selected domains or all traffic through the obfuscated Z-Guard tunnel.'));
+		map = new form.Map('zguard', _('Z-Guard v1.1.1'),
+			_('Routes selected domains or all traffic through the obfuscated Z-Guard tunnel.'));
 
 		section = map.section(form.NamedSection, 'main', 'zguard', _('Tunnel & Routing'));
 		section.addremove = false;
@@ -296,7 +311,7 @@ return view.extend({
 		};
 
 		return Promise.all([
-			renderStatus(status, dev, counts),
+			renderStatus(status, dev, counts, lastLog),
 			map.render()
 		]).then(function(nodes) {
 			return nodes;

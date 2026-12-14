@@ -7,7 +7,7 @@
 #   -b, --bin PATH      prebuilt zguard-client binary, or a directory holding them
 #   -a, --arch ARCH     build only this architecture (default: every known one)
 #   -o, --out DIR       output directory for .ipk files (default: ./out-ipk)
-#   -v, --version VER   package version (default: 1.1.0)
+#   -v, --version VER   package version (default: 1.1.1)
 #   -r, --release NUM   package release suffix (default: 1)
 #   -z, --zguard-only   skip luci-app-zguard
 #   -l, --luci-only     skip the zguard client packages
@@ -21,7 +21,7 @@
 
 set -eu
 
-VERSION=1.1.0
+VERSION=1.1.1
 RELEASE=1
 ARCHS="aarch64_cortex-a53 aarch64_generic arm_cortex-a7_neon-vfpv4 arm_cortex-a9 mipsel_24kc mips_24kc x86_64"
 SECTION=net
@@ -190,9 +190,6 @@ EOF
 
 	cat >"$control/conffiles" <<EOF
 /etc/config/zguard
-/etc/init.d/zguard
-/etc/hotplug.d/iface/95-zguard
-/etc/hotplug.d/firewall/95-zguard
 EOF
 
 	cat >"$control/postinst" <<'EOF'
@@ -204,7 +201,7 @@ chmod 755 /etc/zguard
 
 # Autostart only when the user already enabled the service in UCI.
 /etc/init.d/zguard enable >/dev/null 2>&1 || true
-[ "$(uci -q get zguard.main.enabled)" = "1" ] && /etc/init.d/zguard start >/dev/null 2>&1
+[ "$(uci -q get zguard.main.enabled)" = "1" ] && /etc/init.d/zguard restart >/dev/null 2>&1
 
 exit 0
 EOF

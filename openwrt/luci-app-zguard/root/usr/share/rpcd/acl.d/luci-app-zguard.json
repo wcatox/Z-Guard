@@ -8,14 +8,17 @@
 			"file": {
 				"/etc/zguard/*": [
 					"read"
+				],
+				"/tmp/zguard-last.log": [
+					"read"
 				]
 			},
 			"ubus": {
 				"service": [
 					"list"
 				],
-				"init": [
-					"status"
+				"luci": [
+					"getInitList"
 				],
 				"network.device": [
 					"status"
@@ -40,13 +43,11 @@
 				"service": [
 					"set"
 				],
-				"init": [
-					"start",
-					"stop",
-					"restart",
-					"reload",
-					"enable",
-					"disable"
+				"luci": [
+					"setInitAction"
+				],
+				"rc": [
+					"init"
 				]
 			}
 		}
