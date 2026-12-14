@@ -164,8 +164,8 @@ return view.extend({
 
 		var map, section, o;
 
-		map = new form.Map('zguard', _('Z-Guard v1.0.0'),
-			_('Routes selected domains or all traffic through the obfuscated Z-Guard tunnel.'));
+	map = new form.Map('zguard', _('Z-Guard v1.1.0'),
+		_('Routes selected domains or all traffic through the obfuscated Z-Guard tunnel.'));
 
 		section = map.section(form.NamedSection, 'main', 'zguard', _('Tunnel & Routing'));
 		section.addremove = false;
@@ -193,6 +193,13 @@ return view.extend({
 		o.value('auto', _('Auto (from profile)'));
 		o.value('icmp_cgnat', _('ICMP + wgobfs (CGNAT)'));
 		o.value('udp_wgobfs', _('UDP + wgobfs'));
+
+		o = section.option(form.ListValue, 'engine', _('WireGuard engine'),
+			_('Auto uses kernel kmod-wireguard if available, otherwise falls back to userspace gotatun.'));
+		o.value('auto', _('Auto (kernel kmod-wireguard if available)'));
+		o.value('kernel', _('Kernel (kmod-wireguard)'));
+		o.value('userspace', _('Userspace (gotatun)'));
+		o.default = 'auto';
 
 		o = section.option(form.Flag, 'router_nat', _('Masquerade & Forward LAN'),
 			_('Allow LAN clients to route through the tunnel (nftables/iptables forward + masquerade + MSS clamp).'));

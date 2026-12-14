@@ -839,8 +839,8 @@ fn start_inner(
     let tx_bytes = Arc::new(AtomicU64::new(0));
     let nat = Arc::new(Mutex::new(FakeIpNat::new()));
 
-    let (to_dev_tx, to_dev_rx) = mpsc::channel::<Vec<u8>>(512);
-    let (from_dev_tx, mut from_dev_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (to_dev_tx, to_dev_rx) = mpsc::channel::<Vec<u8>>(2048);
+    let (from_dev_tx, mut from_dev_rx) = mpsc::channel::<Vec<u8>>(2048);
     let (dns_reply_tx, mut dns_reply_rx) = mpsc::channel::<Vec<u8>>(256);
 
     let tun_tx = AndroidTunTx { tx: from_dev_tx };
@@ -1042,7 +1042,7 @@ fn start_inner(
                                                         let _ = reply_tx.try_send(reply);
                                                     }
                                                 });
-                                                if drained >= 16 { break; }
+                                                if drained >= 128 { break; }
                                                 continue;
                                             }
                                         }
@@ -1058,7 +1058,7 @@ fn start_inner(
                                             if let Some(ref tx) = relay_send {
                                                 let _ = tx.try_send(buf[..n].to_vec());
                                             }
-                                            if drained >= 16 {
+                                            if drained >= 128 {
                                                 break;
                                             }
                                             continue;
@@ -1071,14 +1071,14 @@ fn start_inner(
                                                 .map(|mut m| m.rewrite_outbound(&mut pkt))
                                                 .unwrap_or(true);
                                             if !ok {
-                                                if drained >= 16 { break; }
+                                                if drained >= 128 { break; }
                                                 continue;
                                             }
                                         }
                                         tx_b.fetch_add(n as u64, Ordering::Relaxed);
                                         let _ = to_dev_tx.try_send(pkt);
                                     }
-                                    if drained >= 16 {
+                                    if drained >= 128 {
                                         break;
                                     }
                                 }

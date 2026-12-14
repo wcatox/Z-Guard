@@ -13,10 +13,23 @@ use zguard_core::TransportMode;
 use zguard_proto::{decap_client, encap_client, IcmpMessage, WgObfs, ICMP_ECHO_REPLY};
 
 const MAX_UDP_DATAGRAM: usize = 65_535;
-const ICMP_CHANNEL_CAPACITY: usize = 256;
+const ICMP_CHANNEL_CAPACITY: usize = 2048;
 const ICMP_READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub type ProtectFd = Arc<dyn Fn(i32) -> bool + Send + Sync>;
+
+fn configure_socket_buffers(sock: &Socket) {
+    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
 
 pub struct ProtectedObfsFactory {
     mode: TransportMode,
@@ -51,11 +64,14 @@ impl UdpTransportFactory for ProtectedObfsFactory {
     ) -> io::Result<(Self::Send, Self::Recv)> {
         match self.mode {
             TransportMode::UdpWgobfs => {
-                let socket = UdpSocket::bind(("0.0.0.0", params.port)).await?;
-                if !(self.protect)(socket.as_raw_fd()) {
+                let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+                configure_socket_buffers(&sock);
+                sock.set_nonblocking(true)?;
+                sock.bind(&SocketAddr::from(([0, 0, 0, 0], params.port)).into())?;
+                if !(self.protect)(sock.as_raw_fd()) {
                     return Err(io::Error::other("VpnService.protect(udp_fd) failed"));
                 }
-                let socket = Arc::new(socket);
+                let socket = Arc::new(UdpSocket::from_std(sock.into())?);
                 Ok((
                     AndroidSend::Udp {
                         socket: socket.clone(),
@@ -64,12 +80,14 @@ impl UdpTransportFactory for ProtectedObfsFactory {
                     AndroidRecv::Udp {
                         socket,
                         obfs: self.obfs.clone(),
+                        buf: vec![0u8; MAX_UDP_DATAGRAM],
                     },
                 ))
             }
             TransportMode::IcmpCgnat => {
                 let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))?;
                 socket.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())?;
+                configure_socket_buffers(&socket);
                 socket.set_read_timeout(Some(ICMP_READ_TIMEOUT))?;
                 if !(self.protect)(socket.as_raw_fd()) {
                     return Err(io::Error::other("VpnService.protect(icmp_fd) failed"));
@@ -118,6 +136,7 @@ pub enum AndroidRecv {
     Udp {
         socket: Arc<UdpSocket>,
         obfs: Arc<WgObfs>,
+        buf: Vec<u8>,
     },
     Icmp {
         rx: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
@@ -162,15 +181,14 @@ impl UdpRecv for AndroidRecv {
 
     async fn recv_from(&mut self, _pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
         match self {
-            Self::Udp { socket, obfs } => {
-                let mut buf = vec![0u8; MAX_UDP_DATAGRAM];
-                let (len, source) = socket.recv_from(&mut buf).await?;
+            Self::Udp { socket, obfs, buf } => {
+                let (len, source) = socket.recv_from(buf).await?;
                 let bytes = &buf[..len];
                 let payload = match obfs.open(bytes) {
-                    Some(decrypted) => decrypted,
-                    None => bytes.to_vec(),
+                    Some(decrypted) => Packet::copy_from(decrypted.as_slice()),
+                    None => Packet::copy_from(bytes),
                 };
-                Ok((Packet::copy_from(payload.as_slice()), source))
+                Ok((payload, source))
             }
             Self::Icmp { rx, obfs, peer } => loop {
                 let (bytes, source) = rx.recv().await.ok_or_else(|| {

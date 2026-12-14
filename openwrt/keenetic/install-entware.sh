@@ -65,6 +65,7 @@ if [ ! -f "$CONF" ]; then
 ENABLED=1
 MODE=split
 TRANSPORT=auto
+ENGINE=auto
 IFNAME=zg0
 DNS_LISTEN=127.0.0.1:5353
 DNS_REDIRECT=0

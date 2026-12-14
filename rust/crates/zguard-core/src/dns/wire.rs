@@ -174,6 +174,56 @@ pub fn is_suppressed_type(qtype: u16) -> bool {
     qtype == TYPE_AAAA || qtype == TYPE_HTTPS
 }
 
+/// Clamp TTL values in all answer records to at most `max_ttl`.
+pub fn clamp_ttl(resp: &mut [u8], max_ttl: u32) {
+    if resp.len() < 12 {
+        return;
+    }
+    let qd = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let an = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+
+    let mut offset = 12usize;
+    for _ in 0..qd {
+        offset = match skip_name(resp, offset) {
+            Some(next) => next,
+            None => return,
+        };
+        if offset + 4 > resp.len() {
+            return;
+        }
+        offset += 4;
+    }
+
+    for _ in 0..an {
+        offset = match skip_name(resp, offset) {
+            Some(next) => next,
+            None => return,
+        };
+        if offset + 10 > resp.len() {
+            return;
+        }
+        let rdlen = u16::from_be_bytes([resp[offset + 8], resp[offset + 9]]) as usize;
+        let ttl_start = offset + 4;
+        if ttl_start + 4 > resp.len() {
+            return;
+        }
+        let ttl = u32::from_be_bytes([
+            resp[ttl_start],
+            resp[ttl_start + 1],
+            resp[ttl_start + 2],
+            resp[ttl_start + 3],
+        ]);
+        if ttl > max_ttl {
+            resp[ttl_start..ttl_start + 4].copy_from_slice(&max_ttl.to_be_bytes());
+        }
+        offset += 10;
+        if offset + rdlen > resp.len() {
+            return;
+        }
+        offset += rdlen;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +312,39 @@ mod tests {
         assert!(is_suppressed_type(TYPE_AAAA));
         assert!(is_suppressed_type(TYPE_HTTPS));
         assert!(!is_suppressed_type(TYPE_A));
+    }
+
+    #[test]
+    fn clamp_ttl_clamps_high_ttl() {
+        let query = build_a_query("example.com");
+        let mut resp = response_with_a(&query, [1, 2, 3, 4]);
+        let ttl_offset = resp.len() - 10;
+        resp[ttl_offset..ttl_offset + 4].copy_from_slice(&300u32.to_be_bytes());
+
+        clamp_ttl(&mut resp, 15);
+        let ttl = u32::from_be_bytes([
+            resp[ttl_offset],
+            resp[ttl_offset + 1],
+            resp[ttl_offset + 2],
+            resp[ttl_offset + 3],
+        ]);
+        assert_eq!(ttl, 15);
+    }
+
+    #[test]
+    fn clamp_ttl_leaves_low_ttl_unchanged() {
+        let query = build_a_query("example.com");
+        let mut resp = response_with_a(&query, [1, 2, 3, 4]);
+        let ttl_offset = resp.len() - 10;
+        resp[ttl_offset..ttl_offset + 4].copy_from_slice(&10u32.to_be_bytes());
+
+        clamp_ttl(&mut resp, 15);
+        let ttl = u32::from_be_bytes([
+            resp[ttl_offset],
+            resp[ttl_offset + 1],
+            resp[ttl_offset + 2],
+            resp[ttl_offset + 3],
+        ]);
+        assert_eq!(ttl, 10);
     }
 }

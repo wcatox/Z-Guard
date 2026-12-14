@@ -19,8 +19,30 @@ use crate::store::ServerTransportMode;
 
 const MAX_UDP_DATAGRAM: usize = 65_535;
 const ICMP_CHANNEL_CAP: usize = 2048;
-const SOCKET_BUF_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_TTL: Duration = Duration::from_secs(300);
+
+fn configure_socket_buffers(sock: &Socket) {
+    for size in [
+        16 * 1024 * 1024,
+        8 * 1024 * 1024,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+    ] {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [
+        16 * 1024 * 1024,
+        8 * 1024 * 1024,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+    ] {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
 const PING_REPLY_MIN_INTERVAL: Duration = Duration::from_millis(200);
 const PING_REPLY_PEERS_MAX: usize = 4096;
 
@@ -449,10 +471,8 @@ impl UdpRecv for ServerObfsRecv {
                         continue;
                     }
                     let raw = &self.udp_buf[..len];
-                    let payload = match self.obfs.open(raw) {
-                        Some(dec) => dec,
-                        None => raw.to_vec(),
-                    };
+                    let decrypted = self.obfs.open(raw);
+                    let payload = decrypted.as_deref().unwrap_or(raw);
                     self.control.udp_rx_pkts.fetch_add(1, Ordering::Relaxed);
                     let vaddr = self
                         .control
@@ -460,7 +480,7 @@ impl UdpRecv for ServerObfsRecv {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .map_udp(real_src);
-                    return Ok((Packet::copy_from(payload.as_slice()), vaddr));
+                    return Ok((Packet::copy_from(payload), vaddr));
                 }
                 Event::Udp(Err(err)) => return Err(err),
                 Event::Icmp(Some((bytes, src_addr))) => {
@@ -536,8 +556,7 @@ impl ServerObfsRecv {
 async fn bind_udp_socket(port: u16) -> io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_reuse_address(true);
-    let _ = sock.set_recv_buffer_size(SOCKET_BUF_BYTES);
-    let _ = sock.set_send_buffer_size(SOCKET_BUF_BYTES);
+    configure_socket_buffers(&sock);
     sock.set_nonblocking(true)?;
     sock.bind(&SocketAddr::from(([0, 0, 0, 0], port)).into())?;
     UdpSocket::from_std(sock.into())
@@ -545,8 +564,7 @@ async fn bind_udp_socket(port: u16) -> io::Result<UdpSocket> {
 
 fn open_raw_icmp_socket() -> io::Result<Socket> {
     let sock = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))?;
-    let _ = sock.set_recv_buffer_size(SOCKET_BUF_BYTES);
-    let _ = sock.set_send_buffer_size(SOCKET_BUF_BYTES);
+    configure_socket_buffers(&sock);
     sock.set_read_timeout(Some(Duration::from_millis(500)))?;
     Ok(sock)
 }

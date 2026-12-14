@@ -195,21 +195,20 @@ impl CloudSync {
         }
 
         let cfg_path = self.dir.join("app-config.json");
-        if cfg_path.exists() && (!bundle.subnets.is_empty() || !bundle.apps.is_empty()) {
-            if let Ok(mut cfg) = AppConfig::load(&cfg_path) {
-                let mut cfg_dirty = false;
-                if !bundle.subnets.is_empty() && cfg.subnets != bundle.subnets {
-                    cfg.subnets = bundle.subnets.clone();
-                    cfg_dirty = true;
-                }
-                if !bundle.apps.is_empty() && cfg.apps != bundle.apps {
-                    cfg.apps = bundle.apps.clone();
-                    cfg_dirty = true;
-                }
-                if cfg_dirty {
-                    let _ = cfg.save(&cfg_path);
-                    changed = true;
-                }
+        if !bundle.subnets.is_empty() || !bundle.apps.is_empty() {
+            let mut cfg = AppConfig::load(&cfg_path).unwrap_or_default();
+            let mut cfg_dirty = false;
+            if !bundle.subnets.is_empty() && cfg.subnets != bundle.subnets {
+                cfg.subnets = bundle.subnets.clone();
+                cfg_dirty = true;
+            }
+            if !bundle.apps.is_empty() && cfg.apps != bundle.apps {
+                cfg.apps = bundle.apps.clone();
+                cfg_dirty = true;
+            }
+            if cfg_dirty {
+                let _ = cfg.save(&cfg_path);
+                changed = true;
             }
         }
 

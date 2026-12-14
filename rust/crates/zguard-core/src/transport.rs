@@ -19,8 +19,21 @@ use tokio::sync::mpsc;
 use zguard_proto::{decap_client, encap_client, IcmpMessage, WgObfs, ICMP_ECHO_REPLY};
 
 const MAX_UDP_DATAGRAM: usize = 65_535;
-const ICMP_CHANNEL_CAPACITY: usize = 256;
+const ICMP_CHANNEL_CAPACITY: usize = 2048;
 const ICMP_READ_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn configure_socket_buffers(sock: &Socket) {
+    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
 
 /// Transport selected by the panel/profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +85,12 @@ impl UdpTransportFactory for ObfsTransportFactory {
     ) -> io::Result<(Self::Send, Self::Recv)> {
         match self.config.mode {
             TransportMode::UdpWgobfs => {
-                let socket = Arc::new(UdpSocket::bind(("0.0.0.0", params.port)).await?);
+                let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+                let _ = sock.set_reuse_address(true);
+                configure_socket_buffers(&sock);
+                sock.set_nonblocking(true)?;
+                sock.bind(&SocketAddr::from(([0, 0, 0, 0], params.port)).into())?;
+                let socket = Arc::new(UdpSocket::from_std(sock.into())?);
                 Ok((
                     ObfsSend::Udp(UdpObfsSend {
                         socket: socket.clone(),
@@ -81,6 +99,7 @@ impl UdpTransportFactory for ObfsTransportFactory {
                     ObfsRecv::Udp(UdpObfsRecv {
                         socket,
                         obfs: self.obfs.clone(),
+                        buf: vec![0u8; MAX_UDP_DATAGRAM],
                     }),
                 ))
             }
@@ -177,19 +196,17 @@ impl UdpSend for UdpObfsSend {
 pub struct UdpObfsRecv {
     socket: Arc<UdpSocket>,
     obfs: Arc<WgObfs>,
+    buf: Vec<u8>,
 }
 
 impl UdpRecv for UdpObfsRecv {
     type RecvManyBuf = ();
 
     async fn recv_from(&mut self, _pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
-        let mut buf = vec![0u8; MAX_UDP_DATAGRAM];
-        let (length, source) = self.socket.recv_from(&mut buf).await?;
-        let bytes = &buf[..length];
-        let payload = match self.obfs.open(bytes) {
-            Some(decrypted) => decrypted,
-            None => bytes.to_vec(),
-        };
+        let (length, source) = self.socket.recv_from(&mut self.buf).await?;
+        let bytes = &self.buf[..length];
+        let decrypted = self.obfs.open(bytes);
+        let payload = decrypted.as_deref().unwrap_or(bytes);
         if trace_enabled() {
             eprintln!(
                 "[transport] udp recv wire={} payload={} from {source}",
@@ -197,7 +214,7 @@ impl UdpRecv for UdpObfsRecv {
                 payload.len()
             );
         }
-        Ok((Packet::copy_from(payload.as_slice()), source))
+        Ok((Packet::copy_from(payload), source))
     }
 }
 
@@ -320,6 +337,7 @@ fn open_icmp_socket() -> io::Result<Socket> {
 }
 
 fn configure_icmp_socket(socket: Socket) -> io::Result<Socket> {
+    configure_socket_buffers(&socket);
     socket.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())?;
     socket.set_read_timeout(Some(ICMP_READ_TIMEOUT))?;
     Ok(socket)

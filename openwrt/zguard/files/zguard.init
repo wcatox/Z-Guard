@@ -43,6 +43,7 @@ start_service() {
 
 	mode="$(uci_get mode)"; mode="${mode:-split}"
 	transport="$(uci_get transport)"; transport="${transport:-auto}"
+	engine="$(uci_get engine)"; engine="${engine:-auto}"
 	ifname="$(uci_get ifname)"; ifname="${ifname:-zg0}"
 	dns_listen="$(uci_get dns_listen)"; dns_listen="${dns_listen:-127.0.0.1:5353}"
 	dns_redirect="$(uci_get dns_redirect)"; dns_redirect="${dns_redirect:-1}"
@@ -59,6 +60,7 @@ start_service() {
 
 	[ -n "$link" ] && set -- "$@" --link "$link"
 	[ "$transport" != "auto" ] && set -- "$@" --transport "$transport"
+	[ "$engine" != "auto" ] && set -- "$@" --engine "$engine"
 	[ -n "$upstream_dns" ] && set -- "$@" --upstream-dns "$upstream_dns"
 	[ "$router_nat" = "1" ] && set -- "$@" --router-nat
 	[ "$dpi" = "1" ] && set -- "$@" --dpi

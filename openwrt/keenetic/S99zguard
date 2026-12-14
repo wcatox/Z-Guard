@@ -19,6 +19,7 @@ PROFILE="${PROFILE:-$STATE_DIR/profile.json}"
 LISTS_DIR="${LISTS_DIR:-$STATE_DIR}"
 MODE="${MODE:-split}"
 TRANSPORT="${TRANSPORT:-auto}"
+ENGINE="${ENGINE:-auto}"
 IFNAME="${IFNAME:-zg0}"
 DNS_LISTEN="${DNS_LISTEN:-127.0.0.1:5353}"
 DNS_REDIRECT="${DNS_REDIRECT:-0}"
@@ -85,6 +86,7 @@ start() {
 		--ifname "$IFNAME" --mode "$MODE" --dns-listen "$DNS_LISTEN"
 	[ -n "${LINK:-}" ] && set -- "$@" --link "$LINK"
 	[ "$TRANSPORT" != "auto" ] && set -- "$@" --transport "$TRANSPORT"
+	[ "$ENGINE" != "auto" ] && set -- "$@" --engine "$ENGINE"
 	[ -n "$UPSTREAM_DNS" ] && set -- "$@" --upstream-dns "$UPSTREAM_DNS"
 	[ "$ROUTER_NAT" = "1" ] && set -- "$@" --router-nat
 	[ "$DPI" = "1" ] && set -- "$@" --dpi

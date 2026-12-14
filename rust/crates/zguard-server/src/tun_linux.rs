@@ -74,6 +74,7 @@ mod imp {
             &["addr", "replace", &format!("{subnet}.1/24"), "dev", ifname],
         )?;
         run_cmd("ip", &["link", "set", "dev", ifname, "up"])?;
+        let _ = run_cmd("ip", &["link", "set", "dev", ifname, "txqueuelen", "2000"]);
 
         // SAFETY: owned — только что открытый TUN fd, не зарегистрирован в другом reactor.
         let async_fd = Arc::new(
@@ -160,6 +161,9 @@ mod imp {
             ("net.ipv4.icmp_ratelimit", "0"),
             ("net.core.rmem_max", "26214400"),
             ("net.core.wmem_max", "26214400"),
+            ("net.core.default_qdisc", "fq"),
+            ("net.ipv4.tcp_congestion_control", "bbr"),
+            ("net.core.netdev_max_backlog", "16384"),
         ];
         for (k, v) in sysctls {
             let _ = Command::new("sysctl")

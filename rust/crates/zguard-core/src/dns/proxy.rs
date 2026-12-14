@@ -246,10 +246,15 @@ impl DnsProxy {
 
         // 4. Direct DNS, then the same last-resort resolver as the Go client.
         match query_raw(config.direct_dns, request, is_tcp).await {
-            Ok(response) => {
+            Ok(mut response) => {
                 DnsMetrics::inc(&self.metrics.direct_queries);
                 if let Some(question) = &question {
                     self.record_ip_cache(&question.name, &response);
+                    if config.routing_mode == RoutingMode::Split
+                        && !lists.direct.matches(&question.name)
+                    {
+                        wire::clamp_ttl(&mut response, 15);
+                    }
                 }
                 Some(response)
             }
@@ -260,10 +265,15 @@ impl DnsProxy {
                 ));
                 let fallback: SocketAddr = "77.88.8.8:53".parse().expect("static socket addr");
                 match query_raw(fallback, request, is_tcp).await {
-                    Ok(response) => {
+                    Ok(mut response) => {
                         DnsMetrics::inc(&self.metrics.direct_queries);
                         if let Some(question) = &question {
                             self.record_ip_cache(&question.name, &response);
+                            if config.routing_mode == RoutingMode::Split
+                                && !lists.direct.matches(&question.name)
+                            {
+                                wire::clamp_ttl(&mut response, 15);
+                            }
                         }
                         Some(response)
                     }

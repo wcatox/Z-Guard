@@ -10,6 +10,8 @@ use anyhow::Result;
 #[cfg(target_os = "linux")]
 mod dpi;
 #[cfg(target_os = "linux")]
+mod kernel_wg;
+#[cfg(target_os = "linux")]
 mod routes;
 #[cfg(target_os = "linux")]
 mod tun;
@@ -36,16 +38,39 @@ mod client {
     use zguard_proto::{Profile, Transport};
 
     use crate::dpi;
+    use crate::kernel_wg::{KernelWgConfig, KernelWgDevice};
     use crate::routes::{self, LinuxRouteSink};
     use crate::tun;
 
     type ClientDevice = Device<(ObfsTransportFactory, tun::ClientTunTx, tun::ClientTunRx)>;
+
+    enum ActiveDevice {
+        Kernel(KernelWgDevice),
+        Userspace(ClientDevice),
+    }
+
+    impl ActiveDevice {
+        async fn stop(self) {
+            match self {
+                Self::Kernel(kdev) => kdev.stop().await,
+                Self::Userspace(udev) => udev.stop().await,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum EngineMode {
+        Auto,
+        Kernel,
+        Userspace,
+    }
 
     pub struct Args {
         profile: PathBuf,
         link: Option<String>,
         mode: Option<String>,
         transport: Option<String>,
+        engine: EngineMode,
         ifname: String,
         dns_listen: SocketAddr,
         upstream_dns: Option<Ipv4Addr>,
@@ -88,13 +113,48 @@ mod client {
         let peer_ip = resolve_ipv4(&profile.endpoint, profile.port).await?;
         let endpoint = SocketAddr::from((peer_ip, profile.port));
 
-        println!(
-            "{}: {client_ip} -> {endpoint} via {mode:?}, {routing:?} on {}",
-            profile.name, args.ifname
-        );
+        let client_priv = decode_key(&profile.wg.client_priv)?;
+        let server_pub = decode_key(&profile.wg.server_pub)?;
 
-        let (tun_tx, tun_rx) =
-            tun::open_tun(&args.ifname, &format!("{client_ip}/24"), profile.wg.mtu)?;
+        let mut engine_label = "userspace";
+        let device = if matches!(args.engine, EngineMode::Auto | EngineMode::Kernel) {
+            match KernelWgDevice::start(KernelWgConfig {
+                ifname: &args.ifname,
+                client_ip,
+                mtu: profile.wg.mtu,
+                priv_key: client_priv,
+                server_pub,
+                keepalive: profile.wg.keepalive.max(1),
+                mode,
+                secret: profile.secret.clone(),
+                vps_endpoint: endpoint,
+            })
+            .await
+            {
+                Ok(kdev) => {
+                    engine_label = "kernel";
+                    ActiveDevice::Kernel(kdev)
+                }
+                Err(err) => {
+                    if args.engine == EngineMode::Kernel {
+                        return Err(err);
+                    }
+                    println!(
+                        "info: kernel wireguard unavailable ({err:#}), falling back to userspace gotatun"
+                    );
+                    let (tun_tx, tun_rx) =
+                        tun::open_tun(&args.ifname, &format!("{client_ip}/24"), profile.wg.mtu)?;
+                    let udev = build_device(&profile, mode, endpoint, tun_tx, tun_rx).await?;
+                    ActiveDevice::Userspace(udev)
+                }
+            }
+        } else {
+            let (tun_tx, tun_rx) =
+                tun::open_tun(&args.ifname, &format!("{client_ip}/24"), profile.wg.mtu)?;
+            let udev = build_device(&profile, mode, endpoint, tun_tx, tun_rx).await?;
+            ActiveDevice::Userspace(udev)
+        };
+
         let routes = Arc::new(LinuxRouteSink::new(args.ifname.clone(), logs.clone()));
         let dyn_routes: Arc<dyn RouteSink> = routes.clone();
 
@@ -119,26 +179,35 @@ mod client {
             }
         }
         if routing == RoutingMode::Full {
-            routes::add_full_routes(&args.ifname).context("full-tunnel routes")?;
-        }
-        if args.router_nat {
-            routes::setup_nat(&args.ifname).context("firewall masquerade")?;
-        }
-
-        let device = match build_device(&profile, mode, endpoint, tun_tx, tun_rx).await {
-            Ok(device) => device,
-            Err(error) => {
+            if let Err(error) = routes::add_full_routes(&args.ifname).context("full-tunnel routes")
+            {
+                device.stop().await;
                 cleanup(&args, &routes, routing, peer_ip);
                 return Err(error);
             }
-        };
+        }
+        if args.router_nat {
+            if let Err(error) = routes::setup_nat(&args.ifname).context("firewall masquerade") {
+                device.stop().await;
+                cleanup(&args, &routes, routing, peer_ip);
+                return Err(error);
+            }
+        }
 
-        let server_pub = PublicKey::from(decode_key(&profile.wg.server_pub)?);
-        if let Err(error) = handshake(&device, &server_pub).await {
+        let server_pub_key = PublicKey::from(server_pub);
+        let handshake_result = match &device {
+            ActiveDevice::Kernel(kdev) => kdev.wait_handshake(server_ip).await,
+            ActiveDevice::Userspace(udev) => handshake(udev, &server_pub_key).await,
+        };
+        if let Err(error) = handshake_result {
             device.stop().await;
             cleanup(&args, &routes, routing, peer_ip);
             return Err(error);
         }
+        println!(
+            "{}: {client_ip} -> {endpoint} via {mode:?} ({engine_label}), {routing:?} on {}",
+            profile.name, args.ifname
+        );
         println!("handshake ok ({client_ip} -> {server_ip})");
 
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -407,6 +476,7 @@ mod client {
                 link: None,
                 mode: None,
                 transport: None,
+                engine: EngineMode::Auto,
                 ifname: "zg0".to_string(),
                 dns_listen: "127.0.0.1:5353".parse().expect("static socket addr"),
                 upstream_dns: None,
@@ -423,6 +493,14 @@ mod client {
                     "--mode" => args.mode = Some(value(&mut iterator, "--mode")?),
                     "--transport" => {
                         args.transport = Some(value(&mut iterator, "--transport")?);
+                    }
+                    "--engine" => {
+                        args.engine = match value(&mut iterator, "--engine")?.as_str() {
+                            "auto" => EngineMode::Auto,
+                            "kernel" => EngineMode::Kernel,
+                            "userspace" => EngineMode::Userspace,
+                            other => bail!("unknown engine {other:?} (use auto|kernel|userspace)"),
+                        };
                     }
                     "--ifname" => args.ifname = value(&mut iterator, "--ifname")?,
                     "--dns-listen" => {
@@ -449,8 +527,8 @@ mod client {
                         println!(
                             "zguard-client [--profile <path> | --link <zguard://...>] \
                              [--mode split|full] [--transport icmp_cgnat|udp_wgobfs] \
-                             [--ifname zg0] [--dns-listen 127.0.0.1:5353] \
-                             [--lists-dir /etc/zguard] [--router-nat]"
+                             [--engine auto|kernel|userspace] [--ifname zg0] \
+                             [--dns-listen 127.0.0.1:5353] [--lists-dir /etc/zguard] [--router-nat]"
                         );
                         std::process::exit(0);
                     }

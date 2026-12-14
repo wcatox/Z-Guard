@@ -208,6 +208,9 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/ins
 > [!NOTE]
 > **fw3 / fw4 и Keenetic (Entware).** Пакеты одинаково работают с классическим **fw3** (iptables) и современным **fw4** (nftables): интерфейс `zg0`, маршруты и NAT настраиваются через `nftables`, а hotplug-скрипты `zguard` восстанавливают конфигурацию после `fw3`/`fw4 reload` и переподключения WAN. На **Keenetic** с установленным **Entware** тот же статический (`musl`) `zguard-client` запускается как демон Entware (`/opt/etc/init.d`) и использует NFQUEUE-обход DPI поверх транспортов `udp_wgobfs` / `icmp_cgnat` / `hybrid`.
 
+> [!NOTE]
+> **Kernel WireGuard (kmod-wireguard).** На роутерах с установленным `kmod-wireguard` клиент автоматически использует встроенное в ядро WireGuard для криптографии (Generic Netlink `SET_DEVICE`), сохраняя обфускацию `wgobfs` / `icmp_cgnat` в userspace. Переключение движка: `--engine auto|kernel|userspace` (LuCI: *WireGuard engine*).
+
 > [!TIP]
 > Сервер и клиент также можно запускать в **Docker** (`docker/Dockerfile.server`, `docker/Dockerfile.client`, `docker/docker-compose.yml`).
 
@@ -225,7 +228,7 @@ Z-Guard/
 ├── docs/                          # Документация MkDocs Material
 │   ├── index.md
 │   └── oracle-cloud.md
-├── rust/                          # Cargo workspace (v1.0.0)
+├── rust/                          # Cargo workspace (v1.1.0)
 │   ├── crates/
 │   │   ├── zguard-proto/          # Протокол, ссылки zguard://, wgobfs, udp2icmp
 │   │   ├── zguard-core/           # Списки доменов, Smart DNS (DoT/DoH/plain), CloudSync
@@ -241,7 +244,7 @@ Z-Guard/
 ├── docker/                        # Dockerfile для сервера/клиента и docker-compose.yml
 └── android/                       # Android и Android TV клиент (Kotlin + VpnService)
     ├── app/                       # UI, настройки, VPN-сервис
-    └── rust-jni/                  # Rust JNI-библиотека (gotatun + Fake-IP DNS + транспорт)
+    └── rust-jni/                  # Rust JNI-библиотета (gotatun + Fake-IP DNS + транспорт)
 ```
 
 </details>
