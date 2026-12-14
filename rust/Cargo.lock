@@ -6333,7 +6333,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-cli"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -6347,7 +6347,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6366,7 +6366,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-desktop"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "iced",
@@ -6385,7 +6385,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-dpi"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -6399,7 +6399,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-linux"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -6414,7 +6414,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-proto"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -6428,7 +6428,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-server"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -6452,7 +6452,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-windows"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "base64",

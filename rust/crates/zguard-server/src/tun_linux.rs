@@ -74,7 +74,11 @@ mod imp {
             &["addr", "replace", &format!("{subnet}.1/24"), "dev", ifname],
         )?;
         run_cmd("ip", &["link", "set", "dev", ifname, "up"])?;
-        let _ = run_cmd("ip", &["link", "set", "dev", ifname, "txqueuelen", "2000"]);
+        let _ = run_cmd("ip", &["link", "set", "dev", ifname, "txqueuelen", "500"]);
+        let _ = run_cmd(
+            "tc",
+            &["qdisc", "replace", "dev", ifname, "root", "fq_codel"],
+        );
 
         // SAFETY: owned — только что открытый TUN fd, не зарегистрирован в другом reactor.
         let async_fd = Arc::new(
@@ -184,6 +188,7 @@ mod imp {
              add rule ip zguard_nat postrouting ip saddr {subnet}.0/24 oifname \"{wan_if}\" masquerade\n\
              add chain ip zguard_nat forward {{ type filter hook forward priority -1 ; policy accept ; }}\n\
              add rule ip zguard_nat forward iifname \"{tun_if}\" tcp flags syn tcp option maxseg size set rt mtu\n\
+             add rule ip zguard_nat forward oifname \"{tun_if}\" tcp flags syn tcp option maxseg size set rt mtu\n\
              add rule ip zguard_nat forward iifname \"{tun_if}\" accept\n\
              add rule ip zguard_nat forward oifname \"{tun_if}\" accept\n"
         );

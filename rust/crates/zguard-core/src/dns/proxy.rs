@@ -44,6 +44,7 @@ pub struct DnsConfig {
     pub smart_dns_mode: SmartMode,
     pub bootstrap_dns: Vec<SocketAddr>,
     pub vps_ip: Ipv4Addr,
+    pub tun_dns: Option<SocketAddr>,
 }
 
 impl DnsConfig {
@@ -66,6 +67,7 @@ impl DnsConfig {
             smart_dns_mode: SmartMode::List,
             bootstrap_dns,
             vps_ip,
+            tun_dns: None,
         }
     }
 }
@@ -159,14 +161,48 @@ impl DnsProxy {
         let question = wire::parse_question(request);
 
         if let Some(question) = &question {
+            // 1. Full routing mode: suppress AAAA/HTTPS and resolve every domain
+            //    through the tunnel (vpn_dns -> tun_dns), bypassing third-party
+            //    Smart DNS and preventing IPv6 bypass of the IPv4-only tunnel.
+            if config.routing_mode == RoutingMode::Full {
+                if wire::is_suppressed_type(question.qtype) {
+                    DnsMetrics::inc(&self.metrics.suppressed);
+                    return wire::build_empty_no_error(request, question.q_end);
+                }
+                match query_raw(config.vpn_dns, request, is_tcp).await {
+                    Ok(response) => {
+                        DnsMetrics::inc(&self.metrics.vpn_queries);
+                        self.record_ip_cache(&question.name, &response);
+                        return Some(response);
+                    }
+                    Err(vpn_err) => {
+                        if let Some(tun_dns) = config.tun_dns {
+                            if tun_dns != config.vpn_dns {
+                                if let Ok(response) = query_raw(tun_dns, request, is_tcp).await {
+                                    DnsMetrics::inc(&self.metrics.vpn_queries);
+                                    self.record_ip_cache(&question.name, &response);
+                                    return Some(response);
+                                }
+                            }
+                        }
+                        self.logs.log(format!(
+                            "[DNS] VPN upstream {} failed for {}: {vpn_err:#}",
+                            config.vpn_dns, question.name
+                        ));
+                        DnsMetrics::inc(&self.metrics.failures);
+                        return None;
+                    }
+                }
+            }
+
             let smart_target = config
                 .smart_dns
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty());
 
-            // 1. Smart DNS list has priority over VPN lists, including over
-            //    the .ru/.su exclusion.
+            // 2. Smart DNS list has priority over VPN lists in Split mode,
+            //    including over the .ru/.su exclusion.
             if let Some(target) = smart_target {
                 if lists.is_smart(&question.name) {
                     if wire::is_suppressed_type(question.qtype) {
@@ -194,7 +230,7 @@ impl DnsProxy {
                 }
             }
 
-            // 2. VPN / split routing.
+            // 3. VPN / split routing.
             if lists.is_vpn(&question.name, config.routing_mode) {
                 if wire::is_suppressed_type(question.qtype) {
                     DnsMetrics::inc(&self.metrics.suppressed);
@@ -207,9 +243,19 @@ impl DnsProxy {
                         self.add_routes(&config, &question.name, &response);
                         return Some(response);
                     }
-                    Err(error) => {
+                    Err(vpn_err) => {
+                        if let Some(tun_dns) = config.tun_dns {
+                            if tun_dns != config.vpn_dns {
+                                if let Ok(response) = query_raw(tun_dns, request, is_tcp).await {
+                                    DnsMetrics::inc(&self.metrics.vpn_queries);
+                                    self.record_ip_cache(&question.name, &response);
+                                    self.add_routes(&config, &question.name, &response);
+                                    return Some(response);
+                                }
+                            }
+                        }
                         self.logs.log(format!(
-                            "[DNS] VPN upstream {} failed for {}: {error:#}",
+                            "[DNS] VPN upstream {} failed for {}: {vpn_err:#}",
                             config.vpn_dns, question.name
                         ));
                         DnsMetrics::inc(&self.metrics.failures);
@@ -218,7 +264,7 @@ impl DnsProxy {
                 }
             }
 
-            // 3. Smart DNS "all" mode.
+            // 4. Smart DNS "all" mode.
             if let Some(target) = smart_target {
                 if config.smart_dns_mode == SmartMode::All {
                     if wire::is_suppressed_type(question.qtype) {
@@ -244,7 +290,7 @@ impl DnsProxy {
             }
         }
 
-        // 4. Direct DNS, then the same last-resort resolver as the Go client.
+        // 5. Direct DNS, then the same last-resort resolver as the Go client.
         match query_raw(config.direct_dns, request, is_tcp).await {
             Ok(mut response) => {
                 DnsMetrics::inc(&self.metrics.direct_queries);
@@ -739,5 +785,123 @@ mod tests {
 
         stop_tx.send(true).unwrap();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_mode_suppresses_aaaa_and_https() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("vpn-domains.txt"), "vpn.example\n").unwrap();
+        std::fs::write(dir.path().join("direct-dpi.txt"), "direct.example\n").unwrap();
+        std::fs::write(dir.path().join("smart-dns-domains.txt"), "smart.example\n").unwrap();
+        let lists = Arc::new(ListStore::new(dir.path()).unwrap());
+
+        let (vpn_addr, vpn_count) = spawn_dns([198, 51, 100, 1]).await;
+        let (direct_addr, _direct_count) = spawn_dns([198, 51, 100, 4]).await;
+
+        let mut config = DnsConfig::new(vpn_addr, direct_addr, Ipv4Addr::new(203, 0, 113, 7));
+        config.routing_mode = RoutingMode::Full;
+
+        let sink = Arc::new(RecordingSink::default());
+        let proxy = Arc::new(
+            DnsProxy::new(
+                config,
+                lists,
+                sink.clone(),
+                Arc::new(LogBuffer::default()),
+                Arc::new(DnsMetrics::default()),
+            )
+            .unwrap(),
+        );
+
+        for qtype in [wire::TYPE_AAAA, wire::TYPE_HTTPS] {
+            let query = wire::build_query("vpn.example", qtype);
+            let response = proxy.handle(&query, false).await.unwrap();
+            assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+            assert_eq!(response[3] & 0x0f, 0);
+        }
+
+        assert_eq!(vpn_count.load(Ordering::Relaxed), 0);
+        assert_eq!(proxy.metrics().snapshot().suppressed, 2);
+        assert!(sink.routes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_mode_routes_a_via_vpn_dns_then_tun_dns_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("vpn-domains.txt"), "vpn.example\n").unwrap();
+        std::fs::write(dir.path().join("direct-dpi.txt"), "direct.example\n").unwrap();
+        std::fs::write(dir.path().join("smart-dns-domains.txt"), "smart.example\n").unwrap();
+        let lists = Arc::new(ListStore::new(dir.path()).unwrap());
+
+        let (vpn_addr, vpn_count) = spawn_dns([198, 51, 100, 1]).await;
+        let (tun_addr, tun_count) = spawn_dns([198, 51, 100, 2]).await;
+        let (direct_addr, _direct_count) = spawn_dns([198, 51, 100, 4]).await;
+
+        let mut config = DnsConfig::new(vpn_addr, direct_addr, Ipv4Addr::new(203, 0, 113, 7));
+        config.routing_mode = RoutingMode::Full;
+        config.tun_dns = Some(tun_addr);
+
+        let sink = Arc::new(RecordingSink::default());
+        let proxy = Arc::new(
+            DnsProxy::new(
+                config,
+                lists,
+                sink.clone(),
+                Arc::new(LogBuffer::default()),
+                Arc::new(DnsMetrics::default()),
+            )
+            .unwrap(),
+        );
+
+        let query = wire::build_a_query("vpn.example");
+        let response = proxy.handle(&query, false).await.unwrap();
+        assert_eq!(
+            wire::extract_a_answers(&response),
+            vec![Ipv4Addr::from([198, 51, 100, 1])]
+        );
+        assert_eq!(vpn_count.load(Ordering::Relaxed), 1);
+        assert_eq!(tun_count.load(Ordering::Relaxed), 0);
+        assert!(sink.routes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_mode_falls_back_to_tun_dns_when_vpn_dns_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("vpn-domains.txt"), "vpn.example\n").unwrap();
+        std::fs::write(dir.path().join("direct-dpi.txt"), "direct.example\n").unwrap();
+        std::fs::write(dir.path().join("smart-dns-domains.txt"), "smart.example\n").unwrap();
+        let lists = Arc::new(ListStore::new(dir.path()).unwrap());
+
+        let (tun_addr, tun_count) = spawn_dns([198, 51, 100, 2]).await;
+        let (direct_addr, _direct_count) = spawn_dns([198, 51, 100, 4]).await;
+
+        let mut config = DnsConfig::new(
+            "192.0.2.1:53".parse().unwrap(),
+            direct_addr,
+            Ipv4Addr::new(203, 0, 113, 7),
+        );
+        config.routing_mode = RoutingMode::Full;
+        config.tun_dns = Some(tun_addr);
+
+        let sink = Arc::new(RecordingSink::default());
+        let proxy = Arc::new(
+            DnsProxy::new(
+                config,
+                lists,
+                sink.clone(),
+                Arc::new(LogBuffer::default()),
+                Arc::new(DnsMetrics::default()),
+            )
+            .unwrap(),
+        );
+
+        let query = wire::build_a_query("vpn.example");
+        let response = proxy.handle(&query, false).await.unwrap();
+        assert_eq!(
+            wire::extract_a_answers(&response),
+            vec![Ipv4Addr::from([198, 51, 100, 2])]
+        );
+        assert_eq!(tun_count.load(Ordering::Relaxed), 1);
+        assert!(sink.routes.lock().unwrap().is_empty());
     }
 }

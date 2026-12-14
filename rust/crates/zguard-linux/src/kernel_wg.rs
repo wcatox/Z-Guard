@@ -438,20 +438,24 @@ impl KernelWgDevice {
                 "ip",
                 &["link", "set", "dev", ifname, "mtu", &mtu.to_string()],
             )?;
-            let _ = run_cmd("ip", &["link", "set", "dev", ifname, "txqueuelen", "2000"]);
+            let _ = run_cmd("ip", &["link", "set", "dev", ifname, "txqueuelen", "128"]);
             run_cmd(
                 "ip",
                 &["addr", "replace", &format!("{client_ip}/24"), "dev", ifname],
             )?;
             run_cmd("ip", &["link", "set", "dev", ifname, "up"])?;
+            let _ = run_cmd(
+                "tc",
+                &["qdisc", "replace", "dev", ifname, "root", "fq_codel"],
+            );
 
             let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-            for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+            for size in [1024 * 1024, 512 * 1024, 256 * 1024] {
                 if socket.set_recv_buffer_size(size).is_ok() {
                     break;
                 }
             }
-            for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+            for size in [1024 * 1024, 512 * 1024, 256 * 1024] {
                 if socket.set_send_buffer_size(size).is_ok() {
                     break;
                 }

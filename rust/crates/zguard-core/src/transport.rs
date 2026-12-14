@@ -23,12 +23,12 @@ const ICMP_CHANNEL_CAPACITY: usize = 2048;
 const ICMP_READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn configure_socket_buffers(sock: &Socket) {
-    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+    for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
         if sock.set_recv_buffer_size(size).is_ok() {
             break;
         }
     }
-    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+    for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
         if sock.set_send_buffer_size(size).is_ok() {
             break;
         }

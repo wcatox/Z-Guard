@@ -42,7 +42,7 @@ restart_dnsmasq() {
 
 dns_apply() {
 	[ -n "$DNSMASQ_CONF" ] || return 0
-	[ "$MODE" = "split" ] && [ "$DNS_REDIRECT" = "1" ] || { dns_clear; return 0; }
+	[ "$DNS_REDIRECT" = "1" ] || { dns_clear; return 0; }
 	local port
 	port="${DNS_LISTEN##*:}"; [ -n "$port" ] || port="5353"
 	mkdir -p "$(dirname "$DNSMASQ_CONF")"

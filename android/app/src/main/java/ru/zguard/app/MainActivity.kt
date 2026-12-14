@@ -387,9 +387,9 @@ class MainActivity : AppCompatActivity() {
         })
         titleCol.addView(TextView(this).apply {
             val ver = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "1.1.1"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.0"
             } catch (_: Exception) {
-                "1.1.1"
+                "1.2.0"
             }
             text = "v$ver • gotatun • Hybrid Obfs"
             textSize = 11f

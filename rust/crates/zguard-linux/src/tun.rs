@@ -85,6 +85,10 @@ mod imp {
         .context("set TUN mtu")?;
         run("ip", &["addr", "replace", address, "dev", ifname]).context("set TUN address")?;
         run("ip", &["link", "set", "dev", ifname, "up"]).context("bring TUN up")?;
+        let _ = run("ip", &["link", "set", "dev", ifname, "txqueuelen", "128"]);
+        let _ = Command::new("tc")
+            .args(["qdisc", "replace", "dev", ifname, "root", "fq_codel"])
+            .output();
 
         // SAFETY: `owned` is a freshly opened TUN fd, not registered in any other
         // reactor, and stays alive inside the AsyncFd.

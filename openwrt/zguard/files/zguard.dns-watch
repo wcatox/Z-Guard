@@ -38,7 +38,7 @@ check() {
 	want=0
 	[ "$(uci_get enabled)" = "1" ] &&
 		pidof "$PROG" >/dev/null 2>&1 &&
-		[ "$mode" = "split" ] && [ "$redirect" = "1" ] && want=1
+		[ "$redirect" = "1" ] && want=1
 
 	if [ "$want" = "1" ]; then
 		listen="$(uci_get dns_listen)"; listen="${listen:-127.0.0.1:5353}"

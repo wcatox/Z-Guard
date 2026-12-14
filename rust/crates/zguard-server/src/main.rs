@@ -1,3 +1,4 @@
+mod dns_server;
 mod store;
 mod transport;
 mod tun_linux;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use zguard_core::LogBuffer;
 
 use store::{hash_pass, ServerTransportMode, Store};
@@ -117,6 +119,10 @@ async fn run_server(cli: Cli, store: Arc<Store>) -> Result<()> {
     let cfg = store.snapshot();
     let wg = Arc::new(WgEngine::start(&cfg, logs.clone()).await?);
 
+    let (dns_stop_tx, dns_stop_rx) = watch::channel(false);
+    let subnet = cfg.server.subnet.clone();
+    tokio::spawn(dns_server::spawn(subnet, logs.clone(), dns_stop_rx));
+
     let addr: SocketAddr = cli
         .listen
         .parse()
@@ -146,6 +152,8 @@ async fn run_server(cli: Cli, store: Arc<Store>) -> Result<()> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
+
+    let _ = dns_stop_tx.send(true);
 
     if let Ok(wg_owned) = Arc::try_unwrap(wg) {
         wg_owned.stop().await;

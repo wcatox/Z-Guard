@@ -9,6 +9,7 @@ import android.net.VpnService
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import ru.zguard.app.ZGuardTileService
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -85,6 +86,7 @@ class ZGuardVpnService : VpnService() {
         TunnelState.rxSpeedBps = 0
         TunnelState.txSpeedBps = 0
         TunnelState.notifyChanged()
+        ZGuardTileService.requestUpdate(this)
 
         workerThread = Thread({
             runTunnel(link, prefs)
@@ -226,7 +228,11 @@ class ZGuardVpnService : VpnService() {
                     val ok = st.optBoolean("connected", false)
                     val rx = st.optLong("rx_bytes", 0)
                     val tx = st.optLong("tx_bytes", 0)
+                    val prevState = TunnelState.state
                     TunnelState.state = if (ok) "connected" else "connecting"
+                    if (prevState != "connected" && TunnelState.state == "connected") {
+                        ZGuardTileService.requestUpdate(this)
+                    }
                     TunnelState.pingMs = st.optLong("ping_ms", -1)
                     TunnelState.rxSpeedBps = (rx - prevRx).coerceAtLeast(0L)
                     TunnelState.txSpeedBps = (tx - prevTx).coerceAtLeast(0L)
@@ -298,6 +304,7 @@ class ZGuardVpnService : VpnService() {
         TunnelState.rxSpeedBps = 0
         TunnelState.txSpeedBps = 0
         TunnelState.notifyChanged()
+        ZGuardTileService.requestUpdate(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {

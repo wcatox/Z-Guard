@@ -273,31 +273,29 @@ mod client {
         diag_log(&format!("handshake ok ({client_ip} -> {server_ip})"));
 
         let (stop_tx, stop_rx) = watch::channel(false);
-        let mut dns_task = None;
-        let mut ip_cache = None;
-        if routing == RoutingMode::Split {
-            let proxy = Arc::new(build_dns_proxy(
-                &profile,
-                lists.clone(),
-                peer_ip,
-                dyn_routes.clone(),
-                &logs,
-                args.upstream_dns,
-            )?);
-            ip_cache = Some(proxy.ip_cache());
-            let serve = proxy.clone();
-            let rx = stop_rx.clone();
-            let listen = args.dns_listen;
-            dns_task = Some(tokio::spawn(async move {
-                let udp = serve.clone().serve_udp(listen, rx.clone());
-                let tcp = serve.serve_tcp(listen, rx);
-                tokio::select! {
-                    result = udp => result,
-                    result = tcp => result,
-                }
-            }));
-            println!("dns proxy listening on {listen}");
-        }
+        let proxy = Arc::new(build_dns_proxy(
+            &profile,
+            lists.clone(),
+            peer_ip,
+            server_ip,
+            dyn_routes.clone(),
+            &logs,
+            args.upstream_dns,
+            routing,
+        )?);
+        let ip_cache = Some(proxy.ip_cache());
+        let serve = proxy.clone();
+        let rx = stop_rx.clone();
+        let listen = args.dns_listen;
+        let dns_task = Some(tokio::spawn(async move {
+            let udp = serve.clone().serve_udp(listen, rx.clone());
+            let tcp = serve.serve_tcp(listen, rx);
+            tokio::select! {
+                result = udp => result,
+                result = tcp => result,
+            }
+        }));
+        println!("dns proxy listening on {listen}");
 
         let _dpi_guard = if args.dpi {
             match dpi::start(dpi::LinuxDpiConfig {
@@ -395,18 +393,25 @@ mod client {
         }
     }
 
-    /// Split routing: local DNS proxy that answers VPN domains through the
-    /// tunnel and injects the resolved `/32` routes.
+    /// Local DNS proxy for both Split and Full routing modes.
+    /// In Full mode, suppresses AAAA/HTTPS for VPN domains and uses tun_dns fallback.
+    #[allow(clippy::too_many_arguments)]
     fn build_dns_proxy(
         profile: &Profile,
         lists: Arc<ListStore>,
         vps_ip: Ipv4Addr,
+        server_ip: Ipv4Addr,
         routes: Arc<dyn RouteSink>,
         logs: &Arc<LogBuffer>,
         upstream_dns: Option<Ipv4Addr>,
+        routing: RoutingMode,
     ) -> Result<DnsProxy> {
         let vpn_dns_ip = profile.routing.vpn_dns.trim().parse::<Ipv4Addr>().ok();
-        let vpn_dns = SocketAddr::from((vpn_dns_ip.unwrap_or(Ipv4Addr::new(1, 1, 1, 1)), 53));
+        let vpn_dns = if let Some(ip) = vpn_dns_ip {
+            SocketAddr::from((ip, 53))
+        } else {
+            SocketAddr::from((server_ip, 53))
+        };
         if let Some(ip) = vpn_dns_ip {
             if !is_unsafe_ip(vps_ip, ip) {
                 routes.add_route(ip, 32, "vpn-dns");
@@ -417,7 +422,8 @@ mod client {
             .map(|ip| SocketAddr::from((ip, 53)))
             .unwrap_or_else(system_dns);
         let mut config = DnsConfig::new(vpn_dns, direct_dns, vps_ip);
-        config.routing_mode = RoutingMode::Split;
+        config.routing_mode = routing;
+        config.tun_dns = Some(SocketAddr::from((server_ip, 53)));
         DnsProxy::new(
             config,
             lists,

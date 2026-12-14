@@ -75,7 +75,7 @@ start_service() {
 
 	# Watchdog: applies /etc/hotplug-driven changes aside, this keeps dnsmasq
 	# pointed at the proxy ONLY while zguard-client is alive.
-	if [ -x "$DNS_WATCH" ] && [ "$mode" = "split" ] && [ "$dns_redirect" = "1" ]; then
+	if [ -x "$DNS_WATCH" ] && [ "$dns_redirect" = "1" ]; then
 		procd_open_instance dns-watch
 		procd_set_param command "$DNS_WATCH" loop
 		procd_set_param respawn

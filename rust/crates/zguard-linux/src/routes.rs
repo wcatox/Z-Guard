@@ -216,6 +216,7 @@ fn setup_nat_nft(ifname: &str) -> Result<()> {
          add rule inet {NAT_TABLE} forward iifname \"{ifname}\" accept\n\
          add rule inet {NAT_TABLE} forward oifname \"{ifname}\" accept\n\
          add rule inet {NAT_TABLE} forward oifname \"{ifname}\" tcp flags syn tcp option maxseg size set rt mtu\n\
+         add rule inet {NAT_TABLE} forward iifname \"{ifname}\" tcp flags syn tcp option maxseg size set rt mtu\n\
          add chain inet {NAT_TABLE} postrouting {{ type nat hook postrouting priority 100 ; }}\n\
          add rule inet {NAT_TABLE} postrouting oifname \"{ifname}\" masquerade\n"
     );
@@ -325,6 +326,20 @@ fn iptables_nat_rules(verb: &str, ifname: &str) -> Vec<Vec<String>> {
             verb.into(),
             "FORWARD".into(),
             "-o".into(),
+            ifname.into(),
+            "-p".into(),
+            "tcp".into(),
+            "--tcp-flags".into(),
+            "SYN,RST".into(),
+            "SYN".into(),
+            "-j".into(),
+            "TCPMSS".into(),
+            "--clamp-mss-to-pmtu".into(),
+        ],
+        vec![
+            verb.into(),
+            "FORWARD".into(),
+            "-i".into(),
             ifname.into(),
             "-p".into(),
             "tcp".into(),

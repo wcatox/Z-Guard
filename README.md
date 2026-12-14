@@ -32,10 +32,13 @@ WireGuard-совместимый протокол (`gotatun`) поверх об�
 
 **Z-Guard** объединяет собственный сервер на VPS и нативные клиенты для Windows, Android / Android TV, Linux Desktop и роутеров OpenWrt:
 
-- **Сервер на Linux VPS (`zguard-server`)** — написан на Rust поверх `gotatun` (WireGuard), поддерживает маскировку трафика `wgobfs` и `udp2icmp:cgnat` (в том числе одновременно в гибридном режиме), встроенную веб-панель управления на `10.66.66.1:8080` и консольное меню `zguard`.
+- **Сервер на Linux VPS (`zguard-server`)** — написан на Rust поверх `gotatun` (WireGuard), поддерживает маскировку трафика `wgobfs` и `udp2icmp:cgnat` (в том числе одновременно в гибридном режиме), встроенную веб-панель управления на `10.66.66.1:8080`, **встроенный DNS `10.66.66.1:53`** и консольное меню `zguard`.
 - **Клиент для Windows (`zguard-desktop`)** — нативное приложение с иконкой в трее, Wintun-адаптером, локальным DPI-движком (`zguard-dpi` на WinDivert с `zapret2`/`winws2`-совместимыми правилами), умным DNS (`127.0.0.1:53`, поддержка DoT/DoH/plain) и синхронизацией списков `CloudSync`.
-- **Клиент для Android и Android TV (`android`)** — приложение на базе `VpnService` и Rust JNI (`gotatun` + обфускация), с поддержкой смартфонов и ТВ-приставок (мультиархитектура `arm64-v8a` / `armeabi-v7a` / `x86_64`, `LEANBACK_LAUNCHER`, D-pad управление с пульта), импортом `zguard://`, умной маршрутизацией через Fake-IP (`198.18.0.0/15`), фильтром приложений и Smart DNS.
+- **Клиент для Android и Android TV (`android`)** — приложение на базе `VpnService` и Rust JNI (`gotatun` + обфускация), с поддержкой смартфонов и ТВ-приставок (мультиархитектура `arm64-v8a` / `armeabi-v7a` / `x86_64`, `LEANBACK_LAUNCHER`, D-pad управление с пульта), импортом `zguard://`, умной маршрутизацией через Fake-IP (`198.18.0.0/15`), фильтром приложений, Smart DNS и **плиткой быстрых настроек (Quick Settings Tile)** для переключения VPN из шторки уведомлений.
 - **Клиент для Linux Desktop и роутеров OpenWrt (`zguard-client`)** — нативный демон на Rust (`/dev/net/tun`, поддержка `x86_64`, `ARM`, `ARM64`, `MIPS` / `MIPSel`), пакеты `.deb` + `systemd` для ПК, а также пакеты `.ipk` (OpenWrt 23.05 / 24.10), `.apk` (25.x / snapshot) и веб-интерфейс **LuCI (`luci-app-zguard`)** с NAT для LAN-клиентов роутера.
+
+> [!NOTE]
+> **Оптимизация задержки (`fq_codel`).** Сервер и клиенты при необходимости настраивают `fq_codel` на туннельном интерфейсе и WAN для снижения джиттера и буферблота под нагрузкой (видео, торренты, игры).
 
 ---
 
@@ -166,6 +169,7 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/ins
 3. Вставьте ссылку **`zguard://...`** (или отсканируйте QR-код из веб-панели).
 4. Нажмите кнопку подключения и подтвердите системный запрос на создание VPN (`VpnService`).
 5. При необходимости выберите режим (**Умная (списки)** с Fake-IP или **Весь трафик**), транспорт (`Из профиля`, `ICMP CGNAT`, `UDP wgobfs`) и фильтр по приложениям.
+6. На смартфоне или планшете можно добавить **плитку быстрых настроек Z-Guard** в шторку Android и включать/выключать VPN одним тапом (первый запуск после установки нужно сделать из приложения для выдачи разрешения `VpnService`).
 
 > [!NOTE]
 > **Android AutoHostList (Probe).** Клиент раздаёт два разных Fake-IP-диапазона, чтобы разделить туннель и прямые подключения: `198.18.0.0/16` — адреса доменов из `vpn-domains.txt` и `autohostlist.txt`, трафик которых идёт **через WireGuard-туннель**; `198.19.0.0/16` — адреса для **прямой пробы (probe)** неизвестных зарубежных доменов: соединение идёт **напрямую мимо туннеля**, а при сбое или DPI-блокировке (таймаут / TCP `RST` после `ClientHello`) домен автоматически добавляется в `autohostlist.txt` и переводится в **WireGuard-туннель**. Благодаря этому маршрутизация настраивается автоматически, без ручного ведения списков.
@@ -206,10 +210,10 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/ins
 3. Откройте веб-интерфейс роутера **LuCI → VPN → Z-Guard**, вставьте ссылку `zguard://...`, выберите режим (`Split` / `Full`), включите **Masquerade LAN clients** и нажмите **Save & Apply**.
 
 > [!NOTE]
-> **fw3 / fw4 и Keenetic (Entware).** Пакеты одинаково работают с классическим **fw3** (iptables) и современным **fw4** (nftables): интерфейс `zg0`, маршруты и NAT настраиваются через `nftables`, а hotplug-скрипты `zguard` восстанавливают конфигурацию после `fw3`/`fw4 reload` и переподключения WAN. На **Keenetic** с установленным **Entware** тот же статический (`musl`) `zguard-client` запускается как демон Entware (`/opt/etc/init.d`) и использует NFQUEUE-обход DPI поверх транспортов `udp_wgobfs` / `icmp_cgnat` / `hybrid`.
+> **fw3 / fw4 и Keenetic (Entware).** Пакеты одинаково работают с классическим **fw3** (iptables) и современным **fw4** (nftables): интерфейс `zg0`, маршруты, NAT и симметричный MSS-клэмпинг (`iifname`/`oifname`) настраиваются автоматически, а hotplug-скрипты `zguard` восстанавливают конфигурацию после `fw3`/`fw4 reload` и переподключения WAN. На **Keenetic** с установленным **Entware** тот же статический (`musl`) `zguard-client` запускается как демон Entware (`/opt/etc/init.d`) и использует NFQUEUE-обход DPI поверх транспортов `udp_wgobfs` / `icmp_cgnat` / `hybrid`.
 
 > [!NOTE]
-> **Kernel WireGuard (kmod-wireguard).** На роутерах с установленным `kmod-wireguard` клиент автоматически использует встроенное в ядро WireGuard для криптографии (Generic Netlink `SET_DEVICE`), сохраняя обфускацию `wgobfs` / `icmp_cgnat` в userspace. Переключение движка: `--engine auto|kernel|userspace` (LuCI: *WireGuard engine*).
+> **DNS на роутере, низкий пинг Wi-Fi и Kernel WireGuard.** Начиная с `v1.2.0` локальный DNS-прокси роутера (`127.0.0.1:5353`) работает в **обоих режимах (`Split` и `Full`)**, использует встроенный DNS-форвардер на сервере (`10.66.66.1:53`) и отсекает `AAAA`/`HTTPS` для туннельных доменов — это исправляет работу Gemini/AI и убирает лишние задержки по Wi-Fi. Дополнительно на `zg0` включается **`fq_codel`** с пониженным `txqueuelen`, а в LuCI доступен просмотр логов (`/tmp/zguard-last.log`). На роутерах с установленным `kmod-wireguard` клиент автоматически использует встроенное в ядро WireGuard для криптографии (Generic Netlink `SET_DEVICE`), сохраняя обфускацию `wgobfs` / `icmp_cgnat` в userspace (`--engine auto|kernel|userspace`).
 
 > [!TIP]
 > Сервер и клиент также можно запускать в **Docker** (`docker/Dockerfile.server`, `docker/Dockerfile.client`, `docker/docker-compose.yml`).
@@ -228,22 +232,22 @@ Z-Guard/
 ├── docs/                          # Документация MkDocs Material
 │   ├── index.md
 │   └── oracle-cloud.md
-├── rust/                          # Cargo workspace (v1.1.0)
+├── rust/                          # Cargo workspace (v1.2.0)
 │   ├── crates/
 │   │   ├── zguard-proto/          # Протокол, ссылки zguard://, wgobfs, udp2icmp
 │   │   ├── zguard-core/           # Списки доменов, Smart DNS (DoT/DoH/plain), CloudSync
 │   │   ├── zguard-dpi/            # Локальный DPI-движок (WinDivert + парсер zapret2/Lua)
 │   │   ├── zguard-windows/        # Wintun-адаптер, маршруты iphlpapi, процессы
 │   │   ├── zguard-desktop/        # Windows GUI-клиент на iced + трей
-│   │   ├── zguard-linux/          # Linux / OpenWrt клиент (`zguard-client`, TUN + nftables)
+│   │   ├── zguard-linux/          # Linux / OpenWrt клиент (`zguard-client`, TUN/kmod-wg + fq_codel + nftables)
 │   │   ├── zguard-cli/            # Консольный клиент и диагностические пробы
-│   │   └── zguard-server/         # Сервер (gotatun + wgobfs/ICMP + axum веб-панель + updater)
+│   │   └── zguard-server/         # Сервер (gotatun + wgobfs/ICMP + DNS 10.66.66.1:53 + axum панель + updater)
 │   └── assets/                    # Fake TLS/QUIC/STUN/Discord бинарники и WinDivert lib/def
 ├── openwrt/                       # Пакеты OpenWrt (.ipk / .apk), procd, UCI и LuCI UI
 ├── linux/                         # Установщик, systemd-юнит и сборщик .deb для Linux Desktop
 ├── docker/                        # Dockerfile для сервера/клиента и docker-compose.yml
-└── android/                       # Android и Android TV клиент (Kotlin + VpnService)
-    ├── app/                       # UI, настройки, VPN-сервис
+└── android/                       # Android и Android TV клиент (Kotlin + VpnService + Quick Settings Tile)
+    ├── app/                       # UI, настройки, VPN-сервис, плитка шторки
     └── rust-jni/                  # Rust JNI-библиотета (gotatun + Fake-IP DNS + транспорт)
 ```
 
@@ -349,7 +353,7 @@ cd android
 <details>
 <summary><b>Как обновить сервер</b></summary>
 
-Подключитесь к VPS по SSH, запустите `zguard` и выберите пункт **6) Проверить и установить обновление с GitHub**, либо обновитесь из веб-панели `http://10.66.66.1:8080`. Настройки и клиенты в `/opt/zguard/panel.json` сохраняются.
+Подключитесь к VPS по SSH, запустите `zguard` и выберите пункт **6) Проверить и установить обновление с GitHub**, либо обновитесь из веб-панели `http://10.66.66.1:8080`. Настройки и клиенты в `/opt/zguard/panel.json` сохраняются. При обновлении до `v1.2.0` на сервере автоматически поднимается встроенный DNS-форвардер `10.66.66.1:53` и `fq_codel` на `zg0`.
 
 </details>
 
