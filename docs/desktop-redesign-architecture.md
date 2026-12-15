@@ -2,7 +2,7 @@
 
 > **Статус:** утверждённая архитектурная спецификация (реализация в `.rs` вынесена в следующий шаг).
 > **Активированные скиллы:** `caveman`, `caveman-explore`, `caveman-compress`, `cavecrew`, `caveman-help`, `unslop`, `rust-router`, `coding-guidelines`, `m15-anti-pattern`.
-> **Исходные требования:** [AGENTS.md](../AGENTS.md), план `implementation_plan.md`.
+> **Исходные требования:** [`AGENTS.md`](https://github.com/wcatox/Z-Guard/blob/main/AGENTS.md), план `implementation_plan.md`.
 
 ---
 
