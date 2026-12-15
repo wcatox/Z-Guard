@@ -16,6 +16,7 @@ WireGuard-совместимый протокол (`gotatun`) поверх об�
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [Скачать (Releases)](https://github.com/wcatox/Z-Guard/releases/latest) •
+[Интерфейс](#-интерфейс-v20) •
 [Возможности](#-что-это-и-как-работает) •
 [Режимы работы](#-режимы-маршрутизации-и-транспорты) •
 [Установка сервера](#часть-1-быстрое-развёртывание-сервера-vps) •
@@ -25,6 +26,18 @@ WireGuard-совместимый протокол (`gotatun`) поверх об�
 [Частые вопросы](#-частые-вопросы-и-решение-проблем)
 
 </div>
+
+---
+
+## 🎨 Интерфейс (v2.0)
+
+<table>
+  <tr>
+    <td align="center" width="39%"><b>Windows клиент (<code>Z-Guard.exe</code>)</b><br/><br/><img src="docs/assets/preview-windows.png" alt="Z-Guard Windows UI" width="100%"/></td>
+    <td align="center" width="39%"><b>Веб-панель сервера (<code>10.66.66.1:8080</code>)</b><br/><br/><img src="docs/assets/preview-panel.png" alt="Z-Guard Web Panel UI" width="100%"/></td>
+    <td align="center" width="22%"><b>Android / TV</b><br/><br/><img src="docs/assets/preview-android.png" alt="Z-Guard Android UI" width="185"/></td>
+  </tr>
+</table>
 
 ---
 
@@ -427,22 +440,23 @@ openssl pkeyutl -verify -pubin -inkey zguard-release.pub \
 
 ## 🛡 Проверка безопасности (VirusTotal)
 
-Результаты проверки бинарников предыдущего релиза v1.2.0 (для v2.0.0 ссылки обновляются после публикации релиза):
+Результаты проверки бинарников релиза **`v2.0.1`** ([контрольные суммы `SHA256SUMS.txt`](https://github.com/wcatox/Z-Guard/releases/tag/v2.0.1)):
 
 | Файл | Результат | Отчёт VirusTotal |
 | :--- | :--- | :--- |
-| `Z-Guard.exe` | **1 / 68** | [Открыть отчёт](https://www.virustotal.com/gui/file/4a3e2897fa82943c6be83391a06593d22ca93f80ee8831f603a7c2810167b87a) |
-| `Z-Guard-1.2.0-android.apk` | **0 / 67** | [Открыть отчёт](https://www.virustotal.com/gui/file/85e05566de6a77fa257c090ede77ff0e85e984f116a2aa95d2117c395f10295f) |
-| `zguard-client-linux-amd64` | **0 / 60** | [Открыть отчёт](https://www.virustotal.com/gui/file/f03f7f6235f54fbb4d1a81dc47a32f2863f700cac92cc6c2e7c51f59abf3d6e3) |
-| `zguard-client_1.2.0-1_amd64.deb` | **0 / 61** | [Открыть отчёт](https://www.virustotal.com/gui/file/542c2debded5b266465ad09cb9afa0ab52195c7577792de92d852270ebeb5621) |
-| `zguard-server-linux-amd64` | **0 / 64** | [Открыть отчёт](https://www.virustotal.com/gui/file/70a54c562d8cdefa380998438e2b7a063505f86d35703f6ede59e0f881963dd8) |
-| `Z-Guard-1.2.0-windows-x64.zip` | **2 / 66** | [Открыть отчёт](https://www.virustotal.com/gui/file/ce91782ec2e04bf8c7c6fd21ce38734a60d5dfa52675eb13d59cbd57bad78ff2) |
+| `Z-Guard-2.0.1-windows-x64-setup.exe` | **1 / 58** | [Открыть отчёт](https://www.virustotal.com/gui/file/6dad682ed60d3afea20887a65ef149c5019e38a372abc635168d4e69b5ebeab5) |
+| `Z-Guard.exe` *(Windows GUI)* | **1 / 69** | [Открыть отчёт](https://www.virustotal.com/gui/file/93218c26742c3cc82a4f73ba7b4ca57974f0521df0d8cc97ce4ac8afce14bbc6) |
+| `Z-Guard-2.0.1-windows-x64.zip` | **2 / 65** | [Открыть отчёт](https://www.virustotal.com/gui/file/142fd550aeffe52164b2028b1007b1efb68756e8a4a59d650fbe8b9f57eba2e8) |
+| `Z-Guard-2.0.1-android.apk` | **0 / 67** | [Открыть отчёт](https://www.virustotal.com/gui/file/f79db759f56a75c5ef9a8c74a3ca964d2c1bd9b5288b26dcf60de3c9c10fac7e) |
+| `zguard-client-linux-amd64` | **0 / 64** | [Открыть отчёт](https://www.virustotal.com/gui/file/0fa8d1c68f0e05efdd69deddc518e5d53c5d01f50ab65a4f6e849abe2085d5a0) |
+| `zguard-client_2.0.1-1_amd64.deb` | **0 / 47** | [Открыть отчёт](https://www.virustotal.com/gui/file/c8a96c7c9f41c42226c4eb6c92e5360fb7c66b28cd635529a31b246e608ed2fb) |
+| `zguard-server-linux-amd64` | **0 / 64** | [Открыть отчёт](https://www.virustotal.com/gui/file/24004109c415762626dd80766fd309344821661034f8c53a5fcee9362ecc42cd) |
 
 <details>
 <summary><b>Пояснение по единичным срабатываниям (False Positives)</b></summary>
 
-- **Kaspersky (`Not-a-virus:HEUR:RiskTool.Multi.WinDivert.gen`) и Elastic (`Windows.Rootkit.WinDivert`)** — классическая реакция на легитимный драйвер перехвата пакетов **WinDivert** (`WinDivert64.sys`), который необходим для локального обхода DPI. Это стандартное поведение для любых утилит на базе WinDivert (`zapret`, `GoodbyeDPI` и т.п.).
-- **Microsoft (`Trojan:Win32/Wacatac.B!ml` / `Trojan:Script/Wacatac.B!ml`)** — машинно-обучаемая эвристика (`!ml`) Defender на новый неподписанный Rust-бинарник (в серверном ELF также срабатывает на встроенный HTML/JS веб-панели). Весь исходный код открыт в этом репозитории и собирается прозрачно через GitHub Actions.
+- **Kaspersky (`Not-a-virus:HEUR:RiskTool.Multi.WinDivert.gen`) и Elastic (`Windows.Rootkit.WinDivert`)** — классическая реакция в архиве `Z-Guard-2.0.1-windows-x64.zip` на легитимный драйвер перехвата пакетов **WinDivert** (`WinDivert64.sys`), который необходим для локального обхода DPI. Это стандартное поведение для любых утилит на базе WinDivert (`zapret`, `GoodbyeDPI` и т.п.).
+- **Microsoft (`Trojan:Win32/Wacatac.B!ml`) и SecureAge (`Malicious`)** — машинно-обучаемая эвристика на новый неподписанный цифровой подписью EV бинарник (`Z-Guard.exe` / установщик Inno Setup `setup.exe`). Весь исходный код открыт в этом репозитории и собирается прозрачно через GitHub Actions.
 
 </details>
 
