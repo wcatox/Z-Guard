@@ -104,6 +104,7 @@ mod client {
             args.engine, args.mode, args.transport, args.ifname
         ));
         let res = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()?
             .block_on(run(args));

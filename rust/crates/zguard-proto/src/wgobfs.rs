@@ -19,6 +19,7 @@
 //! | cookie     | 66        | 66         | 94..=110            |
 
 use std::borrow::Cow;
+use std::sync::atomic::{self, Ordering};
 
 use aes_gcm::{
     aead::{rand_core::RngCore, Aead, OsRng},
@@ -42,6 +43,17 @@ pub const DEFAULT_PAD_MAX: usize = 16;
 /// `wgobfs` refuses to encrypt payloads of this size or larger.
 pub const MAX_PLAINTEXT: usize = 65_506;
 
+/// Securely zeroize a byte slice using a compiler fence to prevent optimization.
+/// In a crate that forbids unsafe code, this is the best-effort approach.
+/// For stronger guarantees, the crate would need to allow unsafe or use the `zeroize` crate.
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        *byte = 0;
+    }
+    atomic::compiler_fence(Ordering::SeqCst);
+}
+
 /// Errors produced while configuring or running `wgobfs`.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum WgObfsError {
@@ -56,9 +68,9 @@ pub enum WgObfsError {
 }
 
 /// A configured `wgobfs` instance.
-#[derive(Clone)]
 pub struct WgObfs {
     key: [u8; 16],
+    cipher: Aes128Gcm,
     padmin: usize,
     padmax: usize,
 }
@@ -67,6 +79,7 @@ impl std::fmt::Debug for WgObfs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WgObfs")
             .field("key", &"<redacted>")
+            .field("cipher", &"<redacted>")
             .field("padmin", &self.padmin)
             .field("padmax", &self.padmax)
             .finish()
@@ -94,8 +107,11 @@ impl WgObfs {
         hkdf.expand(&[], &mut key)
             .map_err(|_| WgObfsError::Crypto)?;
 
+        let cipher = Aes128Gcm::new_from_slice(&key).map_err(|_| WgObfsError::Crypto)?;
+
         Ok(Self {
             key,
+            cipher,
             padmin,
             padmax,
         })
@@ -110,7 +126,15 @@ impl WgObfs {
     pub fn padding(&self) -> (usize, usize) {
         (self.padmin, self.padmax)
     }
+}
 
+impl Drop for WgObfs {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.key);
+    }
+}
+
+impl WgObfs {
     /// Transform an outgoing WireGuard datagram.
     ///
     /// Handshake messages are encrypted; transport data, keepalives and any
@@ -142,10 +166,17 @@ impl WgObfs {
         let mut iv = [0u8; IV_LEN];
         rng.fill_bytes(&mut iv);
 
-        let mut pad = vec![0u8; pad_len];
-        rng.fill_bytes(&mut pad);
-
-        self.seal_fixed(payload, &iv, &pad)
+        if pad_len <= DEFAULT_PAD_MAX {
+            let mut stack_pad = [0u8; DEFAULT_PAD_MAX];
+            rng.fill_bytes(&mut stack_pad[..pad_len]);
+            self.seal_fixed(payload, &iv, &stack_pad[..pad_len])
+        } else {
+            let mut heap_pad = vec![0u8; pad_len];
+            rng.fill_bytes(&mut heap_pad);
+            let result = self.seal_fixed(payload, &iv, &heap_pad);
+            zeroize_bytes(&mut heap_pad);
+            result
+        }
     }
 
     /// Deterministic encryption used by tests: caller controls IV and padding.
@@ -164,11 +195,13 @@ impl WgObfs {
         plaintext.extend_from_slice(payload);
         plaintext.extend_from_slice(pad);
 
-        let cipher = Aes128Gcm::new_from_slice(&self.key).map_err(|_| WgObfsError::Crypto)?;
         let nonce = Nonce::from_slice(iv);
-        let ct_and_tag = cipher
+        let ct_and_tag = self
+            .cipher
             .encrypt(nonce, plaintext.as_ref())
             .map_err(|_| WgObfsError::Crypto)?;
+
+        zeroize_bytes(&mut plaintext);
 
         // `aes-gcm` returns ciphertext || tag. The zapret2 wire format is
         // iv || tag || ciphertext.
@@ -197,8 +230,8 @@ impl WgObfs {
         ct_and_tag.extend_from_slice(ciphertext);
         ct_and_tag.extend_from_slice(tag);
 
-        let cipher = Aes128Gcm::new_from_slice(&self.key).ok()?;
-        let plaintext = cipher
+        let mut plaintext = self
+            .cipher
             .decrypt(Nonce::from_slice(iv), ct_and_tag.as_ref())
             .ok()?;
 
@@ -209,7 +242,9 @@ impl WgObfs {
         if len > plaintext.len() - 2 {
             return None;
         }
-        Some(plaintext[2..2 + len].to_vec())
+        let result = plaintext[2..2 + len].to_vec();
+        zeroize_bytes(&mut plaintext);
+        Some(result)
     }
 
     /// True when `len` could be a `wgobfs` ciphertext produced with this
@@ -352,5 +387,30 @@ mod tests {
             hex::encode(ct),
             "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"
         );
+    }
+
+    #[test]
+    fn zeroize_bytes_clears_buffer() {
+        let mut buf = [0xAAu8; 32];
+        zeroize_bytes(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn key_matches_hkdf_test_vectors() {
+        let obfs = WgObfs::new("mycoolpassword").unwrap();
+        assert_eq!(hex::encode(obfs.key()), "ef3dd2cae9367ddb761568417c2482a5");
+
+        let obfs = WgObfs::new("test-secret").unwrap();
+        assert_eq!(hex::encode(obfs.key()), "5c21516ceb2e58cfe8e5e89bf50daffa");
+    }
+
+    #[test]
+    fn debug_hides_key() {
+        let obfs = WgObfs::new("secret").unwrap();
+        let debug_str = format!("{:?}", obfs);
+        assert!(debug_str.contains("<redacted>"));
+        assert!(!debug_str.contains("secret"));
+        assert!(!debug_str.contains("736563726574"));
     }
 }

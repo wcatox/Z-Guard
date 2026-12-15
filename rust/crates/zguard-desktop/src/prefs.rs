@@ -15,6 +15,8 @@ pub struct UiPrefs {
     pub auto_connect: bool,
     pub start_minimized: bool,
     pub minimize_to_tray: bool,
+    pub hide_profile_details: bool,
+    pub hide_doh_notice: bool,
 }
 
 impl Default for UiPrefs {
@@ -27,6 +29,8 @@ impl Default for UiPrefs {
             auto_connect: false,
             start_minimized: false,
             minimize_to_tray: true,
+            hide_profile_details: false,
+            hide_doh_notice: false,
         }
     }
 }

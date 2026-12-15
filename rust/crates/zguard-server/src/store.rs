@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -155,7 +156,7 @@ fn default_keepalive() -> u16 {
 pub struct Store {
     path: PathBuf,
     web_port: u16,
-    inner: RwLock<PanelConfig>,
+    inner: RwLock<Arc<PanelConfig>>,
 }
 
 impl Store {
@@ -187,7 +188,7 @@ impl Store {
             let store = Arc::new(Self {
                 path: path.to_path_buf(),
                 web_port,
-                inner: RwLock::new(cfg),
+                inner: RwLock::new(Arc::new(cfg)),
             });
             store.save()?;
             return Ok(store);
@@ -274,7 +275,7 @@ impl Store {
         let store = Arc::new(Self {
             path: path.to_path_buf(),
             web_port,
-            inner: RwLock::new(cfg),
+            inner: RwLock::new(Arc::new(cfg)),
         });
         store.save()?;
 
@@ -302,14 +303,17 @@ impl Store {
         self.web_port
     }
 
-    pub fn snapshot(&self) -> PanelConfig {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+    pub fn snapshot(&self) -> Arc<PanelConfig> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&guard)
     }
 
     pub fn write<R>(&self, f: impl FnOnce(&mut PanelConfig) -> Result<R>) -> Result<R> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let res = f(&mut guard)?;
-        save_config_to_path(&self.path, &guard)?;
+        let mut next = (**guard).clone();
+        let res = f(&mut next)?;
+        save_config_to_path(&self.path, &next)?;
+        *guard = Arc::new(next);
         Ok(res)
     }
 
@@ -411,6 +415,9 @@ pub fn gen_wg_keypair() -> (String, String) {
     let mut raw = [0u8; 32];
     OsRng.fill_bytes(&mut raw);
     let secret = StaticSecret::from(raw);
+    raw.fill(0);
+    std::hint::black_box(&raw);
+    compiler_fence(Ordering::SeqCst);
     let public = PublicKey::from(&secret);
     (
         STANDARD.encode(secret.to_bytes()),
@@ -483,7 +490,8 @@ fn derive_hash(pass: &str, salt: &str) -> String {
     let mut cur = pass.as_bytes().to_vec();
     let key = salt.as_bytes();
     for _ in 0..10_000 {
-        let mut mac = HmacSha256::new_from_slice(key).expect("HMAC key");
+        let mut mac =
+            HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any length");
         mac.update(&cur);
         cur = mac.finalize().into_bytes().to_vec();
     }
@@ -492,25 +500,32 @@ fn derive_hash(pass: &str, salt: &str) -> String {
 
 pub fn sign_session(secret: &str, user: &str, exp: i64) -> String {
     let payload = format!("{user}|{exp}");
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC key");
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+        .expect("HMAC-SHA256 accepts keys of any length");
     mac.update(payload.as_bytes());
     let sig = hex::encode(mac.finalize().into_bytes());
     format!("{payload}|{sig}")
 }
 
 pub fn verify_session(secret: &str, cookie_val: &str) -> bool {
-    let parts: Vec<&str> = cookie_val.split('|').collect();
-    if parts.len() != 3 {
+    let mut it = cookie_val.splitn(3, '|');
+    let (Some(user), Some(exp_raw), Some(sig_hex)) = (it.next(), it.next(), it.next()) else {
+        return false;
+    };
+    if user.is_empty() || sig_hex.contains('|') {
         return false;
     }
-    let Ok(exp) = parts[1].parse::<i64>() else {
+    let Ok(exp) = exp_raw.parse::<i64>() else {
         return false;
     };
     if unix_now() > exp {
         return false;
     }
-    let want = sign_session(secret, parts[0], exp);
-    ct_eq(want.as_bytes(), cookie_val.as_bytes())
+    let want = sign_session(secret, user, exp);
+    let Some((_, want_sig)) = want.rsplit_once('|') else {
+        return false;
+    };
+    ct_eq(want_sig.as_bytes(), sig_hex.as_bytes())
 }
 
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -726,4 +741,89 @@ fn default_smart_list() -> Vec<String> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_session_valid() {
+        let secret = "test-secret";
+        let user = "admin";
+        let exp = unix_now() + 3600;
+        let token = sign_session(secret, user, exp);
+        assert!(verify_session(secret, &token));
+    }
+
+    #[test]
+    fn test_verify_session_expired() {
+        let secret = "test-secret";
+        let user = "admin";
+        let exp = unix_now() - 3600;
+        let token = sign_session(secret, user, exp);
+        assert!(!verify_session(secret, &token));
+    }
+
+    #[test]
+    fn test_verify_session_fake_sig() {
+        let secret = "test-secret";
+        let user = "admin";
+        let exp = unix_now() + 3600;
+        let mut token = sign_session(secret, user, exp);
+        token.push('x');
+        assert!(!verify_session(secret, &token));
+    }
+
+    #[test]
+    fn test_verify_session_empty_user() {
+        let secret = "test-secret";
+        let exp = unix_now() + 3600;
+        let payload = format!("|{exp}");
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(payload.as_bytes());
+        let sig = hex::encode(mac.finalize().into_bytes());
+        let token = format!("{payload}|{sig}");
+        assert!(!verify_session(secret, &token));
+    }
+
+    #[test]
+    fn test_verify_session_extra_pipe() {
+        let secret = "test-secret";
+        let user = "admin";
+        let exp = unix_now() + 3600;
+        let token = sign_session(secret, user, exp);
+        let bad_token = format!("{token}|extra");
+        assert!(!verify_session(secret, &bad_token));
+    }
+
+    #[test]
+    fn test_store_cow_snapshot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.json");
+        let store = Store::load_or_init(&path, 8080).unwrap();
+
+        let snap1 = store.snapshot();
+        let old_ptr = Arc::as_ptr(&snap1);
+
+        store
+            .write(|cfg| {
+                cfg.admin_user = "newadmin".to_string();
+                Ok(())
+            })
+            .unwrap();
+
+        let snap2 = store.snapshot();
+        let new_ptr = Arc::as_ptr(&snap2);
+
+        assert_ne!(
+            old_ptr, new_ptr,
+            "snapshot() after write() must return new Arc"
+        );
+        assert_eq!(snap1.admin_user, "admin", "old snapshot must not mutate");
+        assert_eq!(
+            snap2.admin_user, "newadmin",
+            "new snapshot must reflect write"
+        );
+    }
 }

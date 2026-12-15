@@ -109,11 +109,11 @@ fn is_authed(headers: &HeaderMap, store: &Store) -> bool {
     let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let secret = store.snapshot().session_secret;
+    let cfg = store.snapshot();
     for part in cookie_hdr.split(';') {
         let part = part.trim();
         if let Some(val) = part.strip_prefix("zg_sess=") {
-            if verify_session(&secret, val) {
+            if verify_session(&cfg.session_secret, val) {
                 return true;
             }
         }
@@ -149,8 +149,6 @@ async fn login_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<LoginReq>,
 ) -> Response {
-    // Key strictly on the peer socket address; X-Forwarded-For is intentionally
-    // ignored so a client cannot spoof its way past the throttle.
     let ip = peer.ip();
     let now = unix_now();
     {
@@ -172,7 +170,9 @@ async fn login_handler(
         }
     }
     let cfg = st.store.snapshot();
-    if req.user != cfg.admin_user || !verify_pass(&req.pass, &cfg.admin_pass_hash) {
+    let user_mismatch = !ct_eq(req.user.as_bytes(), cfg.admin_user.as_bytes());
+    let pass_mismatch = !verify_pass(&req.pass, &cfg.admin_pass_hash);
+    if user_mismatch || pass_mismatch {
         let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
         let entry = g.entry(ip).or_insert((0, 0));
         entry.0 = entry.0.saturating_add(1);
@@ -195,7 +195,7 @@ async fn login_handler(
     }
     let exp = now + 7 * 86400;
     let tok = sign_session(&cfg.session_secret, &req.user, exp);
-    let cookie = format!("zg_sess={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800");
+    let cookie = format!("zg_sess={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800");
     (
         StatusCode::OK,
         [(header::SET_COOKIE, cookie)],
@@ -209,7 +209,7 @@ async fn logout_handler() -> Response {
         StatusCode::OK,
         [(
             header::SET_COOKIE,
-            "zg_sess=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".to_string(),
+            "zg_sess=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0".to_string(),
         )],
         Json(json!({ "ok": true })),
     )
@@ -242,7 +242,6 @@ async fn status_handler(State(st): State<AppState>, headers: HeaderMap) -> Respo
             "id": c.id,
             "name": c.name,
             "ip": c.ip,
-            "priv_key": c.priv_key,
             "pub_key": c.pub_key,
             "enabled": c.enabled,
             "created_at": c.created_at,
@@ -492,7 +491,8 @@ async fn get_lists_handler(State(st): State<AppState>, headers: HeaderMap) -> Re
     if !is_authed(&headers, &st.store) {
         return unauth();
     }
-    Json(st.store.snapshot().lists).into_response()
+    let cfg = st.store.snapshot();
+    Json(&cfg.lists).into_response()
 }
 
 async fn save_lists_handler(
@@ -630,10 +630,9 @@ async fn set_password_handler(
     }) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    // The secret just rotated, so hand the current admin a fresh valid cookie.
     let cfg = st.store.snapshot();
     let tok = sign_session(&cfg.session_secret, &cfg.admin_user, unix_now() + 7 * 86400);
-    let cookie = format!("zg_sess={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800");
+    let cookie = format!("zg_sess={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800");
     (
         StatusCode::OK,
         [(header::SET_COOKIE, cookie)],
@@ -682,7 +681,7 @@ async fn sub_get_handler(
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
     match file.as_str() {
-        "bundle.json" => Json(cfg.lists).into_response(),
+        "bundle.json" => Json(&cfg.lists).into_response(),
         "vpn-domains.txt" => plain_list(&cfg.lists.vpn),
         "direct-dpi.txt" => plain_list(&cfg.lists.direct),
         "smart-dns-domains.txt" => plain_list(&cfg.lists.smart),

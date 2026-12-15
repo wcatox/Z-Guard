@@ -106,6 +106,11 @@ fn main() -> Result<()> {
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .worker_threads(
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2),
+        )
         .build()?
         .block_on(run_server(cli, store))
 }

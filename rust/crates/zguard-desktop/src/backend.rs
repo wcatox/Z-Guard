@@ -91,6 +91,7 @@ impl Backend {
             .name("zguard-engine".into())
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
                     .enable_all()
                     .build()
                     .expect("tokio runtime");

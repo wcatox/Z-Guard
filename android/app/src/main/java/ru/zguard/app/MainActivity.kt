@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.UiModeManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -25,8 +26,10 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.LruCache
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -41,29 +44,28 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 
 object ZColors {
-    val BG = Color.parseColor("#0C0D0F")
-    val TOPBAR = Color.parseColor("#101114")
-    val NAV = Color.parseColor("#111317")
-    val SURFACE = Color.parseColor("#15171C")
-    val ELEVATED = Color.parseColor("#1B1E24")
-    val INPUT = Color.parseColor("#0E0F13")
-    val LOG_BG = Color.parseColor("#090A0D")
-    val TEAL = Color.parseColor("#14B8A6")
-    val GREEN = Color.parseColor("#1AAD68")
-    val GREEN_DARK = Color.parseColor("#189259")
-    val GREEN_BRIGHT = Color.parseColor("#00E676")
-    val GREEN_SOFT = Color.argb(30, 26, 173, 104)
-    val GREEN_BORDER = Color.argb(95, 26, 173, 104)
-    val SEG_ACTIVE = Color.parseColor("#18221E")
-    val WARN = Color.parseColor("#D99B26")
-    val WARN_SOFT = Color.argb(36, 217, 155, 38)
-    val ERR = Color.parseColor("#E05257")
-    val ERR_SOFT = Color.argb(36, 224, 82, 87)
-    val T1 = Color.parseColor("#EDEEF1")
-    val T2 = Color.parseColor("#9EA3AE")
-    val T3 = Color.parseColor("#6C7280")
-    val BORDER = Color.argb(22, 255, 255, 255)
-    val BORDER_STRONG = Color.argb(44, 255, 255, 255)
+    val BG = Color.parseColor("#0F1012")
+    val TOPBAR = Color.parseColor("#131417")
+    val NAV = Color.parseColor("#131417")
+    val SURFACE = Color.parseColor("#181A1D")
+    val ELEVATED = Color.parseColor("#212428")
+    val INPUT = Color.parseColor("#101214")
+    val LOG_BG = Color.parseColor("#101214")
+    val BORDER = Color.argb(18, 255, 255, 255)
+    val BORDER_STRONG = Color.argb(36, 255, 255, 255)
+    val T1 = Color.parseColor("#EFEFF1")
+    val T2 = Color.parseColor("#9EA3AD")
+    val T3 = Color.parseColor("#6E737D")
+    val BRAND = Color.parseColor("#10E07A")
+    val BRAND_HOVER = Color.parseColor("#28EB8B")
+    val BRAND_PRESS = Color.parseColor("#0BC469")
+    val BRAND_INK = Color.parseColor("#09110D")
+    val BRAND_FOCUS = Color.argb(140, 16, 224, 122)
+    val WARN = Color.parseColor("#E5A93C")
+    val ERR = Color.parseColor("#E55353")
+    val STATUS_ON = Color.parseColor("#2AD67E")
+    val STATUS_WAIT = Color.parseColor("#E5A93C")
+    val STATUS_OFF = Color.parseColor("#E55C58")
 }
 
 data class AppEntry(val label: String, val pkg: String, val info: ApplicationInfo)
@@ -77,6 +79,7 @@ class MainActivity : AppCompatActivity() {
     private var activeTab = 0
     private val tabContainers = mutableListOf<View>()
     private val navItems = mutableListOf<Triple<LinearLayout, ImageView, TextView>>()
+    private val navIndicators = mutableListOf<View>()
 
     private lateinit var topBar: LinearLayout
     private lateinit var bottomNav: LinearLayout
@@ -235,6 +238,13 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            iconCache.evictAll()
+        }
+    }
+
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun isTvMode(): Boolean {
@@ -247,7 +257,7 @@ class MainActivity : AppCompatActivity() {
         view.isFocusableInTouchMode = false
         view.onFocusChangeListener = View.OnFocusChangeListener { v, hasFocus ->
             if (hasFocus && (isTvMode() || !v.isInTouchMode)) {
-                v.foreground = boxBg(Color.TRANSPARENT, ZColors.TEAL, 2, 12)
+                v.foreground = boxBg(Color.TRANSPARENT, ZColors.BRAND, 2, 12)
                 v.elevation = dp(6).toFloat()
             } else {
                 v.foreground = null
@@ -255,6 +265,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return view
+    }
+
+    private fun attachPressFeedback(view: View) {
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN ->
+                    v.animate().scaleX(0.97f).scaleY(0.97f).alpha(0.92f).setDuration(80).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120).start()
+            }
+            false
+        }
     }
 
     private fun linkHorizontalFocus(vararg views: View) {
@@ -297,7 +319,7 @@ class MainActivity : AppCompatActivity() {
     private fun cardLayout(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(16), dp(14), dp(16), dp(16))
-        background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 14)
+        background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 12)
     }
 
     private fun sectionTitle(txt: String): TextView = TextView(this).apply {
@@ -336,9 +358,9 @@ class MainActivity : AppCompatActivity() {
         textSize = 13.5f
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
-        setTextColor(if (primary) Color.WHITE else ZColors.T1)
+        setTextColor(if (primary) ZColors.BRAND_INK else ZColors.T1)
         background = if (primary) {
-            rippleDrawable(ZColors.GREEN_DARK, ZColors.GREEN_BORDER, 10)
+            rippleDrawable(ZColors.BRAND, Color.TRANSPARENT, 10)
         } else {
             rippleDrawable(ZColors.ELEVATED, ZColors.BORDER_STRONG, 10)
         }
@@ -347,6 +369,7 @@ class MainActivity : AppCompatActivity() {
         isFocusable = true
         setOnClickListener { onClick() }
         makeDpadFocusable(this)
+        attachPressFeedback(this)
     }
 
     private fun lpMatch(topDp: Int = 0, bottomDp: Int = 0): LinearLayout.LayoutParams =
@@ -387,9 +410,9 @@ class MainActivity : AppCompatActivity() {
         })
         titleCol.addView(TextView(this).apply {
             val ver = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.0"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "2.0.0"
             } catch (_: Exception) {
-                "1.2.0"
+                "2.0.0"
             }
             text = "v$ver • gotatun • Hybrid Obfs"
             textSize = 11f
@@ -441,6 +464,14 @@ class MainActivity : AppCompatActivity() {
                 isFocusable = true
                 setOnClickListener { selectTab(idx) }
                 makeDpadFocusable(this)
+                attachPressFeedback(this)
+            }
+            val indicator = View(this).apply {
+                setBackgroundColor(ZColors.BRAND)
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(2)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    bottomMargin = dp(3)
+                }
             }
             val iv = ImageView(this).apply {
                 setImageResource(iconRes)
@@ -452,8 +483,10 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER
                 setPadding(0, dp(3), 0, 0)
             }
+            btn.addView(indicator)
             btn.addView(iv)
             btn.addView(tv)
+            navIndicators += indicator
             navItems += Triple(btn, iv, tv)
             nav.addView(btn)
         }
@@ -462,16 +495,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun selectTab(idx: Int) {
+        val dir = when {
+            idx > activeTab -> 1
+            idx < activeTab -> -1
+            else -> 0
+        }
         activeTab = idx
         tabContainers.forEachIndexed { i, v ->
-            v.visibility = if (i == idx) View.VISIBLE else View.GONE
+            v.animate().cancel()
+            if (i == idx) {
+                v.visibility = View.VISIBLE
+                v.alpha = 0f
+                v.translationX = dir * dp(24).toFloat()
+                v.animate()
+                    .alpha(1f)
+                    .translationX(0f)
+                    .setDuration(180)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            } else {
+                v.visibility = View.GONE
+                v.alpha = 1f
+                v.translationX = 0f
+            }
         }
         navItems.forEachIndexed { i, (wrap, iv, tv) ->
             val on = i == idx
-            wrap.background = if (on) boxBg(ZColors.GREEN_SOFT, ZColors.GREEN_BORDER, 1, 10) else null
-            iv.imageTintList = ColorStateList.valueOf(if (on) ZColors.GREEN else ZColors.T3)
+            wrap.background = if (on) boxBg(ZColors.ELEVATED, ZColors.BORDER_STRONG, 1, 10) else null
+            iv.imageTintList = ColorStateList.valueOf(if (on) ZColors.BRAND else ZColors.T3)
             tv.setTextColor(if (on) ZColors.T1 else ZColors.T3)
             tv.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            navIndicators[i].visibility = if (on) View.VISIBLE else View.INVISIBLE
         }
         if (idx == 1) refreshSyncCountsFromDisk()
     }
@@ -530,19 +584,21 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { onConnectToggle() }
             makeDpadFocusable(this)
         }
+        connectBtn.background = rippleDrawable(ZColors.BRAND, Color.TRANSPARENT, 11)
         connectBtnIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_power)
-            imageTintList = ColorStateList.valueOf(Color.WHITE)
+            imageTintList = ColorStateList.valueOf(ZColors.BRAND_INK)
             layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(8) }
         }
         connectBtnLabel = TextView(this).apply {
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+            setTextColor(ZColors.BRAND_INK)
             letterSpacing = 0.04f
         }
         connectBtn.addView(connectBtnIcon)
         connectBtn.addView(connectBtnLabel)
+        attachPressFeedback(connectBtn)
         heroCard.addView(connectBtn, lpMatch(0, 14))
 
         // Metrics 2x2 grid
@@ -593,6 +649,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 makeDpadFocusable(this)
+                attachPressFeedback(this)
             }
             transportButtons += b
             trSegWrap.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -668,7 +725,7 @@ class MainActivity : AppCompatActivity() {
         val cur = prefs.transportOverride
         transportButtons.forEachIndexed { idx, b ->
             val on = keys[idx] == cur
-            b.background = if (on) boxBg(ZColors.SEG_ACTIVE, ZColors.GREEN_BORDER, 1, 8) else null
+            b.background = if (on) boxBg(ZColors.ELEVATED, ZColors.BORDER_STRONG, 1, 8) else null
             b.setTextColor(if (on) ZColors.T1 else ZColors.T2)
             b.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         }
@@ -703,6 +760,8 @@ class MainActivity : AppCompatActivity() {
                     prefs.routingMode = key
                     refreshRouteModeButtons()
                 }
+                makeDpadFocusable(this)
+                attachPressFeedback(this)
             }
             routeModeButtons += b
             segWrap.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -723,9 +782,10 @@ class MainActivity : AppCompatActivity() {
             text = "Автосинхронизация списков с панели (/sub/<token>)"
             textSize = 13f
             setTextColor(ZColors.T1)
-            buttonTintList = ColorStateList.valueOf(ZColors.GREEN)
+            buttonTintList = ColorStateList.valueOf(ZColors.BRAND)
             isChecked = prefs.cloudSync
             setOnCheckedChangeListener { _, isChecked -> prefs.cloudSync = isChecked }
+            attachPressFeedback(this)
         }
         syncCard.addView(cloudSyncCheck)
 
@@ -734,7 +794,7 @@ class MainActivity : AppCompatActivity() {
             text = "Автообучение (autohostlist)"
             textSize = 13f
             setTextColor(ZColors.T1)
-            buttonTintList = ColorStateList.valueOf(ZColors.GREEN)
+            buttonTintList = ColorStateList.valueOf(ZColors.BRAND)
             isChecked = prefs.autohostlistEnabled
             setOnCheckedChangeListener { _, isChecked ->
                 if (prefs.autohostlistEnabled != isChecked) {
@@ -745,6 +805,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             makeDpadFocusable(this)
+            attachPressFeedback(this)
         }
         syncCard.addView(autohostlistCheck, lpMatch(2, 0))
         syncCard.addView(TextView(this).apply {
@@ -801,15 +862,19 @@ class MainActivity : AppCompatActivity() {
             text = "+ Telegram / Discord"
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ZColors.GREEN)
+            setTextColor(ZColors.BRAND_INK)
             setPadding(dp(8), dp(4), dp(8), dp(4))
-            background = rippleDrawable(ZColors.GREEN_SOFT, ZColors.GREEN_BORDER, 7)
+            background = rippleDrawable(ZColors.BRAND, Color.TRANSPARENT, 7)
+            isClickable = true
+            isFocusable = true
             setOnClickListener {
                 val cur = subnetsEdit.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }.toMutableSet()
                 cur.addAll(ZGuardPrefs.DEFAULT_TG_DC_SUBNETS)
                 subnetsEdit.setText(cur.joinToString("\n"))
                 toast("Добавлены подсети Telegram и Discord")
             }
+            makeDpadFocusable(this)
+            attachPressFeedback(this)
         }
         subHead.addView(presetSubBtn)
         edCard.addView(subHead)
@@ -845,7 +910,7 @@ class MainActivity : AppCompatActivity() {
         val isFull = prefs.routingMode == "full"
         routeModeButtons.forEachIndexed { idx, b ->
             val on = (idx == 0 && !isFull) || (idx == 1 && isFull)
-            b.background = if (on) boxBg(ZColors.SEG_ACTIVE, ZColors.GREEN_BORDER, 1, 8) else null
+            b.background = if (on) boxBg(ZColors.ELEVATED, ZColors.BORDER_STRONG, 1, 8) else null
             b.setTextColor(if (on) ZColors.T1 else ZColors.T2)
             b.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         }
@@ -882,6 +947,8 @@ class MainActivity : AppCompatActivity() {
                     prefs.appSplitMode = key
                     refreshAppModeButtons()
                 }
+                makeDpadFocusable(this)
+                attachPressFeedback(this)
             }
             appModeButtons += b
             segWrap.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -934,7 +1001,7 @@ class MainActivity : AppCompatActivity() {
         val isOnly = prefs.appSplitMode == "only"
         appModeButtons.forEachIndexed { idx, b ->
             val on = (idx == 0 && !isOnly) || (idx == 1 && isOnly)
-            b.background = if (on) boxBg(ZColors.SEG_ACTIVE, ZColors.GREEN_BORDER, 1, 8) else null
+            b.background = if (on) boxBg(ZColors.ELEVATED, ZColors.BORDER_STRONG, 1, 8) else null
             b.setTextColor(if (on) ZColors.T1 else ZColors.T2)
             b.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         }
@@ -1077,7 +1144,7 @@ class MainActivity : AppCompatActivity() {
                 textCol.addView(pkgView)
 
                 chkView = CheckBox(this@MainActivity).apply {
-                    buttonTintList = ColorStateList.valueOf(ZColors.GREEN)
+                    buttonTintList = ColorStateList.valueOf(ZColors.BRAND)
                     isFocusable = false
                     isClickable = false
                 }
@@ -1085,6 +1152,7 @@ class MainActivity : AppCompatActivity() {
                 row.addView(textCol)
                 row.addView(chkView)
                 row.tag = arrayOf(iconView, titleView, pkgView, chkView)
+                makeDpadFocusable(row)
             } else {
                 row = convertView as LinearLayout
                 @Suppress("UNCHECKED_CAST")
@@ -1101,8 +1169,8 @@ class MainActivity : AppCompatActivity() {
             val selected = prefs.appPackages.contains(item.pkg)
             chkView.isChecked = selected
             row.background = boxBg(
-                if (selected) ZColors.SEG_ACTIVE else ZColors.SURFACE,
-                if (selected) ZColors.GREEN_BORDER else ZColors.BORDER,
+                if (selected) ZColors.ELEVATED else ZColors.SURFACE,
+                if (selected) ZColors.BORDER_STRONG else ZColors.BORDER,
                 1,
                 12
             )
@@ -1185,8 +1253,8 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = boxBg(
-                    if (isAct) ZColors.SEG_ACTIVE else ZColors.INPUT,
-                    if (isAct) ZColors.GREEN_BORDER else ZColors.BORDER,
+                    if (isAct) ZColors.ELEVATED else ZColors.INPUT,
+                    if (isAct) ZColors.BORDER_STRONG else ZColors.BORDER,
                     1,
                     10
                 )
@@ -1275,10 +1343,11 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(color)
             setPadding(dp(9), dp(6), dp(9), dp(6))
-            background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 8)
+            background = boxBg(ZColors.ELEVATED, ZColors.BORDER_STRONG, 1, 8)
             isClickable = true
             setOnClickListener { onTap() }
             makeDpadFocusable(this)
+            attachPressFeedback(this)
         }
 
     /** Экран автосписка: просмотр, удаление, очистка, перенос в vpn-domains.txt / direct-dpi.txt. */
@@ -1340,7 +1409,7 @@ class MainActivity : AppCompatActivity() {
                     reload()
                 }
                 row.addView(
-                    smallListAction("→ VPN", ZColors.GREEN) { moveTap("vpn", "Перенесён в vpn-domains.txt") },
+                    smallListAction("→ VPN", ZColors.BRAND) { moveTap("vpn", "Перенесён в vpn-domains.txt") },
                     LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { leftMargin = dp(4) }
@@ -1507,65 +1576,74 @@ class MainActivity : AppCompatActivity() {
             heroEndpointText.text = "Вставьте ссылку zguard:// ниже для подключения"
         }
 
+        heroCard.background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 12)
+        val neutralPill = boxBg(ZColors.ELEVATED, ZColors.BORDER, 1, 7)
+
         when (TunnelState.state) {
             "connected" -> {
-                heroCard.background = boxBg(ZColors.SURFACE, ZColors.GREEN_BORDER, 1, 14)
                 topStatusPill.text = "● В сети"
-                topStatusPill.setTextColor(ZColors.GREEN_BRIGHT)
-                topStatusPill.background = boxBg(ZColors.GREEN_SOFT, ZColors.GREEN_BORDER, 1, 7)
+                topStatusPill.setTextColor(ZColors.STATUS_ON)
+                topStatusPill.background = neutralPill
 
                 heroStatusBadge.text = "● ПОДКЛЮЧЁН"
-                heroStatusBadge.setTextColor(ZColors.GREEN_BRIGHT)
-                heroStatusBadge.background = boxBg(ZColors.GREEN_SOFT, ZColors.GREEN_BORDER, 1, 7)
+                heroStatusBadge.setTextColor(ZColors.STATUS_ON)
+                heroStatusBadge.background = neutralPill
 
                 heroPingPill.text = if (TunnelState.pingMs >= 0) "${TunnelState.pingMs} мс" else "— мс"
-                heroPingPill.setTextColor(ZColors.GREEN_BRIGHT)
+                heroPingPill.setTextColor(ZColors.T2)
 
                 connectBtnLabel.text = "ОТКЛЮЧИТЬ"
-                connectBtn.background = rippleDrawable(Color.parseColor("#8E242B"), Color.argb(120, 224, 82, 87), 11)
+                connectBtnLabel.setTextColor(Color.parseColor("#F2A2A2"))
+                connectBtnIcon.imageTintList = ColorStateList.valueOf(Color.parseColor("#F2A2A2"))
+                connectBtn.background = rippleDrawable(ZColors.ELEVATED, ZColors.BORDER_STRONG, 11)
             }
             "connecting" -> {
-                heroCard.background = boxBg(ZColors.SURFACE, ZColors.WARN, 1, 14)
                 topStatusPill.text = "◐ Вход…"
-                topStatusPill.setTextColor(ZColors.WARN)
-                topStatusPill.background = boxBg(ZColors.WARN_SOFT, ZColors.WARN, 1, 7)
+                topStatusPill.setTextColor(ZColors.STATUS_WAIT)
+                topStatusPill.background = neutralPill
 
                 heroStatusBadge.text = "◐ ПОДКЛЮЧЕНИЕ…"
-                heroStatusBadge.setTextColor(ZColors.WARN)
-                heroStatusBadge.background = boxBg(ZColors.WARN_SOFT, ZColors.WARN, 1, 7)
+                heroStatusBadge.setTextColor(ZColors.STATUS_WAIT)
+                heroStatusBadge.background = neutralPill
                 heroPingPill.text = "…"
+                heroPingPill.setTextColor(ZColors.T2)
 
                 connectBtnLabel.text = "ОТМЕНИТЬ"
-                connectBtn.background = rippleDrawable(Color.parseColor("#785513"), ZColors.WARN, 11)
+                connectBtnLabel.setTextColor(ZColors.T1)
+                connectBtnIcon.imageTintList = ColorStateList.valueOf(ZColors.T1)
+                connectBtn.background = rippleDrawable(ZColors.ELEVATED, ZColors.BORDER_STRONG, 11)
             }
             "error" -> {
-                heroCard.background = boxBg(ZColors.SURFACE, ZColors.ERR, 1, 14)
                 topStatusPill.text = "✕ Ошибка"
-                topStatusPill.setTextColor(ZColors.ERR)
-                topStatusPill.background = boxBg(ZColors.ERR_SOFT, ZColors.ERR, 1, 7)
+                topStatusPill.setTextColor(ZColors.STATUS_OFF)
+                topStatusPill.background = neutralPill
 
                 heroStatusBadge.text = "✕ ${TunnelState.error.take(42)}"
-                heroStatusBadge.setTextColor(ZColors.ERR)
-                heroStatusBadge.background = boxBg(ZColors.ERR_SOFT, ZColors.ERR, 1, 7)
+                heroStatusBadge.setTextColor(ZColors.STATUS_OFF)
+                heroStatusBadge.background = neutralPill
                 heroPingPill.text = "—"
+                heroPingPill.setTextColor(ZColors.T2)
 
                 connectBtnLabel.text = "ПОВТОРИТЬ"
-                connectBtn.background = rippleDrawable(ZColors.GREEN_DARK, ZColors.GREEN_BORDER, 11)
+                connectBtnLabel.setTextColor(ZColors.BRAND_INK)
+                connectBtnIcon.imageTintList = ColorStateList.valueOf(ZColors.BRAND_INK)
+                connectBtn.background = rippleDrawable(ZColors.BRAND, Color.TRANSPARENT, 11)
             }
             else -> {
-                heroCard.background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 14)
                 topStatusPill.text = "○ Офлайн"
                 topStatusPill.setTextColor(ZColors.T2)
-                topStatusPill.background = boxBg(ZColors.ELEVATED, ZColors.BORDER, 1, 7)
+                topStatusPill.background = neutralPill
 
                 heroStatusBadge.text = "○ ОТКЛЮЧЁН"
                 heroStatusBadge.setTextColor(ZColors.T2)
-                heroStatusBadge.background = boxBg(ZColors.ELEVATED, ZColors.BORDER, 1, 7)
+                heroStatusBadge.background = neutralPill
                 heroPingPill.text = "—"
                 heroPingPill.setTextColor(ZColors.T2)
 
                 connectBtnLabel.text = "ПОДКЛЮЧИТЬ"
-                connectBtn.background = rippleDrawable(ZColors.GREEN_DARK, ZColors.GREEN_BORDER, 11)
+                connectBtnLabel.setTextColor(ZColors.BRAND_INK)
+                connectBtnIcon.imageTintList = ColorStateList.valueOf(ZColors.BRAND_INK)
+                connectBtn.background = rippleDrawable(ZColors.BRAND, Color.TRANSPARENT, 11)
             }
         }
 

@@ -839,8 +839,8 @@ fn start_inner(
     let tx_bytes = Arc::new(AtomicU64::new(0));
     let nat = Arc::new(Mutex::new(FakeIpNat::new()));
 
-    let (to_dev_tx, to_dev_rx) = mpsc::channel::<Vec<u8>>(2048);
-    let (from_dev_tx, mut from_dev_rx) = mpsc::channel::<Vec<u8>>(2048);
+    let (to_dev_tx, to_dev_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (from_dev_tx, mut from_dev_rx) = mpsc::channel::<Vec<u8>>(256);
     let (dns_reply_tx, mut dns_reply_rx) = mpsc::channel::<Vec<u8>>(256);
 
     let tun_tx = AndroidTunTx { tx: from_dev_tx };
@@ -944,7 +944,7 @@ fn start_inner(
 
         // Прямой probe-релей + автообучение: 198.19.x.x-пакеты уходят в probe.rs,
         // его ответы пишутся в TUN мимо NAT (уже в fake-IP форме).
-        let (relay_tx, mut relay_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (relay_tx, mut relay_rx) = mpsc::channel::<Vec<u8>>(256);
         let relay: Option<ProbeRelayHandle> = if auto_probe {
             let h = probe::spawn(
                 profile.wg.mtu.clamp(1280, 1420),

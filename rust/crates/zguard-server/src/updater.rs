@@ -2,7 +2,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::process::Command;
+use tempfile::NamedTempFile;
 
 pub const DEFAULT_REPO: &str = "wcatox/Z-Guard";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -17,8 +19,8 @@ pub const TRUSTED_RELEASE_PUBKEY_HEX: &str = match option_env!("ZGUARD_RELEASE_P
 
 const ZERO_PUBKEY_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-fn trusted_pubkey() -> Option<[u8; 32]> {
-    let hex_key = TRUSTED_RELEASE_PUBKEY_HEX.trim();
+fn parse_trusted_pubkey(raw: &str) -> Option<[u8; 32]> {
+    let hex_key = raw.trim();
     if hex_key.is_empty()
         || hex_key == ZERO_PUBKEY_HEX
         || hex_key.len() != 64
@@ -28,6 +30,10 @@ fn trusted_pubkey() -> Option<[u8; 32]> {
     }
     let bytes = hex::decode(hex_key).ok()?;
     bytes.try_into().ok()
+}
+
+fn trusted_pubkey() -> Option<[u8; 32]> {
+    parse_trusted_pubkey(TRUSTED_RELEASE_PUBKEY_HEX)
 }
 
 fn allow_unsigned_update() -> bool {
@@ -92,41 +98,71 @@ fn verify_binary_sha256(sums: &[u8], want_name: &str, bin_path: &str) -> Result<
     bail!("{want_name} не найден в SHA256SUMS.txt")
 }
 
+fn secure_temp_path(prefix: &str) -> NamedTempFile {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    if let Ok(dir) = std::env::var("ZGUARD_TEMP_DIR") {
+        builder
+            .tempfile_in(dir)
+            .expect("create temp file in ZGUARD_TEMP_DIR")
+    } else if std::path::Path::new("/opt/zguard").exists() {
+        let _ = std::fs::create_dir_all("/opt/zguard");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions("/opt/zguard", std::fs::Permissions::from_mode(0o700));
+        }
+        builder
+            .tempfile_in("/opt/zguard")
+            .expect("create temp file in /opt/zguard")
+    } else {
+        builder
+            .tempfile_in(std::env::temp_dir())
+            .expect("create temp file in system temp")
+    }
+}
+
 /// Verify a downloaded release binary against `SHA256SUMS.txt` (+ optional
 /// ed25519 `.sig`) from the same release. Returns the message to print.
 fn verify_downloaded_release(repo: &str, arch: &str, bin_path: &str) -> Result<()> {
     let base = format!("https://github.com/{repo}/releases/latest/download");
     let want_name = format!("zguard-server-linux-{arch}");
-    let sums_path = "/tmp/zguard-SHA256SUMS.txt";
-    let sig_path = "/tmp/zguard-SHA256SUMS.txt.sig";
     let pubkey = trusted_pubkey();
 
-    let have_sums = download_to(&format!("{base}/SHA256SUMS.txt"), sums_path);
+    let mut sums_file = secure_temp_path("zguard-sums-");
+    let sig_file = secure_temp_path("zguard-sig-");
+    let sums_path = sums_file.path().to_string_lossy().to_string();
+    let sig_path = sig_file.path().to_string_lossy().to_string();
+
+    let have_sums = download_to(&format!("{base}/SHA256SUMS.txt"), &sums_path);
     let result = if have_sums {
-        let sums = std::fs::read(sums_path)?;
+        let mut sums = Vec::new();
+        sums_file.read_to_end(&mut sums)?;
         if let Some(key) = pubkey {
-            let have_sig = download_to(&format!("{base}/SHA256SUMS.txt.sig"), sig_path);
+            let have_sig = download_to(&format!("{base}/SHA256SUMS.txt.sig"), &sig_path);
             if !have_sig && !allow_unsigned_update() {
                 bail!("SHA256SUMS.txt.sig отсутствует в релизе, а ZGUARD_ALLOW_UNSIGNED_UPDATE!=1");
             }
             if have_sig {
-                verify_release_signature(&key, &sums, sig_path)?;
+                verify_release_signature(&key, &sums, &sig_path)?;
                 println!("[UPDATE] Ed25519 подпись SHA256SUMS.txt проверена доверенным ключом");
             }
         }
         verify_binary_sha256(&sums, &want_name, bin_path)?;
         println!("[UPDATE] SHA-256 бинарника сверен с SHA256SUMS.txt");
         Ok(())
-    } else if pubkey.is_some() && !allow_unsigned_update() {
-        Err(anyhow!(
-            "SHA256SUMS.txt отсутствует в релизе, а доверенный ключ задан \
-             (обход: ZGUARD_ALLOW_UNSIGNED_UPDATE=1)"
-        ))
-    } else {
-        println!("[UPDATE] ВНИМАНИЕ: SHA256SUMS.txt в релизе не найден — целостность не проверена");
+    } else if pubkey.is_none() && allow_unsigned_update() {
+        println!("[UPDATE] ВНИМАНИЕ: SHA256SUMS.txt в релизе не найден — целостность не проверена (разрешено ZGUARD_ALLOW_UNSIGNED_UPDATE=1 без доверенного ключа)");
         Ok(())
+    } else {
+        Err(anyhow!(
+            "SHA256SUMS.txt отсутствует в релизе — установка без проверки целостности запрещена \
+             (для обхода задайте ZGUARD_ALLOW_UNSIGNED_UPDATE=1)"
+        ))
     };
 
+    drop(sums_file);
+    drop(sig_file);
     let _ = std::fs::remove_file(sums_path);
     let _ = std::fs::remove_file(sig_path);
     result
@@ -224,12 +260,20 @@ pub fn apply_update(repo: &str, force_source: bool) -> Result<String> {
             .status()
             .context("download binary")?;
         if st.success() {
+            let base = format!("https://github.com/{repo}/releases/latest/download");
+            let mut sums_file = secure_temp_path("zguard-sums-");
+            let sums_path = sums_file.path().to_string_lossy().to_string();
+            let have_sums = download_to(&format!("{base}/SHA256SUMS.txt"), &sums_path);
+            let mut sums_data = Vec::new();
+            if have_sums {
+                sums_file.read_to_end(&mut sums_data).ok();
+            }
             if let Err(e) = verify_downloaded_release(repo, arch, tmp_bin) {
                 let _ = std::fs::remove_file(tmp_bin);
                 bail!("Проверка релиза не пройдена: {e}");
             }
             install_new_binary(tmp_bin, bin_path)?;
-            refresh_menu_from_github(repo);
+            refresh_menu_from_github(repo, if have_sums { Some(&sums_data) } else { None });
             restart_service();
             return Ok(format!(
                 "Обновлено до релиза {}",
@@ -315,19 +359,68 @@ fn install_new_binary(from: &str, dest: &str) -> Result<()> {
     Ok(())
 }
 
-fn refresh_menu_from_github(repo: &str) {
+fn refresh_menu_from_github(repo: &str, sums: Option<&[u8]>) {
     let url = format!("https://raw.githubusercontent.com/{repo}/main/scripts/zguard-menu.sh");
-    let _ = Command::new("curl")
-        .args(["-fsSL", "-o", "/usr/local/bin/zguard", &url])
+    let mut tmp_file = secure_temp_path("zguard-menu-");
+    let tmp_path = tmp_file.path().to_string_lossy().to_string();
+    let status = Command::new("curl")
+        .args(["-fsSL", "--max-time", "20", "-o", &tmp_path, &url])
         .status();
+    let ok = status.is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("[UPDATE] Не удалось скачать zguard-menu.sh из {url}");
+        return;
+    }
+    let mut content = Vec::new();
+    if tmp_file.read_to_end(&mut content).is_err() {
+        eprintln!("[UPDATE] Не удалось прочитать скачанный zguard-menu.sh");
+        return;
+    }
+    if !content.starts_with(b"#!") {
+        eprintln!("[UPDATE] Отказ: скачанный zguard-menu.sh не начинается с shebang (возможно HTML/ошибка)");
+        return;
+    }
+    if let Some(sums_data) = sums {
+        let mut hasher = Sha256::new();
+        hasher.update(&content);
+        let actual = hex::encode(hasher.finalize());
+        let text = String::from_utf8_lossy(sums_data);
+        let mut found = false;
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(hash), Some(file)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            let file = file.trim_start_matches('*').trim_start_matches("./");
+            if file == "zguard-menu.sh" || file.ends_with("/zguard-menu.sh") {
+                found = true;
+                if !hash.eq_ignore_ascii_case(&actual) {
+                    eprintln!(
+                        "[UPDATE] SHA-256 zguard-menu.sh не совпадает с SHA256SUMS.txt — пропуск"
+                    );
+                    return;
+                }
+                break;
+            }
+        }
+        if !found {
+            eprintln!(
+                "[UPDATE] zguard-menu.sh не найден в SHA256SUMS.txt — пропуск обновления меню"
+            );
+            return;
+        }
+    }
+    let dest = "/usr/local/bin/zguard";
+    if let Err(e) = std::fs::write(dest, &content) {
+        eprintln!("[UPDATE] Ошибка записи {dest}: {e}");
+        return;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(
-            "/usr/local/bin/zguard",
-            std::fs::Permissions::from_mode(0o755),
-        );
+        let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755));
     }
+    println!("[UPDATE] Меню zguard обновлено из main");
 }
 
 fn restart_service() {
@@ -414,4 +507,92 @@ fn ensure_rust_toolchain() -> Result<()> {
         bail!("Не удалось установить Rust toolchain");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    fn make_temp_bin(content: &[u8]) -> NamedTempFile {
+        let mut f = NamedTempFile::new().unwrap();
+        f.write_all(content).unwrap();
+        f.flush().unwrap();
+        f
+    }
+
+    #[test]
+    fn verify_binary_sha256_match() {
+        let bin_content = b"test binary content";
+        let mut hasher = Sha256::new();
+        hasher.update(bin_content);
+        let hash = hex::encode(hasher.finalize());
+        let sums = format!("{}  zguard-server-linux-amd64\n", hash);
+        let bin_file = make_temp_bin(bin_content);
+        let path = bin_file.path().to_string_lossy().to_string();
+        let result = verify_binary_sha256(sums.as_bytes(), "zguard-server-linux-amd64", &path);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn verify_binary_sha256_mismatch() {
+        let bin_content = b"test binary content";
+        let mut hasher = Sha256::new();
+        hasher.update(b"different content");
+        let hash = hex::encode(hasher.finalize());
+        let sums = format!("{}  zguard-server-linux-amd64\n", hash);
+        let bin_file = make_temp_bin(bin_content);
+        let path = bin_file.path().to_string_lossy().to_string();
+        let result = verify_binary_sha256(sums.as_bytes(), "zguard-server-linux-amd64", &path);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("не совпадает"));
+    }
+
+    #[test]
+    fn verify_binary_sha256_missing_in_sums() {
+        let bin_content = b"test binary content";
+        let mut hasher = Sha256::new();
+        hasher.update(bin_content);
+        let hash = hex::encode(hasher.finalize());
+        let sums = format!("{}  some-other-file\n", hash);
+        let bin_file = make_temp_bin(bin_content);
+        let path = bin_file.path().to_string_lossy().to_string();
+        let result = verify_binary_sha256(sums.as_bytes(), "zguard-server-linux-amd64", &path);
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("не найден в SHA256SUMS.txt"));
+    }
+
+    #[test]
+    fn trusted_pubkey_zero_key_returns_none() {
+        assert!(parse_trusted_pubkey(
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn trusted_pubkey_invalid_hex_returns_none() {
+        assert!(parse_trusted_pubkey(
+            "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn trusted_pubkey_short_hex_returns_none() {
+        assert!(parse_trusted_pubkey("abc").is_none());
+    }
+
+    #[test]
+    fn trusted_pubkey_valid_64_hex_returns_some() {
+        let key = parse_trusted_pubkey(
+            "1111111111111111111111111111111111111111111111111111111111111111",
+        );
+        assert_eq!(key, Some([0x11; 32]));
+    }
 }

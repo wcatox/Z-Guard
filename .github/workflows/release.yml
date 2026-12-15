@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach binaries to (e.g. v1.2.0)"
+        description: "Release tag to attach binaries to (e.g. v2.0.0)"
         required: true
-        default: "v1.2.0"
+        default: "v2.0.0"
 
 permissions:
   contents: write
@@ -293,7 +293,37 @@ jobs:
           $zip = "Z-Guard-$ver-windows-x64.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
 
-      - name: Upload Windows archive to Release
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = $tag -replace '^v', ''
+          $stage = "stage-windows"
+          $ico = Get-ChildItem -Path "rust/target/release/build" -Filter "zguard.ico" -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $ico) { throw "zguard.ico not found in Cargo build output" }
+          Copy-Item $ico.FullName "$stage/zguard.ico" -Force
+          $iscc = @(
+            (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe (Inno Setup 6) not found" }
+          $srcAbs = (Resolve-Path $stage).Path
+          $outAbs = (Get-Location).Path
+          & $iscc "/DAppVersion=$ver" "/DSourceDir=$srcAbs" "/O$outAbs" "windows\zguard.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path "Z-Guard-$ver-windows-x64-setup.exe")) { throw "Installer exe not produced" }
+
+      - name: Upload Windows assets to Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -301,8 +331,9 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           VER="${TAG#v}"
           ZIP="Z-Guard-${VER}-windows-x64.zip"
+          SETUP="Z-Guard-${VER}-windows-x64-setup.exe"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
-          gh release upload "$TAG" "$ZIP" --clobber
+          gh release upload "$TAG" "$ZIP" "$SETUP" --clobber
 
   build-android:
     name: Build Android APK

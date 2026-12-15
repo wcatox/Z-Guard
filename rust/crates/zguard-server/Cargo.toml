@@ -24,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 socket2.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "process", "signal"] }
 zguard-core = { path = "../zguard-core" }
 zguard-dpi = { path = "../zguard-dpi" }

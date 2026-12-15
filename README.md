@@ -76,6 +76,19 @@ flowchart LR
 
 ---
 
+## 🆕 Что нового в v2.0.0
+
+> [!NOTE]
+> **Единый графитово-изумрудный дизайн (`#0F1012` + `#10E07A`) и новые векторные иконки** для Windows, Android/TV, веб-панели и OpenWrt LuCI, **полноценный установщик Windows (`*-windows-x64-setup.exe`)** в дополнение к портативному `.zip`, а также скрытие деталей профиля и настраиваемая подсказка DoH.
+
+> [!NOTE]
+> **Security Core:** зануление ключей (`WgObfs`, генератор WireGuard) в памяти, кэшированный `Aes128Gcm`, constant-time проверка логина и zero-alloc `verify_session`, `SameSite=Strict`, скрытие `priv_key` из `/api/status`, обязательная проверка `SHA256SUMS.txt` и безопасные временные файлы в апдейтере.
+
+> [!NOTE]
+> **Оптимизация RAM (без урезания функционала):** `Arc<PanelConfig>` CoW-снимки на сервере, кэширование парсинга Lua/логов в `zguard-desktop`, ограничение `tokio` worker-потоков на клиентах и VPS, лимиты `IcmpIdMap` (`4096`), оптимизация каналов JNI и `onTrimMemory` на Android.
+
+---
+
 ## 🔀 Режимы маршрутизации и транспорты
 
 ### Режимы маршрутизации
@@ -144,13 +157,15 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/ins
 
 ### Часть 2. Подключение с Windows
 
-1. Скачайте **`Z-Guard-v*-windows-x64.zip`** со страницы [**Releases**](https://github.com/wcatox/Z-Guard/releases/latest) и распакуйте архив (внутри `Z-Guard.exe`, `WinDivert.dll`, `WinDivert64.sys`, `wintun.dll`).
-2. Запустите `Z-Guard.exe` — приложение откроется и поднимет Wintun-адаптер (иконка появится в трее).
+1. Скачайте клиент со страницы [**Releases**](https://github.com/wcatox/Z-Guard/releases/latest) в удобном формате:
+   - **Установщик (рекомендуется):** **`Z-Guard-*-windows-x64-setup.exe`** — классический мастер установки (устанавливает `Z-Guard.exe`, `WinDivert.dll`, `WinDivert64.sys` и `wintun.dll` в `C:\Program Files\Z-Guard`, создаёт ярлыки в меню «Пуск» / на рабочем столе и чистый деинсталлятор в «Параметрах»). Профиль и списки хранятся в `%APPDATA%\Z-Guard` и не затираются при обновлениях.
+   - **Портативная версия:** **`Z-Guard-*-windows-x64.zip`** — распакуйте в любую папку без кириллицы и лишних пробелов (например, `C:\Z-Guard\`) и запустите `Z-Guard.exe`.
+2. Запустите `Z-Guard` — приложение откроется, поднимет Wintun-адаптер и появится в системном трее.
 3. Скопируйте ссылку **`zguard://...`** из веб-панели (`http://10.66.66.1:8080`) или консольного меню `zguard` и импортируйте её в окне клиента.
 4. Выберите режим (**Раздельная маршрутизация** или **Весь трафик**) и нажмите **Подключить**.
 
 > [!TIP]
-> Размещайте папку с клиентом по пути **без кириллицы и лишних пробелов** (например, `C:\Z-Guard\`). Клиенту требуются права администратора (вшит манифест `requireAdministrator`) для создания Wintun-адаптера, управления маршрутами и работы драйвера WinDivert.
+> Клиенту требуются права администратора (вшит манифест `requireAdministrator`) для создания Wintun-адаптера, управления маршрутами и работы драйвера WinDivert. Для портативной сборки выбирайте путь без кириллицы (например, `C:\Z-Guard\`).
 
 Настройки и списки (редактируются прямо в интерфейсе или в папке клиента):
 - `vpn-domains.txt` — домены, которые идут через WireGuard-туннель.
@@ -232,7 +247,7 @@ Z-Guard/
 ├── docs/                          # Документация MkDocs Material
 │   ├── index.md
 │   └── oracle-cloud.md
-├── rust/                          # Cargo workspace (v1.2.0)
+├── rust/                          # Cargo workspace (v2.0.0)
 │   ├── crates/
 │   │   ├── zguard-proto/          # Протокол, ссылки zguard://, wgobfs, udp2icmp
 │   │   ├── zguard-core/           # Списки доменов, Smart DNS (DoT/DoH/plain), CloudSync
@@ -245,6 +260,7 @@ Z-Guard/
 │   └── assets/                    # Fake TLS/QUIC/STUN/Discord бинарники и WinDivert lib/def
 ├── openwrt/                       # Пакеты OpenWrt (.ipk / .apk), procd, UCI и LuCI UI
 ├── linux/                         # Установщик, systemd-юнит и сборщик .deb для Linux Desktop
+├── windows/                       # Скрипт установщика Windows (Inno Setup: zguard.iss)
 ├── docker/                        # Dockerfile для сервера/клиента и docker-compose.yml
 └── android/                       # Android и Android TV клиент (Kotlin + VpnService + Quick Settings Tile)
     ├── app/                       # UI, настройки, VPN-сервис, плитка шторки
@@ -319,6 +335,23 @@ cd android
 
 </details>
 
+<details>
+<summary><b>Разработка с AI-агентами и используемые скиллы</b></summary>
+
+Правила и архитектура для AI-ассистентов зафиксированы в **[AGENTS.md](AGENTS.md)**. Основные требования при работе с проектом:
+
+- **Глобальные Rust-скиллы (`actionbook/rust-skills`):**
+  - Маршрутизация и стиль: `rust-router`, `coding-guidelines`, `rust-learner`;
+  - Механика и надёжность (`m01`–`m07`): `m01-ownership`, `m02-resource`, `m03-mutability`, `m04-zero-cost`, `m05-type-driven`, `m06-error-handling`, `m07-concurrency`;
+  - Архитектура, FFI и производительность (`m09`–`m15` + `unsafe`): `unsafe-checker` *(WinDivert / Wintun / Netlink / JNI)*, `m09-domain`, `m10-performance`, `m11-ecosystem`, `m12-lifecycle`, `m13-domain-error`, `m14-mental-model`, `m15-anti-pattern`;
+  - Домены и LSP-анализ: `domain-cli`, `domain-web`, `domain-cloud-native`, `rust-code-navigator`, `rust-call-graph`, `rust-symbol-analyzer`, `rust-trait-explorer`, `rust-deps-visualizer`, `rust-refactor-helper`, `rust-skill-creator`, `rust-daily`, а также процессные `investigate-first`, `surgical-patch`, `safe-refactor`, `lean-build`, `verify-and-stop`.
+- **Дизайн и UI (`zguard-desktop`, `Z-Guard.exe`):**
+  - Локальный скилл **`unslop`** (9-проходная зачистка AI-слопа, сетка 4 px, тихий нейтральный хром).
+  - Рекомендованные внешние скиллы из каталога GitHub Skills: [`nextlevelbuilder/ui-ux-pro-max-skill`](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill), [`pbakaus/impeccable`](https://github.com/pbakaus/impeccable), [`Dammyjay93/interface-design`](https://github.com/Dammyjay93/interface-design), [`oil-oil/oil-ui`](https://github.com/oil-oil/oil-ui) и [`morganlinton/BeautifulRust`](https://github.com/morganlinton/BeautifulRust).
+  - **Принцип палитры (фирменный ярко-зелёный без токсичности):** дизайн строится вокруг бренд-акцента `#10E07A` / `#00E676` с тёмным текстом `#09110D` на абсолютно нейтральном матовом графите — при полном отказе от свечений (glow), градиентов, цветных/зелёных рамок на карточках, токсичных фоновых заливок и россыпи декоративных пилюль.
+
+</details>
+
 ---
 
 ## ❓ Частые вопросы и решение проблем
@@ -353,7 +386,7 @@ cd android
 <details>
 <summary><b>Как обновить сервер</b></summary>
 
-Подключитесь к VPS по SSH, запустите `zguard` и выберите пункт **6) Проверить и установить обновление с GitHub**, либо обновитесь из веб-панели `http://10.66.66.1:8080`. Настройки и клиенты в `/opt/zguard/panel.json` сохраняются. При обновлении до `v1.2.0` на сервере автоматически поднимается встроенный DNS-форвардер `10.66.66.1:53` и `fq_codel` на `zg0`.
+Подключитесь к VPS по SSH, запустите `zguard` и выберите пункт **6) Проверить и установить обновление с GitHub**, либо обновитесь из веб-панели `http://10.66.66.1:8080`. Настройки и клиенты в `/opt/zguard/panel.json` сохраняются. При обновлении до `v2.0.0` на сервере автоматически поднимается встроенный DNS-форвардер `10.66.66.1:53` и `fq_codel` на `zg0`.
 
 </details>
 
@@ -387,7 +420,7 @@ openssl pkeyutl -verify -pubin -inkey zguard-release.pub \
 
 ## 🛡 Проверка безопасности (VirusTotal)
 
-Результаты проверки бинарников релиза `v1.2.0`:
+Результаты проверки бинарников предыдущего релиза v1.2.0 (для v2.0.0 ссылки обновляются после публикации релиза):
 
 | Файл | Результат | Отчёт VirusTotal |
 | :--- | :--- | :--- |

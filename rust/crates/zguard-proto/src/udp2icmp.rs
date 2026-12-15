@@ -216,6 +216,8 @@ struct MapEntry {
 ///
 /// Mirrors the `udp2icmp_map` global from `zapret-obfs.lua`, including the
 /// 60-second default lifetime and the "purge at most once per second" rule.
+pub const MAX_ICMP_MAP_ENTRIES: usize = 4096;
+
 #[derive(Debug)]
 pub struct IcmpIdMap {
     entries: HashMap<FlowKey, MapEntry>,
@@ -252,8 +254,33 @@ impl IcmpIdMap {
 
     /// Remember `id` for `key`, refreshing its timestamp.
     pub fn store(&mut self, key: FlowKey, id: u16, now: u64) {
+        if self.entries.len() >= MAX_ICMP_MAP_ENTRIES {
+            self.purge_expired(now);
+            if self.entries.len() >= MAX_ICMP_MAP_ENTRIES {
+                self.remove_oldest();
+            }
+        }
         self.purge(now);
         self.entries.insert(key, MapEntry { id, seen: now });
+    }
+
+    /// Remove all expired entries without the once-per-second rate limit.
+    fn purge_expired(&mut self, now: u64) {
+        let ttl = self.ttl;
+        self.entries
+            .retain(|_, entry| now < entry.seen.saturating_add(ttl));
+    }
+
+    /// Remove the oldest entry by `last_seen` timestamp.
+    fn remove_oldest(&mut self) {
+        if let Some((oldest_key, _)) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.seen)
+            .map(|(k, v)| (*k, v.seen))
+        {
+            self.entries.remove(&oldest_key);
+        }
     }
 
     /// Look up and refresh an entry, returning `None` when it expired.
@@ -437,5 +464,49 @@ mod tests {
         let mut ipv6 = vec![0u8; 40];
         ipv6[0] = 0x60;
         assert_eq!(IcmpMessage::parse(&ipv6), None);
+    }
+
+    #[test]
+    fn id_map_enforces_max_entries() {
+        let mut map = IcmpIdMap::new(60);
+        for i in 0..MAX_ICMP_MAP_ENTRIES {
+            let key = FlowKey::new([10, 0, 0, 1], [10, 0, 0, 2], i as u16, 51820);
+            map.store(key, 0x1234, 1000);
+        }
+        assert_eq!(map.len(), MAX_ICMP_MAP_ENTRIES);
+
+        let new_key = FlowKey::new([10, 0, 0, 1], [10, 0, 0, 2], 9999, 51820);
+        map.store(new_key, 0x5678, 1000);
+        assert_eq!(map.len(), MAX_ICMP_MAP_ENTRIES);
+        assert_eq!(map.lookup(&new_key, 1000), Some(0x5678));
+
+        let mut found_any = false;
+        for i in 0..MAX_ICMP_MAP_ENTRIES {
+            let key = FlowKey::new([10, 0, 0, 1], [10, 0, 0, 2], i as u16, 51820);
+            if map.lookup(&key, 1000).is_none() {
+                found_any = true;
+                break;
+            }
+        }
+        assert!(found_any, "at least one old entry should have been evicted");
+    }
+
+    #[test]
+    fn id_map_purge_expired_before_eviction() {
+        let mut map = IcmpIdMap::new(60);
+        for i in 0..MAX_ICMP_MAP_ENTRIES {
+            let key = FlowKey::new([10, 0, 0, 1], [10, 0, 0, 2], i as u16, 51820);
+            map.store(key, 0x1234, 1000);
+        }
+        assert_eq!(map.len(), MAX_ICMP_MAP_ENTRIES);
+
+        let expired_key = FlowKey::new([10, 0, 0, 1], [10, 0, 0, 2], 0, 51820);
+        map.store(expired_key, 0x1111, 2000);
+
+        let new_key = FlowKey::new([10, 0, 0, 1], [10, 0, 0, 2], 9999, 51820);
+        map.store(new_key, 0x2222, 2000);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.lookup(&new_key, 2000), Some(0x2222));
+        assert_eq!(map.lookup(&expired_key, 2000), Some(0x1111));
     }
 }

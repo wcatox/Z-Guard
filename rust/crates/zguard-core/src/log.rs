@@ -47,7 +47,9 @@ impl LogBuffer {
     }
 
     pub fn clear(&self) {
-        self.lines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        lines.clear();
+        lines.shrink_to_fit();
     }
 
     pub fn len(&self) -> usize {

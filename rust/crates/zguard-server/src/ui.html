@@ -4,28 +4,30 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Z-Guard — Панель узла</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 1024 1024%22><path fill=%22%2310DC42%22 d=%22M282,378C268,416 242,443 214,443C146,443 98,348 98,252C98,154 176,105 420,105C590,105 718,136 785,198C830,240 848,286 848,342C848,432 790,498 690,545C595,592 455,630 348,668C322,682 305,712 307,752C312,818 380,858 510,865C655,873 792,860 852,816C884,792 890,762 888,728C885,682 864,650 832,650C806,650 784,660 770,676L766,664C786,634 812,620 844,620C902,620 932,670 932,735C932,836 864,888 745,904C665,915 585,918 505,914C365,906 270,862 258,765C252,714 268,666 318,630C392,576 535,535 655,488C752,450 798,402 798,342C798,292 782,250 742,216C680,164 565,155 420,155C215,155 142,188 142,255C142,332 180,410 218,412C242,413 262,398 274,378Z%22/><path fill=%22%230B0D10%22 d=%22M420,109C625,109 815,146 892,210C934,245 944,282 944,322C944,412 882,484 768,532C655,580 480,620 348,668C438,698 545,710 645,706C718,703 754,688 770,664C788,636 814,624 844,624C898,624 928,672 928,735C928,832 862,884 745,900C652,912 558,914 465,914C265,914 138,886 98,818C82,791 79,758 79,722C79,618 148,540 278,488C418,432 630,398 750,336C648,314 532,308 438,318C342,328 295,352 280,382C265,412 240,439 214,439C150,439 102,346 102,252C102,158 178,109 420,109Z%22/></svg>">
 <style>
 :root{
   color-scheme:dark;
-  --bg:#0C0D0F;
-  --title:#101114;
-  --side:#111317;
-  --s1:#15171C;
-  --s2:#1B1E24;
-  --inp:#0E0F13;
-  --log:#090A0D;
-  --b1:rgba(255,255,255,0.08);
-  --b2:rgba(255,255,255,0.16);
-  --t1:#EDEEF1;
-  --t2:#9EA3AE;
-  --t3:#6C7280;
-  --green:#1AAD68;
-  --green-dark:#158450;
-  --green-btn:#189259;
-  --green-soft:rgba(26,173,104,0.11);
-  --green-border:rgba(26,173,104,0.34);
-  --warn:#D99B26;
-  --err:#E05257;
+  --bg:#0F1012;
+  --title:#131417;
+  --side:#131417;
+  --s1:#181A1D;
+  --s2:#212428;
+  --inp:#101214;
+  --log:#101214;
+  --b1:rgba(255,255,255,0.07);
+  --b2:rgba(255,255,255,0.14);
+  --t1:#EFEFF1;
+  --t2:#9EA3AD;
+  --t3:#6E737D;
+  --green:#10E07A;
+  --green-hover:#28EB8B;
+  --green-press:#0BC469;
+  --brand-ink:#09110D;
+  --warn:#E5A93C;
+  --err:#E55353;
+  --status-on:#2AD67E;
+  --status-off:#E55C58;
   --font:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
   --mono:"Cascadia Mono","JetBrains Mono",Consolas,monospace;
 }
@@ -46,13 +48,13 @@ body{background:var(--bg);color:var(--t1);font-family:var(--font);font-size:13px
 .brand{display:flex;align-items:center;justify-content:space-between;padding:4px 6px 18px;border-bottom:1px solid var(--b1);margin-bottom:14px}
 .brand-l{display:flex;align-items:center;gap:10px;font-size:15px;font-weight:600}
 .brand-tag{font-family:var(--mono);font-size:11px;color:var(--t3)}
-.nav-lbl{font-size:11px;font-weight:600;color:var(--t3);padding:0 10px 8px;text-transform:uppercase;letter-spacing:.04em}
+.nav-lbl{font-size:11px;font-weight:600;color:var(--t3);padding:0 10px 8px;letter-spacing:.04em}
 .nav{display:flex;flex-direction:column;gap:4px;flex:1}
 .nav-item{position:relative;height:38px;padding:0 10px 0 14px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--t2);font-family:inherit;font-size:13px;font-weight:500;display:flex;align-items:center;gap:10px;cursor:pointer;text-align:left;transition:background-color .14s,color .14s,border-color .14s}
 .nav-item::before{content:"";position:absolute;left:5px;top:9px;bottom:9px;width:3px;border-radius:2px;background:rgba(255,255,255,0.08)}
 .nav-item:hover{background:rgba(255,255,255,0.04);color:var(--t1)}
-.nav-item.active{background:var(--s2);border-color:var(--green-border);color:var(--t1)}
-.nav-item.active::before{background:var(--green)}
+.nav-item.active{background:var(--s2);border-color:var(--b1);color:var(--t1)}
+.nav-item.active::before{background:var(--green);width:2px;left:0;top:0;bottom:0;border-radius:0}
 .side-foot{border-top:1px solid var(--b1);padding-top:12px;display:flex;flex-direction:column;gap:8px}
 .side-badge{background:var(--s1);border:1px solid var(--b1);border-radius:8px;padding:8px 10px;font-size:11px;color:var(--t2);display:flex;align-items:center;justify-content:space-between}
 
@@ -66,7 +68,7 @@ body{background:var(--bg);color:var(--t1);font-family:var(--font);font-size:13px
 .grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:16px}
 .grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
 .card{background:var(--s1);border:1px solid var(--b1);border-radius:12px;padding:16px 18px;margin-bottom:14px}
-.card.active-vein{border-color:var(--green-border)}
+
 .card-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap}
 .card-title{font-size:14px;font-weight:600}
 .card-sub{font-size:12px;color:var(--t2);margin-top:2px}
@@ -74,23 +76,24 @@ body{background:var(--bg);color:var(--t1);font-family:var(--font);font-size:13px
 .k-val{font-size:20px;font-weight:600;display:flex;align-items:center;gap:8px}
 .k-sub{font-size:12px;color:var(--t2);margin-top:4px}
 
-.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:6px;font-size:11px;font-weight:500;background:var(--s2);border:1px solid var(--b1);color:var(--t2)}
-.pill.ok{background:var(--green-soft);border-color:var(--green-border);color:var(--green)}
-.pill.warn{background:rgba(217,155,38,0.12);border-color:rgba(217,155,38,0.34);color:var(--warn)}
-.pill.err{background:rgba(224,82,87,0.12);border-color:rgba(224,82,87,0.34);color:var(--err)}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:6px;font-size:10px;font-weight:500;background:var(--s2);border:1px solid var(--b1);color:var(--t3);font-family:var(--mono)}
+.pill.ok{background:transparent;border-color:var(--b1);color:var(--t2)}
+.pill.warn{background:transparent;border-color:var(--b1);color:var(--warn)}
+.pill.err{background:transparent;border-color:var(--b1);color:var(--err)}
 .dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
 
 .field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
 .field label{font-size:12px;color:var(--t2)}
 .inp,.area{width:100%;background:var(--inp);border:1px solid var(--b1);border-radius:8px;color:var(--t1);font-family:inherit;font-size:13px;padding:9px 11px;outline:none;transition:border-color .14s}
-.inp:focus,.area:focus{border-color:var(--green-border)}
+.inp:focus,.area:focus{border-color:var(--b2)}
 .area{font-family:var(--mono);font-size:12px;line-height:1.55;resize:vertical;min-height:185px}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
 .btn{height:34px;padding:0 13px;border-radius:8px;border:1px solid var(--b2);background:var(--s2);color:var(--t1);font-family:inherit;font-size:12.5px;font-weight:500;display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;transition:background-color .14s,border-color .14s}
 .btn:hover{background:#242830}
-.btn.primary{background:var(--green-btn);border-color:var(--green-border);color:#fff}
-.btn.primary:hover{background:var(--green)}
+.btn.primary{background:var(--green);border:none;color:var(--brand-ink)}
+.btn.primary:hover{background:var(--green-hover)}
+.btn.primary:active{background:var(--green-press)}
 .btn.quiet{background:transparent;border-color:var(--b1);color:var(--t2)}
 .btn.quiet:hover{background:var(--s2);color:var(--t1)}
 .btn.danger{background:var(--s2);border-color:var(--b2);color:#F8AFAF}
@@ -100,12 +103,12 @@ body{background:var(--bg);color:var(--t1);font-family:var(--font);font-size:13px
 .seg{display:inline-flex;background:var(--inp);border:1px solid var(--b1);border-radius:10px;padding:3px;gap:3px;flex-wrap:wrap}
 .seg button{height:30px;padding:0 12px;border-radius:7px;border:1px solid transparent;background:transparent;color:var(--t2);font-family:inherit;font-size:12px;font-weight:500;cursor:pointer;transition:.14s}
 .seg button:hover{color:var(--t1);background:rgba(255,255,255,0.04)}
-.seg button.active{background:#18221E;border-color:var(--green-border);color:var(--t1)}
+.seg button.active{background:var(--s2);border-color:var(--b1);color:var(--t1)}
 
 /* Device cards */
 .dev-list{display:flex;flex-direction:column;gap:10px}
 .dev-card{background:var(--s2);border:1px solid var(--b1);border-radius:10px;padding:13px 15px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.dev-card.online{border-color:var(--green-border)}
+.dev-card.online{border-color:var(--b1)}
 .dev-main{display:flex;flex-direction:column;gap:4px;min-width:220px}
 .dev-name{font-size:14px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .dev-meta{font-size:12px;color:var(--t2);display:flex;gap:14px;flex-wrap:wrap}
@@ -117,7 +120,7 @@ body{background:var(--bg);color:var(--t1);font-family:var(--font);font-size:13px
 .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,0.68);display:flex;align-items:center;justify-content:center;padding:20px;z-index:50}
 .modal{width:100%;max-width:460px;background:var(--s1);border:1px solid var(--b2);border-radius:12px;padding:20px}
 .qr-wrap{background:#fff;padding:14px;border-radius:10px;display:inline-flex;margin:10px auto}
-.toast{position:fixed;right:20px;bottom:20px;background:var(--s2);border:1px solid var(--green-border);border-radius:10px;padding:10px 14px;color:var(--t1);font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.45);z-index:60}
+.toast{position:fixed;right:20px;bottom:20px;background:var(--s2);border:1px solid var(--b1);border-radius:10px;padding:10px 14px;color:var(--t1);font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.45);z-index:60;animation:toastFadeIn .25s ease-out}
 .err-box{background:rgba(224,82,87,0.09);border:1px solid rgba(224,82,87,0.32);border-radius:8px;padding:9px 12px;color:#FCA5A5;font-size:12px;margin-bottom:12px}
 
 @media (max-width:900px){
@@ -125,6 +128,22 @@ body{background:var(--bg);color:var(--t1);font-family:var(--font);font-size:13px
   .side{width:100%;border-right:none;border-bottom:1px solid var(--b1)}
   .nav{flex-direction:row;overflow-x:auto}
   .grid-3,.grid-2{grid-template-columns:1fr}
+}
+
+/* Анимации */
+@keyframes viewSlideIn{
+  from{opacity:0;transform:translateX(18px)}
+  to{opacity:1;transform:translateX(0)}
+}
+.tab-section{animation:viewSlideIn .32s ease-out}
+@keyframes modalFadeIn{
+  from{opacity:0;transform:scale(0.96)}
+  to{opacity:1;transform:scale(1)}
+}
+.modal-bg{animation:modalFadeIn .22s ease-out}
+@keyframes toastFadeIn{
+  from{opacity:0;transform:translateY(12px)}
+  to{opacity:1;transform:translateY(0)}
 }
 /* select-fix */
 select.inp,select{height:34px;padding:0 30px 0 11px;line-height:32px;cursor:pointer;appearance:none;-webkit-appearance:none;background-color:var(--inp);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%239EA3AE' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center;color:var(--t1);vertical-align:middle}
@@ -172,7 +191,7 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
         <span class="logo-slot" data-size="24"></span>
         <span>Z-Guard</span>
       </div>
-      <span id="srvVer" class="brand-tag">v1.2.0</span>
+      <span id="srvVer" class="brand-tag">v2.0.0</span>
     </div>
     <div class="nav-lbl">Управление узлом</div>
     <nav class="nav">
@@ -199,9 +218,9 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
 
     <div class="content">
       <!-- TAB: OVERVIEW -->
-      <section id="tab-overview">
+      <section id="tab-overview" class="tab-section">
         <div class="grid-3">
-          <div class="card active-vein">
+          <div class="card">
             <div class="k-lbl">Движки (WireGuard + Обфускация)</div>
             <div class="k-val"><span id="kTransportName">Гибрид</span></div>
             <div id="kEndpoint" class="k-sub mono">—</div>
@@ -252,7 +271,7 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
       </section>
 
       <!-- TAB: ROUTING -->
-      <section id="tab-routing" class="hidden">
+      <section id="tab-routing" class="tab-section hidden">
         <div class="card">
           <div class="card-hd">
             <div>
@@ -307,7 +326,7 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
       </section>
 
       <!-- TAB: NODE & LOGS -->
-      <section id="tab-node" class="hidden">
+      <section id="tab-node" class="tab-section hidden">
         <div class="grid-2">
           <div class="card">
             <div class="card-hd">
@@ -358,7 +377,7 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
 <div id="toast" class="toast hidden"></div>
 
 <script>
-const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" style="width:100%;height:100%;display:block"><defs><clipPath id="globe"><circle cx="512" cy="512" r="456"/></clipPath></defs><circle cx="512" cy="512" r="456" fill="#10151A"/><g clip-path="url(#globe)" fill="none" stroke="#1A2C25" stroke-width="5.5"><line x1="512" y1="56" x2="512" y2="968"/><path d="M 512 56 Q 270 512 512 968"/><path d="M 512 56 Q 754 512 512 968"/><path d="M 512 56 Q 60 512 512 968"/><path d="M 512 56 Q 964 512 512 968"/><line x1="56" y1="512" x2="968" y2="512"/><path d="M 72 308 Q 512 378 952 308"/><path d="M 72 716 Q 512 646 952 716"/></g><path d="M 78 338 C 36 378, 34 445, 72 478 L 104 422 Z" fill="#009850"/><path d="M 48 364 C 138 148, 520 120, 778 232 L 728 338 C 505 232, 175 268, 74 444 C 46 420, 42 390, 48 364 Z" fill="#00E275"/><path d="M 628 182 L 778 232 L 728 338 L 605 282 Z" fill="#00B55E"/><path d="M 60 404 C 156 208, 512 176, 754 286" fill="none" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round"/><path d="M 946 544 C 986 588, 982 678, 922 728 L 902 642 Z" fill="#009850"/><path d="M 255 688 C 480 792, 795 752, 954 574 C 974 612, 972 676, 938 712 C 770 874, 465 910, 200 818 Z" fill="#00E275"/><path d="M 255 688 L 368 730 L 328 852 L 200 818 Z" fill="#00B55E"/><path d="M 230 755 C 472 850, 785 812, 954 640" fill="none" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round"/><path d="M 636 80 C 708 58, 774 86, 804 148 L 714 146 Z" fill="#009850"/><path d="M 148 776 C 148 872, 234 942, 344 926 L 266 868 Z" fill="#009850"/><path d="M 652 80 C 718 70, 742 128, 672 204 C 538 358, 326 538, 174 714 C 132 762, 134 832, 186 878 C 226 914, 278 906, 286 862 C 266 802, 316 728, 434 610 C 578 466, 718 332, 806 232 C 844 188, 818 106, 738 82 Z" fill="#00E676"/><path d="M 218 886 C 178 824, 204 756, 272 688 C 414 548, 594 374, 734 218" fill="none" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round"/><circle cx="750" cy="200" r="24" fill="#00E676" stroke="#FFFFFF" stroke-width="13"/></svg>`;
+const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" style="width:100%;height:100%;display:block"><path fill="#0B0D10" d="M 420,109 C 625,109 815,146 892,210 C 934,245 944,282 944,322 C 944,412 882,484 768,532 C 655,580 480,620 348,668 C 438,698 545,710 645,706 C 718,703 754,688 770,664 C 788,636 814,624 844,624 C 898,624 928,672 928,735 C 928,832 862,884 745,900 C 652,912 558,914 465,914 C 265,914 138,886 98,818 C 82,791 79,758 79,722 C 79,618 148,540 278,488 C 418,432 630,398 750,336 C 648,314 532,308 438,318 C 342,328 295,352 280,382 C 265,412 240,439 214,439 C 150,439 102,346 102,252 C 102,158 178,109 420,109 Z"/><path fill="#14171B" d="M 620,90 L 960,90 L 960,570 L 660,570 C 770,480 822,420 822,342 C 822,225 745,145 620,90 Z"/><path fill="#0B0D10" d="M 750,336 L 822,342 C 822,420 770,478 672,518 C 555,565 415,604 332,650 C 290,676 280,714 282,756 C 288,834 365,882 510,890 L 620,895 L 620,940 L 50,940 L 50,336 Z"/><path fill="#090B0E" d="M 332,650 C 290,676 280,714 282,756 C 288,834 365,882 510,890 C 665,898 815,885 880,835 C 910,810 912,774 910,735 C 908,680 882,636 844,636 L 765,664 L 700,640 L 332,640 Z"/><path fill="#10DC42" d="M 282,378 C 268,416 242,443 214,443 C 146,443 98,348 98,252 C 98,154 176,105 420,105 C 590,105 718,136 785,198 C 830,240 848,286 848,342 C 848,432 790,498 690,545 C 595,592 455,630 348,668 C 322,682 305,712 307,752 C 312,818 380,858 510,865 C 655,873 792,860 852,816 C 884,792 890,762 888,728 C 885,682 864,650 832,650 C 806,650 784,660 770,676 L 766,664 C 786,634 812,620 844,620 C 902,620 932,670 932,735 C 932,836 864,888 745,904 C 665,915 585,918 505,914 C 365,906 270,862 258,765 C 252,714 268,666 318,630 C 392,576 535,535 655,488 C 752,450 798,402 798,342 C 798,292 782,250 742,216 C 680,164 565,155 420,155 C 215,155 142,188 142,255 C 142,332 180,410 218,412 C 242,413 262,398 274,378 Z"/></svg>`;
 document.querySelectorAll('.logo-slot').forEach(el => {
   const sz = el.dataset.size || 24;
   el.style.width = sz + 'px'; el.style.height = sz + 'px'; el.style.display = 'inline-block';
@@ -460,7 +479,7 @@ function trLabel(t){
 
 async function refreshStatus(){
   state = await api('/api/status');
-  document.getElementById('srvVer').textContent = 'v' + (state.version || '1.2.0');
+  document.getElementById('srvVer').textContent = 'v' + (state.version || '2.0.0');
   document.getElementById('kTransportName').textContent = trLabel(state.server.transport);
   document.getElementById('kEndpoint').textContent = `${state.server.public_ip || '—'}:${state.server.port} · WAN ${state.server.wan_iface}`;
   document.getElementById('kOnline').textContent = state.online_count;
