@@ -76,7 +76,14 @@ flowchart LR
 
 ---
 
-## 🆕 Что нового в v2.0.0
+## 🆕 Что нового в v2.0.1
+
+> [!IMPORTANT]
+> **Восстановлена полная скорость и стабильный пинг на ПК + кратно снижено потребление ОЗУ:**
+> - Убран потолок `.worker_threads(2)` в движке `gotatun` (`zguard-desktop`, `zguard-server`, `zguard-linux`), из-за которого на многопоточных ПК пропускная способность падала и появлялся джиттер пинга.
+> - GUI `Z-Guard.exe` переведён с тяжёлого GPU-бэкенда `wgpu` (DirectX 12 / Vulkan) на лёгкий CPU-рендерер `tiny-skia`, исключающий выделение GPU-буферов и фоновые потоки видеодрайвера без потери качества UI.
+
+### Основные изменения v2.0.0
 
 > [!NOTE]
 > **Единый графитово-изумрудный дизайн (`#0F1012` + `#10E07A`) и новые векторные иконки** для Windows, Android/TV, веб-панели и OpenWrt LuCI, **полноценный установщик Windows (`*-windows-x64-setup.exe`)** в дополнение к портативному `.zip`, а также скрытие деталей профиля и настраиваемая подсказка DoH.
@@ -85,7 +92,7 @@ flowchart LR
 > **Security Core:** зануление ключей (`WgObfs`, генератор WireGuard) в памяти, кэшированный `Aes128Gcm`, constant-time проверка логина и zero-alloc `verify_session`, `SameSite=Strict`, скрытие `priv_key` из `/api/status`, обязательная проверка `SHA256SUMS.txt` и безопасные временные файлы в апдейтере.
 
 > [!NOTE]
-> **Оптимизация RAM (без урезания функционала):** `Arc<PanelConfig>` CoW-снимки на сервере, кэширование парсинга Lua/логов в `zguard-desktop`, ограничение `tokio` worker-потоков на клиентах и VPS, лимиты `IcmpIdMap` (`4096`), оптимизация каналов JNI и `onTrimMemory` на Android.
+> **Оптимизация RAM (без урезания функционала):** `Arc<PanelConfig>` CoW-снимки на сервере, кэширование парсинга Lua/логов в `zguard-desktop`, лимиты `IcmpIdMap` (`4096`), оптимизация каналов JNI и `onTrimMemory` на Android.
 
 ---
 
@@ -247,7 +254,7 @@ Z-Guard/
 ├── docs/                          # Документация MkDocs Material
 │   ├── index.md
 │   └── oracle-cloud.md
-├── rust/                          # Cargo workspace (v2.0.0)
+├── rust/                          # Cargo workspace (v2.0.1)
 │   ├── crates/
 │   │   ├── zguard-proto/          # Протокол, ссылки zguard://, wgobfs, udp2icmp
 │   │   ├── zguard-core/           # Списки доменов, Smart DNS (DoT/DoH/plain), CloudSync

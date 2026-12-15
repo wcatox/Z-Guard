@@ -191,7 +191,7 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
         <span class="logo-slot" data-size="24"></span>
         <span>Z-Guard</span>
       </div>
-      <span id="srvVer" class="brand-tag">v2.0.0</span>
+      <span id="srvVer" class="brand-tag">v2.0.1</span>
     </div>
     <div class="nav-lbl">Управление узлом</div>
     <nav class="nav">
@@ -479,7 +479,7 @@ function trLabel(t){
 
 async function refreshStatus(){
   state = await api('/api/status');
-  document.getElementById('srvVer').textContent = 'v' + (state.version || '2.0.0');
+  document.getElementById('srvVer').textContent = 'v' + (state.version || '2.0.1');
   document.getElementById('kTransportName').textContent = trLabel(state.server.transport);
   document.getElementById('kEndpoint').textContent = `${state.server.public_ip || '—'}:${state.server.port} · WAN ${state.server.wan_iface}`;
   document.getElementById('kOnline').textContent = state.online_count;
