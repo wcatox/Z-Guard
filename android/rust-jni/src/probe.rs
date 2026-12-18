@@ -406,25 +406,25 @@ async fn run_probe_relay(
 
             msg = ctl.recv() => {
                 match msg {
-                    Some(ProbeCtl::Register(fake)) => {
-                        if registered.len() < MAX_FAKES && !registered.contains_key(&fake) {
-                            registered.insert(fake, true);
-                            add_listeners(fake, &mut sockets, &mut slots, &mut udp_slots, &nat);
-                        }
+                    Some(ProbeCtl::Register(fake))
+                        if registered.len() < MAX_FAKES && !registered.contains_key(&fake) =>
+                    {
+                        registered.insert(fake, true);
+                        add_listeners(fake, &mut sockets, &mut slots, &mut udp_slots, &nat);
                     }
-                    Some(ProbeCtl::Unregister(old_fake)) => {
-                        if registered.remove(&old_fake).is_some() {
-                            remove_listeners(
-                                old_fake,
-                                &mut sockets,
-                                &mut slots,
-                                &mut udp_slots,
-                                &mut flows,
-                                &mut by_id,
-                            );
-                        }
+                    Some(ProbeCtl::Unregister(old_fake))
+                        if registered.remove(&old_fake).is_some() =>
+                    {
+                        remove_listeners(
+                            old_fake,
+                            &mut sockets,
+                            &mut slots,
+                            &mut udp_slots,
+                            &mut flows,
+                            &mut by_id,
+                        );
                     }
-                    None => {}
+                    _ => {}
                 }
             }
 
