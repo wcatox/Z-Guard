@@ -1,5 +1,6 @@
 package ru.zguard.app
 
+import ru.zguard.app.ImportProfileDialog
 import android.Manifest
 import android.app.Activity
 import android.app.UiModeManager
@@ -85,8 +86,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bottomNav: LinearLayout
 
     // Topbar
-    private lateinit var topStatusPill: TextView
-    private lateinit var topTransportBadge: TextView
+    private lateinit var addProfileBtn: ImageView
 
     // Tab 0 (Туннель)
     private lateinit var heroCard: LinearLayout
@@ -101,12 +101,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var metricRxSub: TextView
     private lateinit var metricTxVal: TextView
     private lateinit var metricTxSub: TextView
-    private lateinit var metricTransportVal: TextView
-    private lateinit var metricRoutingVal: TextView
     private lateinit var transportButtons: MutableList<TextView>
     private lateinit var transportHint: TextView
+    private lateinit var routingButtons: MutableList<TextView>
+    private lateinit var routingHint: TextView
     private lateinit var profilesListContainer: LinearLayout
-    private lateinit var linkInput: EditText
 
     // Tab 1 (Маршруты)
     private lateinit var routeModeButtons: MutableList<TextView>
@@ -131,7 +130,26 @@ class MainActivity : AppCompatActivity() {
     private var filteredApps = listOf<AppEntry>()
     private lateinit var appsAdapter: AppsAdapter
 
-    // Tab 3 (Журнал)
+    // Tab 3 (ИИ)
+    private lateinit var aiCardActions: LinearLayout
+    private lateinit var aiInputTailQuery: EditText
+    private lateinit var aiBtnResolveTail: TextView
+    private lateinit var aiBtnDiagnose: TextView
+    private lateinit var aiSwitchEnabled: CheckBox
+    private lateinit var aiSwitchCloudSync: CheckBox
+    private lateinit var aiProviderChips: MutableList<TextView>
+    private lateinit var aiInputApiKey: EditText
+    private lateinit var aiInputBaseUrl: EditText
+    private lateinit var aiInputModel: EditText
+    private lateinit var aiBtnFetchModels: TextView
+    private lateinit var aiBtnTestAi: TextView
+    private lateinit var aiPromptSelector: MutableList<TextView>
+    private lateinit var aiInputPrompt: EditText
+    private lateinit var aiBtnSavePrompt: TextView
+    private lateinit var aiBtnResetPrompt: TextView
+    private var aiCurrentPromptType = 0 // 0=tails, 1=dpi, 2=routes, 3=doctor
+
+    // Tab 4 (Журнал)
     private lateinit var diagBar: TextView
     private lateinit var logsView: TextView
 
@@ -181,8 +199,9 @@ class MainActivity : AppCompatActivity() {
         val t0 = buildTunnelTab()
         val t1 = buildRoutingTab()
         val t2 = buildAppsTab()
-        val t3 = buildLogsTab()
-        tabContainers.addAll(listOf(t0, t1, t2, t3))
+        val t3 = buildAiTab()
+        val t4 = buildLogsTab()
+        tabContainers.addAll(listOf(t0, t1, t2, t3, t4))
         tabContainers.forEachIndexed { idx, v ->
             v.visibility = if (idx == 0) View.VISIBLE else View.GONE
             bodyFrame.addView(v, FrameLayout.LayoutParams(
@@ -410,34 +429,30 @@ class MainActivity : AppCompatActivity() {
         })
         titleCol.addView(TextView(this).apply {
             val ver = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "2.0.1"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "2.5.0"
             } catch (_: Exception) {
-                "2.0.1"
+                "2.5.0"
             }
-            text = "v$ver • gotatun • Hybrid Obfs"
+            text = "v$ver (Z-Guardian) • gotatun • Hybrid Obfs"
             textSize = 11f
             setTextColor(ZColors.T3)
         })
         bar.addView(titleCol)
 
-        topTransportBadge = TextView(this).apply {
-            textSize = 11f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            background = boxBg(ZColors.ELEVATED, ZColors.BORDER, 1, 7)
-            setTextColor(ZColors.T2)
+        addProfileBtn = ImageView(this).apply {
+            setImageResource(R.drawable.ic_plus)
+            setColorFilter(ZColors.T1)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = boxBg(ZColors.ELEVATED, ZColors.BORDER, 1, 12)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Добавить ключ"
+            setOnClickListener { showImportKeyDialog() }
+            makeDpadFocusable(this)
+            attachPressFeedback(this)
         }
-        bar.addView(topTransportBadge, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { rightMargin = dp(6) })
-
-        topStatusPill = TextView(this).apply {
-            textSize = 11f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(9), dp(4), dp(9), dp(4))
-        }
-        bar.addView(topStatusPill)
+        bar.addView(addProfileBtn)
         return bar
     }
 
@@ -451,7 +466,8 @@ class MainActivity : AppCompatActivity() {
         val items = listOf(
             R.drawable.ic_tab_shield to "Туннель",
             R.drawable.ic_tab_route to "Маршруты",
-            R.drawable.ic_tab_apps to "Приложения",
+            R.drawable.ic_tab_apps to "Программы",
+            R.drawable.ic_tab_ai to "ИИ",
             R.drawable.ic_tab_logs to "Журнал"
         )
         items.forEachIndexed { idx, (iconRes, label) ->
@@ -475,13 +491,15 @@ class MainActivity : AppCompatActivity() {
             }
             val iv = ImageView(this).apply {
                 setImageResource(iconRes)
-                layoutParams = LinearLayout.LayoutParams(dp(21), dp(21))
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
             }
             val tv = TextView(this).apply {
                 text = label
                 textSize = 11f
                 gravity = Gravity.CENTER
                 setPadding(0, dp(3), 0, 0)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             }
             btn.addView(indicator)
             btn.addView(iv)
@@ -528,6 +546,7 @@ class MainActivity : AppCompatActivity() {
             navIndicators[i].visibility = if (on) View.VISIBLE else View.INVISIBLE
         }
         if (idx == 1) refreshSyncCountsFromDisk()
+        if (idx == 3) refreshAiTab()
     }
 
     private fun buildTunnelTab(): ScrollView {
@@ -601,7 +620,7 @@ class MainActivity : AppCompatActivity() {
         attachPressFeedback(connectBtn)
         heroCard.addView(connectBtn, lpMatch(0, 14))
 
-        // Metrics 2x2 grid
+        // Metrics 2x1 grid (RX/TX only)
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val (rxBox, rxV, rxS) = buildMetricTile("↓ СКАЧАНО")
         val (txBox, txV, txS) = buildMetricTile("↑ ОТДАНО")
@@ -611,27 +630,25 @@ class MainActivity : AppCompatActivity() {
         row1.addView(txBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
         heroCard.addView(row1, lpMatch(0, 8))
 
-        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val (trBox, trV, _) = buildMetricTile("ТРАНСПОРТ")
-        val (rtBox, rtV, _) = buildMetricTile("МАРШРУТИЗАЦИЯ")
-        metricTransportVal = trV
-        metricRoutingVal = rtV
-        row2.addView(trBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
-        row2.addView(rtBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
-        heroCard.addView(row2)
-
         col.addView(heroCard, lpMatch(0, 12))
 
-        // Transport card
-        val trCard = cardLayout()
-        trCard.addView(sectionTitle("ТРАНСПОРТ ОБФУСКАЦИИ"), lpMatch(0, 8))
+        // Quick Controls card (Transport + Routing)
+        val quickCard = cardLayout()
+        quickCard.addView(sectionTitle("БЫСТРОЕ УПРАВЛЕНИЕ"), lpMatch(0, 8))
+
+        // Transport segmented
+        quickCard.addView(TextView(this).apply {
+            text = "Транспорт"
+            textSize = 12f
+            setTextColor(ZColors.T2)
+        }, lpMatch(0, 4))
         val trSegWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 10)
             setPadding(dp(4), dp(4), dp(4), dp(4))
         }
         transportButtons = mutableListOf()
-        val trOpts = listOf("" to "Из профиля", "icmp_cgnat" to "ICMP CGNAT", "udp_wgobfs" to "UDP wgobfs")
+        val trOpts = listOf("" to "Авто", "icmp_cgnat" to "ICMP", "udp_wgobfs" to "UDP")
         trOpts.forEach { (key, label) ->
             val b = TextView(this).apply {
                 id = View.generateViewId()
@@ -654,37 +671,66 @@ class MainActivity : AppCompatActivity() {
             transportButtons += b
             trSegWrap.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
-        trCard.addView(trSegWrap)
+        quickCard.addView(trSegWrap)
         linkHorizontalFocus(*transportButtons.toTypedArray())
         connectBtn.nextFocusDownId = transportButtons[0].id
         transportHint = TextView(this).apply {
-            text = "Гибридный сервер Z-Guard принимает ICMP и UDP одновременно — можно переключать прямо в клиенте."
+            text = "Авто = из профиля. Сервер принимает ICMP и UDP одновременно."
             textSize = 11.5f
             setTextColor(ZColors.T3)
         }
-        trCard.addView(transportHint, lpMatch(8, 0))
-        col.addView(trCard, lpMatch(0, 12))
-        refreshTransportButtons()
+        quickCard.addView(transportHint, lpMatch(8, 12))
 
-        // Profiles & import card
+        // Routing segmented
+        quickCard.addView(TextView(this).apply {
+            text = "Маршрутизация"
+            textSize = 12f
+            setTextColor(ZColors.T2)
+        }, lpMatch(0, 4))
+        val rtSegWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 10)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        routingButtons = mutableListOf()
+        val rtOpts = listOf("electrovelik" to "Умная", "full" to "Весь трафик")
+        rtOpts.forEach { (key, label) ->
+            val b = TextView(this).apply {
+                id = View.generateViewId()
+                text = label
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(9), dp(4), dp(9))
+                isClickable = true
+                setOnClickListener {
+                    prefs.routingMode = key
+                    refreshRoutingButtons()
+                }
+                makeDpadFocusable(this)
+                attachPressFeedback(this)
+            }
+            routingButtons += b
+            rtSegWrap.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        quickCard.addView(rtSegWrap)
+        linkHorizontalFocus(*routingButtons.toTypedArray())
+        routingHint = TextView(this).apply {
+            text = "Умная = РФ/банки/игры напрямую, блокировки через VPN (Fake-IP)."
+            textSize = 11.5f
+            setTextColor(ZColors.T3)
+        }
+        quickCard.addView(routingHint, lpMatch(8, 0))
+
+        col.addView(quickCard, lpMatch(0, 12))
+        refreshTransportButtons()
+        refreshRoutingButtons()
+
+        // Profiles card
         val profCard = cardLayout()
-        profCard.addView(sectionTitle("ПРОФИЛИ И ИМПОРТ (zguard://)"), lpMatch(0, 8))
+        profCard.addView(sectionTitle("СОХРАНЁННЫЕ ПРОФИЛИ"), lpMatch(0, 8))
 
         profilesListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         profCard.addView(profilesListContainer)
-
-        linkInput = darkInput("Вставьте ссылку zguard://...", 2, true).apply {
-            setText(prefs.activeLink)
-        }
-        profCard.addView(linkInput, lpMatch(8, 8))
-
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val pasteBtn = actionButton("Из буфера", false) { pasteFromClipboard() }
-        val saveBtn = actionButton("Сохранить профиль", true) { saveProfileFromInput() }
-        btnRow.addView(pasteBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
-        btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
-        linkHorizontalFocus(pasteBtn, saveBtn)
-        profCard.addView(btnRow)
 
         col.addView(profCard)
         return scroll
@@ -731,6 +777,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshRoutingButtons() {
+        val isFull = prefs.routingMode == "full"
+        routingButtons.forEachIndexed { idx, b ->
+            val on = (idx == 0 && !isFull) || (idx == 1 && isFull)
+            b.background = if (on) boxBg(ZColors.ELEVATED, ZColors.BORDER_STRONG, 1, 8) else null
+            b.setTextColor(if (on) ZColors.T1 else ZColors.T2)
+            b.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+    }
+
     private fun buildRoutingTab(): ScrollView {
         val scroll = ScrollView(this)
         val col = LinearLayout(this).apply {
@@ -739,45 +795,10 @@ class MainActivity : AppCompatActivity() {
         }
         scroll.addView(col)
 
-        // Mode card
-        val modeCard = cardLayout()
-        modeCard.addView(sectionTitle("РЕЖИМ МАРШРУТИЗАЦИИ"), lpMatch(0, 8))
-        val segWrap = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 10)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-        }
-        routeModeButtons = mutableListOf()
-        val modes = listOf("electrovelik" to "Умная (списки)", "full" to "Весь трафик")
-        modes.forEach { (key, label) ->
-            val b = TextView(this).apply {
-                text = label
-                textSize = 13f
-                gravity = Gravity.CENTER
-                setPadding(dp(6), dp(10), dp(6), dp(10))
-                isClickable = true
-                setOnClickListener {
-                    prefs.routingMode = key
-                    refreshRouteModeButtons()
-                }
-                makeDpadFocusable(this)
-                attachPressFeedback(this)
-            }
-            routeModeButtons += b
-            segWrap.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        modeCard.addView(segWrap)
-        routeModeDesc = TextView(this).apply {
-            textSize = 12f
-            setTextColor(ZColors.T2)
-        }
-        modeCard.addView(routeModeDesc, lpMatch(8, 0))
-        col.addView(modeCard, lpMatch(0, 12))
-        refreshRouteModeButtons()
-
-        // Cloud Sync card
+        // Cloud Sync & Auto-hostlist card
         val syncCard = cardLayout()
-        syncCard.addView(sectionTitle("ОБЛАЧНАЯ СИНХРОНИЗАЦИЯ С ПАНЕЛЬЮ"), lpMatch(0, 8))
+        syncCard.addView(sectionTitle("ОБЛАЧНАЯ СИНХРОНИЗАЦИЯ И АВТООБУЧЕНИЕ"), lpMatch(0, 8))
+
         cloudSyncCheck = CheckBox(this).apply {
             text = "Автосинхронизация списков с панели (/sub/<token>)"
             textSize = 13f
@@ -789,9 +810,8 @@ class MainActivity : AppCompatActivity() {
         }
         syncCard.addView(cloudSyncCheck)
 
-        // --- Автообучение (autohostlist) ---
         autohostlistCheck = CheckBox(this).apply {
-            text = "Автообучение (autohostlist)"
+            text = "Автообучение (autohostlist) — DPI-пробы через 198.19.x.x"
             textSize = 13f
             setTextColor(ZColors.T1)
             buttonTintList = ColorStateList.valueOf(ZColors.BRAND)
@@ -807,29 +827,27 @@ class MainActivity : AppCompatActivity() {
             makeDpadFocusable(this)
             attachPressFeedback(this)
         }
-        syncCard.addView(autohostlistCheck, lpMatch(2, 0))
-        syncCard.addView(TextView(this).apply {
-            text = "Неизвестные иностранные домены проверяются напрямую (198.19.x.x): при DPI-блоке домен автоматически попадает в автосписок и уходит через VPN."
-            textSize = 11.5f
-            setTextColor(ZColors.T3)
-        }, lpMatch(0, 8))
-
-        autoListBtn = actionButton("Автосписок (autohostlist)", false) { showAutoHostListDialog() }
-        syncCard.addView(autoListBtn, lpMatch(0, 8))
+        syncCard.addView(autohostlistCheck, lpMatch(2, 8))
 
         syncCountsView = TextView(this).apply {
             textSize = 12f
             setTextColor(ZColors.T2)
         }
-        syncCard.addView(syncCountsView, lpMatch(6, 10))
+        syncCard.addView(syncCountsView, lpMatch(6, 8))
 
+        val syncBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         syncBtn = actionButton("Синхронизировать с панелью сейчас", false) { syncNow() }
-        syncCard.addView(syncBtn)
+        autoListBtn = actionButton("Автосписок (autohostlist)", false) { showAutoHostListDialog() }
+        syncBtnRow.addView(syncBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        syncBtnRow.addView(autoListBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
+        linkHorizontalFocus(syncBtn, autoListBtn)
+        syncCard.addView(syncBtnRow)
+
         col.addView(syncCard, lpMatch(0, 12))
 
-        // Lists & DNS editors
+        // Custom domains, subnets, DNS card
         val edCard = cardLayout()
-        edCard.addView(sectionTitle("СВОИ ДОМЕНЫ И ПОДСЕТИ"), lpMatch(0, 8))
+        edCard.addView(sectionTitle("СВОИ ПРАВИЛА И DNS"), lpMatch(0, 8))
 
         edCard.addView(TextView(this).apply {
             text = "Мои домены в VPN (по одному в строке)"
@@ -995,6 +1013,245 @@ class MainActivity : AppCompatActivity() {
 
         refreshAppModeButtons()
         return col
+    }
+
+    private fun buildAiTab(): ScrollView {
+        val scroll = ScrollView(this)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(22))
+        }
+        scroll.addView(col)
+
+        // Card 1: Быстрые действия ИИ
+        val actionsCard = cardLayout()
+        actionsCard.addView(sectionTitle("БЫСТРЫЕ ДЕЙСТВИЯ ИИ"), lpMatch(0, 8))
+
+        aiCardActions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // Починить приложение / сервис
+        val fixRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        aiInputTailQuery = darkInput("Spotify, Discord, ChatGPT…").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        fixRow.addView(aiInputTailQuery)
+        aiBtnResolveTail = actionButton("Подобрать домены", true) { resolveTailWithAi() }
+        fixRow.addView(aiBtnResolveTail, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) })
+        aiCardActions.addView(fixRow, lpMatch(0, 8))
+
+        // Сетевой доктор
+        aiBtnDiagnose = actionButton("Проверить сеть с ИИ", false) { diagnoseNetworkWithAi() }
+        aiCardActions.addView(aiBtnDiagnose)
+
+        actionsCard.addView(aiCardActions)
+        col.addView(actionsCard, lpMatch(0, 12))
+
+        // Card 2: Подключение ИИ-провайдера
+        val providerCard = cardLayout()
+        providerCard.addView(sectionTitle("ПОДКЛЮЧЕНИЕ ИИ-ПРОВАЙДЕРА"), lpMatch(0, 8))
+
+        aiSwitchEnabled = CheckBox(this).apply {
+            text = "Включить ИИ-агент"
+            textSize = 13f
+            setTextColor(ZColors.T1)
+            buttonTintList = ColorStateList.valueOf(ZColors.BRAND)
+            setOnCheckedChangeListener { _, checked -> onAiEnabledChanged(checked) }
+            makeDpadFocusable(this)
+            attachPressFeedback(this)
+        }
+        providerCard.addView(aiSwitchEnabled)
+
+        aiSwitchCloudSync = CheckBox(this).apply {
+            text = "Брать настройки ИИ с панели VPS (CloudSync)"
+            textSize = 13f
+            setTextColor(ZColors.T2)
+            buttonTintList = ColorStateList.valueOf(ZColors.BRAND)
+            setOnCheckedChangeListener { _, checked ->
+                val cfg = prefs.getAIConfig().copy(useCloudSync = checked)
+                prefs.saveAIConfig(cfg)
+            }
+            makeDpadFocusable(this)
+            attachPressFeedback(this)
+        }
+        providerCard.addView(aiSwitchCloudSync, lpMatch(4, 10))
+
+        // Provider chips (2-row 4×2 grid)
+        providerCard.addView(TextView(this).apply {
+            text = "Провайдер"
+            textSize = 12f
+            setTextColor(ZColors.T2)
+        }, lpMatch(0, 4))
+        val providers = listOf(
+            "openrouter" to "OpenRouter",
+            "gemini" to "Gemini",
+            "nvidia" to "NVIDIA",
+            "openai" to "OpenAI",
+            "groq" to "Groq",
+            "deepseek" to "DeepSeek",
+            "anthropic" to "Anthropic",
+            "custom" to "Custom"
+        )
+        aiProviderChips = mutableListOf()
+        val providerGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        providers.chunked(4).forEach { chunk ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 10)
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            }
+            chunk.forEach { (key, label) ->
+                val b = TextView(this).apply {
+                    id = View.generateViewId()
+                    text = label
+                    textSize = 11.5f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER
+                    setPadding(dp(6), dp(7), dp(6), dp(7))
+                    isClickable = true
+                    setOnClickListener { onAiProviderSelected(key) }
+                    makeDpadFocusable(this)
+                    attachPressFeedback(this)
+                }
+                aiProviderChips += b
+                row.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            providerGrid.addView(row, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (providerGrid.childCount > 1) topMargin = dp(4)
+            })
+        }
+        providerCard.addView(providerGrid)
+        // Link D-pad focus across rows
+        for (i in aiProviderChips.indices) {
+            if (i > 0) aiProviderChips[i].nextFocusLeftId = aiProviderChips[i - 1].id
+            if (i < aiProviderChips.size - 1) aiProviderChips[i].nextFocusRightId = aiProviderChips[i + 1].id
+            if (i >= 4) aiProviderChips[i].nextFocusUpId = aiProviderChips[i - 4].id
+            if (i < 4) aiProviderChips[i].nextFocusDownId = aiProviderChips[i + 4].id
+        }
+        providerCard.addView(TextView(this).apply {
+            text = "OpenRouter — единый доступ к 100+ моделям. Gemini/NVIDIA/OpenAI/Groq/DeepSeek/Anthropic — прямые API."
+            textSize = 11f
+            setTextColor(ZColors.T3)
+        }, lpMatch(8, 10))
+
+        // API Key
+        providerCard.addView(TextView(this).apply {
+            text = "API Key"
+            textSize = 12f
+            setTextColor(ZColors.T2)
+        }, lpMatch(0, 4))
+        val keyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        aiInputApiKey = darkInput("sk-… или OR-…", 1, false).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        keyRow.addView(aiInputApiKey)
+        var isKeyVisible = false
+        val toggleKey = ImageView(this).apply {
+            setImageResource(R.drawable.ic_eye)
+            setColorFilter(ZColors.T2)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply { leftMargin = dp(6) }
+            setPadding(dp(11), dp(11), dp(11), dp(11))
+            background = boxBg(ZColors.ELEVATED, ZColors.BORDER, 1, 10)
+            isClickable = true
+            setOnClickListener {
+                isKeyVisible = !isKeyVisible
+                aiInputApiKey.inputType = if (isKeyVisible)
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                else
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                aiInputApiKey.setSelection(aiInputApiKey.length())
+                setImageResource(if (isKeyVisible) R.drawable.ic_eye_off else R.drawable.ic_eye)
+                setColorFilter(if (isKeyVisible) ZColors.BRAND else ZColors.T2)
+            }
+            makeDpadFocusable(this)
+            attachPressFeedback(this)
+        }
+        keyRow.addView(toggleKey)
+        providerCard.addView(keyRow, lpMatch(0, 8))
+
+        // Base URL + Model row
+        val urlModelRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val leftUrl = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        leftUrl.addView(TextView(this).apply { text = "Base URL"; textSize = 11.5f; setTextColor(ZColors.T2) })
+        aiInputBaseUrl = darkInput("https://openrouter.ai/api/v1", 1, true).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        leftUrl.addView(aiInputBaseUrl, lpMatch(4, 0))
+        val rightModel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        rightModel.addView(TextView(this).apply { text = "Модель"; textSize = 11.5f; setTextColor(ZColors.T2) })
+        aiInputModel = darkInput("anthropic/claude-3.5-sonnet", 1, false)
+        rightModel.addView(aiInputModel, lpMatch(4, 0))
+        urlModelRow.addView(leftUrl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        urlModelRow.addView(rightModel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
+        providerCard.addView(urlModelRow, lpMatch(0, 10))
+
+        // Fetch models + Test AI buttons
+        val aiBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        aiBtnFetchModels = actionButton("Список моделей", false) { fetchAiModels() }
+        aiBtnTestAi = actionButton("Проверить ИИ", true) { testAiConnection() }
+        aiBtnRow.addView(aiBtnFetchModels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        aiBtnRow.addView(aiBtnTestAi, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
+        linkHorizontalFocus(aiBtnFetchModels, aiBtnTestAi)
+        providerCard.addView(aiBtnRow)
+
+        col.addView(providerCard, lpMatch(0, 12))
+
+        // Card 3: Системные промты
+        val promptCard = cardLayout()
+        promptCard.addView(sectionTitle("СИСТЕМНЫЕ ПРОМТЫ"), lpMatch(0, 8))
+
+        // Selector pills
+        val promptSelWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = boxBg(ZColors.INPUT, ZColors.BORDER, 1, 10)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        aiPromptSelector = mutableListOf()
+        val promptTypes = listOf("Хвосты", "DPI", "Маршруты", "Доктор")
+        promptTypes.forEachIndexed { idx, label ->
+            val b = TextView(this).apply {
+                id = View.generateViewId()
+                text = label
+                textSize = 11.5f
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(7), dp(8), dp(7))
+                isClickable = true
+                setOnClickListener { onAiPromptTypeSelected(idx) }
+                makeDpadFocusable(this)
+                attachPressFeedback(this)
+            }
+            aiPromptSelector += b
+            promptSelWrap.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        promptCard.addView(promptSelWrap)
+        linkHorizontalFocus(*aiPromptSelector.toTypedArray())
+
+        // Prompt editor
+        aiInputPrompt = darkInput("Промт…", 6, true).apply {
+            gravity = Gravity.TOP or Gravity.START
+        }
+        promptCard.addView(aiInputPrompt, lpMatch(8, 10))
+
+        val promptBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        aiBtnSavePrompt = actionButton("Сохранить", true) { saveAiPrompt() }
+        aiBtnResetPrompt = actionButton("Сбросить по умолчанию", false) { resetAiPrompt() }
+        promptBtnRow.addView(aiBtnSavePrompt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        promptBtnRow.addView(aiBtnResetPrompt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
+        linkHorizontalFocus(aiBtnSavePrompt, aiBtnResetPrompt)
+        promptCard.addView(promptBtnRow)
+
+        col.addView(promptCard)
+
+        return scroll
     }
 
     private fun refreshAppModeButtons() {
@@ -1203,19 +1460,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun pasteFromClipboard() {
+    private fun pasteFromClipboard(input: EditText) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
         if (txt.isEmpty()) {
             toast("Буфер обмена пуст")
             return
         }
-        linkInput.setText(txt)
-        saveProfileFromInput()
+        input.setText(txt)
     }
 
-    private fun saveProfileFromInput() {
-        val raw = linkInput.text.toString().trim()
+    private fun saveProfileFromInput(input: EditText) {
+        val raw = input.text.toString().trim()
         val parsed = JSONObject(ZGuardNative.decodeProfile(raw))
         if (!parsed.optBoolean("ok", false)) {
             toast(parsed.optString("error", "Некорректная ссылка zguard://"))
@@ -1235,15 +1491,25 @@ class MainActivity : AppCompatActivity() {
         toast("Профиль «${p.name}» сохранён")
     }
 
+    private fun showImportKeyDialog() {
+        ImportProfileDialog.show(this, prefs.activeLink) { link ->
+            val input = EditText(this@MainActivity).apply {
+                setText(link)
+            }
+            saveProfileFromInput(input)
+        }
+    }
+
     private fun refreshProfilesUi() {
         profilesListContainer.removeAllViews()
         val list = prefs.getSavedProfiles()
         val active = prefs.activeLink
         if (list.isEmpty()) {
             profilesListContainer.addView(TextView(this).apply {
-                text = "Нет сохранённых профилей. Вставьте ссылку zguard:// из веб-панели."
+                text = "Нет сохранённых профилей. Нажмите «+» вверху для добавления zguard:// ключа."
                 textSize = 12f
                 setTextColor(ZColors.T3)
+                setPadding(dp(4), dp(8), dp(4), dp(8))
             })
             return
         }
@@ -1261,7 +1527,6 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(12), dp(9), dp(10), dp(9))
                 setOnClickListener {
                     prefs.activeLink = p.link
-                    linkInput.setText(p.link)
                     refreshProfilesUi()
                     renderState()
                     toast("Выбран профиль ${p.name}")
@@ -1291,7 +1556,6 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(10), dp(4), dp(6), dp(4))
                 setOnClickListener {
                     prefs.removeProfile(p.link)
-                    linkInput.setText(prefs.activeLink)
                     refreshProfilesUi()
                     renderState()
                 }
@@ -1530,12 +1794,8 @@ class MainActivity : AppCompatActivity() {
             })
             return
         }
-        val raw = linkInput.text.toString().trim()
-        if (raw.isNotEmpty() && raw != prefs.activeLink) {
-            saveProfileFromInput()
-        }
         if (prefs.activeLink.isEmpty()) {
-            toast("Сначала вставьте ссылку zguard://")
+            toast("Сначала добавьте профиль через «+»")
             return
         }
         prepareAndStart()
@@ -1564,16 +1824,12 @@ class MainActivity : AppCompatActivity() {
         val trLabel = if (tr == "udp_wgobfs") "UDP wgobfs" else "ICMP CGNAT"
         val rtLabel = if (prefs.routingMode == "full") "Весь трафик" else "Умная • Fake-IP"
 
-        topTransportBadge.text = trLabel
-        metricTransportVal.text = trLabel
-        metricRoutingVal.text = rtLabel
-
         if (okProf && dec != null) {
             heroProfileName.text = dec.optString("name", "Z-Guard")
             heroEndpointText.text = "${dec.optString("endpoint")}:${dec.optInt("port")}  •  TUN ${dec.optString("address")}/32"
         } else {
             heroProfileName.text = "Профиль не выбран"
-            heroEndpointText.text = "Вставьте ссылку zguard:// ниже для подключения"
+            heroEndpointText.text = "Добавьте профиль через «+» для подключения"
         }
 
         heroCard.background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 12)
@@ -1581,10 +1837,6 @@ class MainActivity : AppCompatActivity() {
 
         when (TunnelState.state) {
             "connected" -> {
-                topStatusPill.text = "● В сети"
-                topStatusPill.setTextColor(ZColors.STATUS_ON)
-                topStatusPill.background = neutralPill
-
                 heroStatusBadge.text = "● ПОДКЛЮЧЁН"
                 heroStatusBadge.setTextColor(ZColors.STATUS_ON)
                 heroStatusBadge.background = neutralPill
@@ -1598,10 +1850,6 @@ class MainActivity : AppCompatActivity() {
                 connectBtn.background = rippleDrawable(ZColors.ELEVATED, ZColors.BORDER_STRONG, 11)
             }
             "connecting" -> {
-                topStatusPill.text = "◐ Вход…"
-                topStatusPill.setTextColor(ZColors.STATUS_WAIT)
-                topStatusPill.background = neutralPill
-
                 heroStatusBadge.text = "◐ ПОДКЛЮЧЕНИЕ…"
                 heroStatusBadge.setTextColor(ZColors.STATUS_WAIT)
                 heroStatusBadge.background = neutralPill
@@ -1614,10 +1862,6 @@ class MainActivity : AppCompatActivity() {
                 connectBtn.background = rippleDrawable(ZColors.ELEVATED, ZColors.BORDER_STRONG, 11)
             }
             "error" -> {
-                topStatusPill.text = "✕ Ошибка"
-                topStatusPill.setTextColor(ZColors.STATUS_OFF)
-                topStatusPill.background = neutralPill
-
                 heroStatusBadge.text = "✕ ${TunnelState.error.take(42)}"
                 heroStatusBadge.setTextColor(ZColors.STATUS_OFF)
                 heroStatusBadge.background = neutralPill
@@ -1630,10 +1874,6 @@ class MainActivity : AppCompatActivity() {
                 connectBtn.background = rippleDrawable(ZColors.BRAND, Color.TRANSPARENT, 11)
             }
             else -> {
-                topStatusPill.text = "○ Офлайн"
-                topStatusPill.setTextColor(ZColors.T2)
-                topStatusPill.background = neutralPill
-
                 heroStatusBadge.text = "○ ОТКЛЮЧЁН"
                 heroStatusBadge.setTextColor(ZColors.T2)
                 heroStatusBadge.background = neutralPill
@@ -1665,5 +1905,481 @@ class MainActivity : AppCompatActivity() {
 
     private fun toast(msg: String) {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    // ===== AI Tab Helpers =====
+
+    private fun refreshAiTab() {
+        val cfg = prefs.getAIConfig()
+        aiSwitchEnabled.isChecked = cfg.enabled
+        aiSwitchCloudSync.isChecked = cfg.useCloudSync
+        aiInputApiKey.setText(cfg.apiKey)
+        aiInputBaseUrl.setText(cfg.baseUrl)
+        aiInputModel.setText(cfg.model)
+        updateAiProviderChips(cfg.provider)
+        updateAiPromptSelector()
+        loadAiPrompt(cfg)
+    }
+
+    private fun updateAiProviderChips(selected: String) {
+        aiProviderChips.forEachIndexed { idx, b ->
+            val providers = listOf("openrouter", "gemini", "nvidia", "openai", "groq", "deepseek", "anthropic", "custom")
+            val on = providers.getOrNull(idx) == selected
+            b.background = if (on) boxBg(ZColors.ELEVATED, ZColors.BORDER_STRONG, 1, 8) else null
+            b.setTextColor(if (on) ZColors.T1 else ZColors.T2)
+            b.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+    }
+
+    private fun onAiProviderSelected(key: String) {
+        val baseUrls = mapOf(
+            "openrouter" to "https://openrouter.ai/api/v1",
+            "gemini" to "https://generativelanguage.googleapis.com/v1beta",
+            "nvidia" to "https://integrate.api.nvidia.com/v1",
+            "openai" to "https://api.openai.com/v1",
+            "groq" to "https://api.groq.com/openai/v1",
+            "deepseek" to "https://api.deepseek.com/v1",
+            "anthropic" to "https://api.anthropic.com/v1",
+            "custom" to ""
+        )
+        val defaultModels = mapOf(
+            "openrouter" to "anthropic/claude-3.5-sonnet",
+            "gemini" to "gemini-2.5-flash",
+            "nvidia" to "meta/llama-3.3-70b-instruct",
+            "openai" to "gpt-4o-mini",
+            "groq" to "llama-3.3-70b-versatile",
+            "deepseek" to "deepseek-chat",
+            "anthropic" to "claude-3-5-sonnet-latest",
+            "custom" to ""
+        )
+        val nextUrl = baseUrls[key] ?: ""
+        val nextModel = defaultModels[key].orEmpty().ifBlank { aiInputModel.text.toString().trim() }
+        aiInputBaseUrl.setText(nextUrl)
+        aiInputModel.setText(nextModel)
+        val cfg = persistAiInputsFromUi().copy(provider = key, baseUrl = nextUrl, model = nextModel)
+        prefs.saveAIConfig(cfg)
+        updateAiProviderChips(key)
+    }
+
+    private fun persistAiInputsFromUi(): AIConfig {
+        val prev = prefs.getAIConfig()
+        val editedPrompt = aiInputPrompt.text.toString()
+        val updated = prev.copy(
+            enabled = aiSwitchEnabled.isChecked,
+            useCloudSync = aiSwitchCloudSync.isChecked,
+            apiKey = aiInputApiKey.text.toString().trim(),
+            baseUrl = aiInputBaseUrl.text.toString().trim(),
+            model = aiInputModel.text.toString().trim(),
+            systemPromptTails = if (aiCurrentPromptType == 0) editedPrompt else prev.systemPromptTails,
+            systemPromptDpi = if (aiCurrentPromptType == 1) editedPrompt else prev.systemPromptDpi,
+            systemPromptRoutes = if (aiCurrentPromptType == 2) editedPrompt else prev.systemPromptRoutes,
+            systemPromptDoctor = if (aiCurrentPromptType == 3) editedPrompt else prev.systemPromptDoctor
+        )
+        prefs.saveAIConfig(updated)
+        return updated
+    }
+
+    private fun onAiEnabledChanged(enabled: Boolean) {
+        val cfg = prefs.getAIConfig().copy(enabled = enabled)
+        prefs.saveAIConfig(cfg)
+    }
+
+    private fun updateAiPromptSelector() {
+        aiPromptSelector.forEachIndexed { idx, b ->
+            val on = idx == aiCurrentPromptType
+            b.background = if (on) boxBg(ZColors.ELEVATED, ZColors.BORDER_STRONG, 1, 8) else null
+            b.setTextColor(if (on) ZColors.T1 else ZColors.T2)
+            b.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+    }
+
+    private fun onAiPromptTypeSelected(idx: Int) {
+        // Save current prompt before switching
+        saveCurrentPrompt()
+        aiCurrentPromptType = idx
+        updateAiPromptSelector()
+        val cfg = prefs.getAIConfig()
+        loadAiPrompt(cfg)
+    }
+
+    private fun loadAiPrompt(cfg: AIConfig) {
+        aiInputPrompt.setText(when (aiCurrentPromptType) {
+            0 -> cfg.systemPromptTails
+            1 -> cfg.systemPromptDpi
+            2 -> cfg.systemPromptRoutes
+            3 -> cfg.systemPromptDoctor
+            else -> ""
+        })
+    }
+
+    private fun saveCurrentPrompt() {
+        val prompt = aiInputPrompt.text.toString()
+        val cfg = prefs.getAIConfig()
+        val updated = when (aiCurrentPromptType) {
+            0 -> cfg.copy(systemPromptTails = prompt)
+            1 -> cfg.copy(systemPromptDpi = prompt)
+            2 -> cfg.copy(systemPromptRoutes = prompt)
+            3 -> cfg.copy(systemPromptDoctor = prompt)
+            else -> cfg
+        }
+        prefs.saveAIConfig(updated)
+    }
+
+    private fun saveAiPrompt() {
+        saveCurrentPrompt()
+        toast("Промт сохранён")
+    }
+
+    private fun resetAiPrompt() {
+        val defaults = AIConfig()
+        val prompt = when (aiCurrentPromptType) {
+            0 -> AIConfig.DEFAULT_TAILS_PROMPT
+            1 -> AIConfig.DEFAULT_DPI_PROMPT
+            2 -> AIConfig.DEFAULT_ROUTES_PROMPT
+            3 -> AIConfig.DEFAULT_DOCTOR_PROMPT
+            else -> ""
+        }
+        aiInputPrompt.setText(prompt)
+        val cfg = prefs.getAIConfig()
+        val updated = when (aiCurrentPromptType) {
+            0 -> cfg.copy(systemPromptTails = prompt)
+            1 -> cfg.copy(systemPromptDpi = prompt)
+            2 -> cfg.copy(systemPromptRoutes = prompt)
+            3 -> cfg.copy(systemPromptDoctor = prompt)
+            else -> cfg
+        }
+        prefs.saveAIConfig(updated)
+        toast("Промт сброшен к умолчанию")
+    }
+
+    private fun resolveTailWithAi() {
+        val query = aiInputTailQuery.text.toString().trim()
+        if (query.isBlank()) {
+            toast("Введите название сервиса (Spotify, Discord…)")
+            return
+        }
+        aiBtnResolveTail.text = "Подбор…"
+        aiBtnResolveTail.isEnabled = false
+        val cfgJson = persistAiInputsFromUi().toJson().toString()
+        bgExec.execute {
+            try {
+                val resRaw = ZGuardNative.aiResolveTail(cfgJson, query, filesDir.absolutePath)
+                val res = JSONObject(resRaw)
+                runOnUiThread {
+                    aiBtnResolveTail.text = "Подобрать домены"
+                    aiBtnResolveTail.isEnabled = true
+                    if (res.optBoolean("ok", false)) {
+                        val domains = res.optJSONArray("domains")?.let { arr ->
+                            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { it.isNotBlank() } }
+                        } ?: emptyList()
+                        val action = res.optString("action", "vpn")
+                        showTailResultDialog(domains, action)
+                    } else {
+                        toast(res.optString("error", "Ошибка ИИ"))
+                    }
+                }
+            } catch (e: UnsatisfiedLinkError) {
+                runOnUiThread {
+                    aiBtnResolveTail.text = "Подобрать домены"
+                    aiBtnResolveTail.isEnabled = true
+                    toast("Функция требует обновления нативной библиотеки")
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    aiBtnResolveTail.text = "Подобрать домены"
+                    aiBtnResolveTail.isEnabled = true
+                    toast("Ошибка: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun showTailResultDialog(domains: List<String>, action: String) {
+        val actionLabel = if (action == "direct") "ПРЯМОЙ" else "VPN"
+        val actionColor = if (action == "direct") ZColors.WARN else ZColors.BRAND
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val header = TextView(this).apply {
+            text = "Найдено доменов: ${domains.size}  •  Действие: $actionLabel"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(actionColor)
+            setPadding(dp(4), dp(4), dp(4), dp(8))
+        }
+        content.addView(header)
+        if (domains.isEmpty()) {
+            content.addView(TextView(this).apply {
+                text = "ИИ не нашёл подходящих доменов."
+                textSize = 12f
+                setTextColor(ZColors.T3)
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+            })
+        } else {
+            val scroll = ScrollView(this)
+            val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            scroll.addView(list)
+            domains.forEach { dom ->
+                list.addView(TextView(this).apply {
+                    text = "  $dom"
+                    textSize = 12f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(ZColors.T1)
+                    setPadding(dp(8), dp(3), dp(8), dp(3))
+                })
+            }
+            content.addView(scroll, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(280)
+            ).apply { topMargin = dp(4) })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Результат: хвосты для $actionLabel")
+            .setView(content)
+            .setPositiveButton("Применить") { _, _ ->
+                if (domains.isEmpty()) {
+                    toast("Нет доменов для добавления")
+                    return@setPositiveButton
+                }
+                val isDirect = action == "direct"
+                val existingText = if (isDirect) prefs.customDirectDomains else prefs.customVpnDomains
+                val existingLines = existingText.lines().map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+                val existingSet = existingLines.map { it.lowercase() }.toHashSet()
+                var added = 0
+                domains.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.forEach { dom ->
+                    if (existingSet.add(dom)) {
+                        existingLines += dom
+                        added++
+                    }
+                }
+                val updatedText = existingLines.joinToString("\n")
+                if (isDirect) {
+                    prefs.customDirectDomains = updatedText
+                    if (::customDirectEdit.isInitialized) customDirectEdit.setText(updatedText)
+                } else {
+                    prefs.customVpnDomains = updatedText
+                    if (::customVpnEdit.isInitialized) customVpnEdit.setText(updatedText)
+                }
+                applyRestartIfRunning("Добавлено доменов ($actionLabel): $added")
+            }
+            .setNegativeButton("Отмена") { _, _ -> }
+            .show()
+    }
+
+    private fun diagnoseNetworkWithAi() {
+        aiBtnDiagnose.text = "Диагностика…"
+        aiBtnDiagnose.isEnabled = false
+        val cfgJson = persistAiInputsFromUi().toJson().toString()
+        bgExec.execute {
+            try {
+                val diag = JSONObject().apply {
+                    put("state", TunnelState.state)
+                    put("pingMs", TunnelState.pingMs)
+                    put("rxBytes", TunnelState.rxBytes)
+                    put("txBytes", TunnelState.txBytes)
+                    put("rxSpeedBps", TunnelState.rxSpeedBps)
+                    put("txSpeedBps", TunnelState.txSpeedBps)
+                    put("fakeIpCount", TunnelState.fakeIpCount)
+                    put("vpnDomains", TunnelState.vpnDomains)
+                    put("directDomains", TunnelState.directDomains)
+                    put("autoDomains", TunnelState.autoDomains)
+                    put("transport", prefs.transportOverride.ifBlank { "icmp_cgnat" })
+                    put("routingMode", prefs.routingMode)
+                    put("logs", TunnelState.logs.takeLast(2000))
+                }.toString()
+                val resRaw = ZGuardNative.aiDiagnose(cfgJson, diag)
+                val res = JSONObject(resRaw)
+                runOnUiThread {
+                    aiBtnDiagnose.text = "Проверить сеть с ИИ"
+                    aiBtnDiagnose.isEnabled = true
+                    if (res.optBoolean("ok", false)) {
+                        showDiagnoseDialog(res)
+                    } else {
+                        toast(res.optString("error", "Ошибка ИИ"))
+                    }
+                }
+            } catch (e: UnsatisfiedLinkError) {
+                runOnUiThread {
+                    aiBtnDiagnose.text = "Проверить сеть с ИИ"
+                    aiBtnDiagnose.isEnabled = true
+                    toast("Функция требует обновления нативной библиотеки")
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    aiBtnDiagnose.text = "Проверить сеть с ИИ"
+                    aiBtnDiagnose.isEnabled = true
+                    toast("Ошибка: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun showDiagnoseDialog(res: JSONObject) {
+        val rootCause = res.optString("root_cause", "—")
+        val severity = res.optString("severity", "low")
+        val actions = res.optJSONArray("actions")?.let { arr ->
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { it.isNotBlank() } }
+        } ?: emptyList()
+        val explanation = res.optString("explanation", "")
+        val sevColor = when (severity) {
+            "critical" -> ZColors.ERR
+            "high" -> ZColors.ERR
+            "medium" -> ZColors.WARN
+            else -> ZColors.STATUS_ON
+        }
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(4), dp(4), dp(4)) }
+        content.addView(TextView(this).apply {
+            text = "Причина: $rootCause"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(sevColor)
+            setPadding(0, 0, 0, dp(8))
+        })
+        content.addView(TextView(this).apply {
+            text = "Уровень: ${severity.uppercase()}"
+            textSize = 12f
+            setTextColor(sevColor)
+            setPadding(0, 0, 0, dp(8))
+        })
+        if (explanation.isNotBlank()) {
+            content.addView(TextView(this).apply {
+                text = explanation
+                textSize = 12f
+                setTextColor(ZColors.T2)
+                setPadding(0, 0, 0, dp(12))
+            })
+        }
+        if (actions.isNotEmpty()) {
+            content.addView(TextView(this).apply {
+                text = "Рекомендуемые действия:"
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(ZColors.T1)
+                setPadding(0, 0, 0, dp(4))
+            })
+            actions.forEach { act ->
+                content.addView(TextView(this).apply {
+                    text = "• $act"
+                    textSize = 12f
+                    setTextColor(ZColors.T1)
+                    setPadding(dp(8), dp(2), 0, dp(2))
+                })
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Сетевой доктор — ИИ-диагностика")
+            .setView(content)
+            .setPositiveButton("Ок") { _, _ -> }
+            .show()
+    }
+
+    private fun fetchAiModels() {
+        aiBtnFetchModels.text = "Загрузка…"
+        aiBtnFetchModels.isEnabled = false
+        val cfgJson = persistAiInputsFromUi().toJson().toString()
+        bgExec.execute {
+            try {
+                val resRaw = ZGuardNative.aiFetchModels(cfgJson)
+                val res = JSONObject(resRaw)
+                runOnUiThread {
+                    aiBtnFetchModels.text = "Список моделей"
+                    aiBtnFetchModels.isEnabled = true
+                    if (res.optBoolean("ok", false)) {
+                        val models = res.optJSONArray("models")?.let { arr ->
+                            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { it.isNotBlank() } }
+                        } ?: emptyList()
+                        showModelPickerDialog(models)
+                    } else {
+                        toast(res.optString("error", "Ошибка получения моделей"))
+                    }
+                }
+            } catch (e: UnsatisfiedLinkError) {
+                runOnUiThread {
+                    aiBtnFetchModels.text = "Список моделей"
+                    aiBtnFetchModels.isEnabled = true
+                    toast("Функция требует обновления нативной библиотеки")
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    aiBtnFetchModels.text = "Список моделей"
+                    aiBtnFetchModels.isEnabled = true
+                    toast("Ошибка: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun showModelPickerDialog(models: List<String>) {
+        if (models.isEmpty()) {
+            toast("Модели не найдены")
+            return
+        }
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list)
+        models.forEach { model ->
+            val row = TextView(this).apply {
+                text = model
+                textSize = 12.5f
+                typeface = Typeface.MONOSPACE
+                setTextColor(ZColors.T1)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 10)
+                isClickable = true
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4) }
+                setOnClickListener {
+                    aiInputModel.setText(model)
+                    val cfg = prefs.getAIConfig().copy(model = model)
+                    prefs.saveAIConfig(cfg)
+                    toast("Модель: $model")
+                }
+                makeDpadFocusable(this)
+                attachPressFeedback(this)
+            }
+            list.addView(row)
+        }
+        content.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(360)
+        ).apply { topMargin = dp(6) })
+        AlertDialog.Builder(this)
+            .setTitle("Доступные модели (${models.size})")
+            .setView(content)
+            .setNegativeButton("Закрыть") { _, _ -> }
+            .show()
+    }
+
+    private fun testAiConnection() {
+        aiBtnTestAi.text = "Проверка…"
+        aiBtnTestAi.isEnabled = false
+        val cfgJson = persistAiInputsFromUi().toJson().toString()
+        bgExec.execute {
+            try {
+                val resRaw = ZGuardNative.aiFetchModels(cfgJson) // reuse endpoint for ping
+                val res = JSONObject(resRaw)
+                runOnUiThread {
+                    aiBtnTestAi.text = "Проверить ИИ"
+                    aiBtnTestAi.isEnabled = true
+                    if (res.optBoolean("ok", false)) {
+                        toast("ИИ доступен — ${res.optJSONArray("models")?.length() ?: 0} моделей")
+                    } else {
+                        toast("ИИ недоступен: ${res.optString("error", "unknown")}")
+                    }
+                }
+            } catch (e: UnsatisfiedLinkError) {
+                runOnUiThread {
+                    aiBtnTestAi.text = "Проверить ИИ"
+                    aiBtnTestAi.isEnabled = true
+                    toast("Функция требует обновления нативной библиотеки")
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    aiBtnTestAi.text = "Проверить ИИ"
+                    aiBtnTestAi.isEnabled = true
+                    toast("Ошибка: ${e.message}")
+                }
+            }
+        }
     }
 }

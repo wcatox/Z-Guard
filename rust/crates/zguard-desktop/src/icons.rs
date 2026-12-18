@@ -19,6 +19,7 @@ pub enum Icon {
     TrayWait,
     Alert,
     Power,
+    Spark,
     Route,
     Terminal,
     Settings,
@@ -59,6 +60,7 @@ pub fn render_with<'a, M: 'a>(
         Icon::TrayWait => TRAY_WAIT_SVG.as_bytes(),
         Icon::Alert => ALERT_SVG.as_bytes(),
         Icon::Power => POWER_SVG.as_bytes(),
+        Icon::Spark => SPARK_SVG.as_bytes(),
         Icon::Route => ROUTE_SVG.as_bytes(),
         Icon::Terminal => TERMINAL_SVG.as_bytes(),
         Icon::Settings => SETTINGS_SVG.as_bytes(),
@@ -153,6 +155,8 @@ fn fallback_tray_icon() -> tray_icon::Icon {
 const ALERT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>"##;
 
 const POWER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v8"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>"##;
+
+const SPARK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4l1.8 6.2L19 12l-6.2 1.8L11 20l-1.8-6.2L3 12l6.2-1.8L11 4Z"/><path d="M19 2l.8 2.2L22 5l-2.2.8L19 8l-.8-2.2L16 5l2.2-.8L19 2Z"/></svg>"##;
 
 const ROUTE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></svg>"##;
 

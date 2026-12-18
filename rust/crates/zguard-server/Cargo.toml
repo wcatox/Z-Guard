@@ -26,6 +26,8 @@ sha2.workspace = true
 socket2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "process", "signal"] }
+url = "2"
+zeroize.workspace = true
 zguard-core = { path = "../zguard-core" }
 zguard-dpi = { path = "../zguard-dpi" }
 zguard-proto = { path = "../zguard-proto" }

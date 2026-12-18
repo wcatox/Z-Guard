@@ -9,7 +9,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use url::Url;
-use zguard_proto::{AppConfig, CloudBundle};
+use zguard_proto::{AiConfig, AppConfig, CloudBundle};
 
 use crate::dns::http;
 use crate::lists::{ListStore, DIRECT_FILE, DPI_CONFIG_FILE, SMART_FILE, VPN_FILE};
@@ -18,6 +18,8 @@ use crate::log::LogBuffer;
 const MAX_LIST_BODY: usize = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+
+pub const AI_CONFIG_FILE: &str = "ai-config.json";
 
 #[derive(Debug)]
 pub struct CloudSync {
@@ -89,6 +91,20 @@ impl CloudSync {
             }
             if write_if_changed(&self.dir.join(name), &body)? {
                 changed = true;
+            }
+        }
+
+        // Fetch AI config if present on panel
+        if let Ok(Some(body)) = self.try_fetch(&format!("{base}/{AI_CONFIG_FILE}")).await {
+            if !body.iter().all(u8::is_ascii_whitespace) {
+                if let Ok(mut ai_cfg) = AiConfig::from_json(&body) {
+                    ai_cfg.normalize();
+                    if ai_cfg.sync_with_panel && save_ai_config(&self.dir, &ai_cfg).is_ok() {
+                        changed = true;
+                        self.logs
+                            .log("[CLOUD SYNC] AI конфигурация обновлена с панели");
+                    }
+                }
             }
         }
 
@@ -209,6 +225,25 @@ impl CloudSync {
             if cfg_dirty {
                 let _ = cfg.save(&cfg_path);
                 changed = true;
+            }
+        }
+
+        // Apply AI config from bundle if present and sync_with_panel is true
+        if let Some(ai_cfg) = &bundle.ai_config {
+            if ai_cfg.sync_with_panel {
+                let mut normalized = ai_cfg.clone();
+                normalized.normalize();
+                let current = load_ai_config(&self.dir).ok().map(|mut c| {
+                    c.normalize();
+                    c
+                });
+                if current.as_ref() != Some(&normalized)
+                    && save_ai_config(&self.dir, &normalized).is_ok()
+                {
+                    changed = true;
+                    self.logs
+                        .log("[CLOUD SYNC] AI конфигурация обновлена из bundle.json");
+                }
             }
         }
 
@@ -362,6 +397,20 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
     std::fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
     Ok(())
+}
+
+pub fn load_ai_config(dir: impl AsRef<Path>) -> Result<AiConfig> {
+    let path = dir.as_ref().join(AI_CONFIG_FILE);
+    let bytes = std::fs::read(path).context("read ai-config.json")?;
+    let mut cfg = AiConfig::from_json(&bytes).context("parse ai-config.json")?;
+    cfg.normalize();
+    Ok(cfg)
+}
+
+pub fn save_ai_config(dir: impl AsRef<Path>, cfg: &AiConfig) -> Result<()> {
+    let path = dir.as_ref().join(AI_CONFIG_FILE);
+    let bytes = cfg.to_json_pretty().context("serialize AiConfig")?;
+    write_atomic(&path, &bytes)
 }
 
 async fn wait_or_stop(stop: &mut watch::Receiver<bool>, duration: Duration) -> bool {

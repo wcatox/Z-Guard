@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
@@ -12,16 +13,22 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::RwLock;
+use zguard_core::ai::{
+    diagnose_network, list_ai_models, resolve_tail, suggest_routing, test_ai_connection,
+    AdapterInfo, DnsBindInfo, DpiTelemetryLog, NetworkDiagSnapshot, PingInfo,
+};
 use zguard_core::LogBuffer;
 use zguard_dpi::DpiStrategy;
 
 use crate::store::{
-    clean_lines, clean_lines_preserve_case, ct_eq, gen_wg_keypair, hash_pass, iso_now,
-    needs_rehash, next_free_ip, rand_hex, sign_session, unix_now, verify_pass, verify_session,
-    Client, DomainLists, ServerTransportMode, Store,
+    build_cloud_bundle, clean_lines, clean_lines_preserve_case, ct_eq, gen_wg_keypair, hash_pass,
+    iso_now, needs_rehash, next_free_ip, rand_hex, sign_session, unix_now, verify_pass,
+    verify_session, Client, DomainLists, ServerTransportMode, Store,
 };
 use crate::updater::{apply_update, check_github, CURRENT_VERSION, DEFAULT_REPO};
 use crate::wg_engine::WgEngine;
+use zguard_proto::{AiPrompts, AiProvider};
 
 const INDEX_HTML: &str = include_str!("ui.html");
 
@@ -30,6 +37,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub wg: Arc<WgEngine>,
     pub logs: Arc<LogBuffer>,
+    pub dns_upstreams: Arc<RwLock<Vec<SocketAddr>>>,
 }
 
 /// Per-IP login throttle state: (failed_attempts, locked_until_unix).
@@ -38,6 +46,77 @@ type LoginMap = Arc<Mutex<HashMap<IpAddr, (u32, i64)>>>;
 const LOGIN_FAIL_LIMIT: u32 = 5;
 const LOGIN_LOCKOUT_SECS: i64 = 60;
 const LOGIN_TRACK_MAX_IPS: usize = 4096;
+
+const API_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const API_RATE_LIMIT_MAX: u32 = 30;
+const API_RATE_LIMIT_MAX_IPS: usize = 8192;
+
+#[derive(Debug, Clone)]
+struct ApiRateLimiter {
+    inner: Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>,
+}
+
+impl ApiRateLimiter {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn check(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= API_RATE_LIMIT_MAX_IPS {
+            guard.retain(|_, (_, ts)| now.duration_since(*ts) < API_RATE_LIMIT_WINDOW);
+            if guard.len() >= API_RATE_LIMIT_MAX_IPS {
+                guard.clear();
+            }
+        }
+        let entry = guard.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) >= API_RATE_LIMIT_WINDOW {
+            entry.0 = 1;
+            entry.1 = now;
+            true
+        } else {
+            entry.0 += 1;
+            entry.0 <= API_RATE_LIMIT_MAX
+        }
+    }
+}
+
+fn same_host_check(headers: &HeaderMap) -> bool {
+    let host = match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        Some(h) => h,
+        None => return true,
+    };
+    let host = host.split(':').next().unwrap_or(host);
+
+    for hdr_name in [header::ORIGIN, header::REFERER] {
+        if let Some(val) = headers.get(hdr_name).and_then(|v| v.to_str().ok()) {
+            if let Ok(url) = url::Url::parse(val) {
+                if let Some(origin_host) = url.host_str() {
+                    let origin_host = origin_host.split(':').next().unwrap_or(origin_host);
+                    if !origin_host.eq_ignore_ascii_case(host) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn secure_cookie_attr(headers: &HeaderMap) -> &'static str {
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        if proto.eq_ignore_ascii_case("https") {
+            return "; Secure";
+        }
+    }
+    ""
+}
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
@@ -54,6 +133,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/clients/{id}/transport",
             post(client_transport_handler),
         )
+        .route("/api/clients/{id}/meta", post(client_meta_handler))
+        .route(
+            "/api/clients/{id}/reset-traffic",
+            post(client_reset_traffic_handler),
+        )
         .route("/api/clients/{id}", delete(client_delete_handler))
         .route(
             "/api/lists",
@@ -61,10 +145,21 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/discord-voice", post(toggle_discord_voice_handler))
         .route("/api/transport", post(set_transport_handler))
+        .route("/api/server/settings", post(server_settings_handler))
         .route("/api/password", post(set_password_handler))
         .route("/api/logs", get(logs_handler))
         .route("/api/update/check", get(update_check_handler))
         .route("/api/update/apply", post(update_apply_handler))
+        .route("/api/diag", get(diag_handler))
+        .route(
+            "/api/ai/config",
+            get(ai_config_get_handler).post(ai_config_post_handler),
+        )
+        .route("/api/ai/test", post(ai_test_handler))
+        .route("/api/ai/models", post(ai_models_handler))
+        .route("/api/ai/resolve", post(ai_resolve_handler))
+        .route("/api/ai/route", post(ai_route_handler))
+        .route("/api/ai/diagnose", post(ai_diagnose_handler))
         .route(
             "/sub/{token}/{file}",
             get(sub_get_handler).post(sub_post_handler),
@@ -73,6 +168,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(Extension(Arc::new(Mutex::new(
             HashMap::<IpAddr, (u32, i64)>::new(),
         ))))
+        .layer(Extension(ApiRateLimiter::new()))
         .layer(middleware::from_fn(security_headers))
 }
 
@@ -147,6 +243,7 @@ async fn login_handler(
     State(st): State<AppState>,
     Extension(guard): Extension<LoginMap>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Response {
     let ip = peer.ip();
@@ -195,7 +292,9 @@ async fn login_handler(
     }
     let exp = now + 7 * 86400;
     let tok = sign_session(&cfg.session_secret, &req.user, exp);
-    let cookie = format!("zg_sess={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800");
+    let secure_attr = secure_cookie_attr(&headers);
+    let cookie =
+        format!("zg_sess={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{secure_attr}");
     (
         StatusCode::OK,
         [(header::SET_COOKIE, cookie)],
@@ -231,6 +330,10 @@ async fn status_handler(State(st): State<AppState>, headers: HeaderMap) -> Respo
     let (up_sec, mem_used, mem_tot) = get_host_metrics();
     let cfg = st.store.snapshot();
     let mut online = 0usize;
+    let mut total_rx = 0u64;
+    let mut total_tx = 0u64;
+    let mut total_rx_bps = 0u64;
+    let mut total_tx_bps = 0u64;
     let mut views = Vec::with_capacity(cfg.clients.len());
 
     for c in &cfg.clients {
@@ -238,6 +341,15 @@ async fn status_handler(State(st): State<AppState>, headers: HeaderMap) -> Respo
         if peer_stat.online {
             online += 1;
         }
+        total_rx = total_rx.saturating_add(c.total_rx);
+        total_tx = total_tx.saturating_add(c.total_tx);
+        total_rx_bps = total_rx_bps.saturating_add(peer_stat.rx_bps);
+        total_tx_bps = total_tx_bps.saturating_add(peer_stat.tx_bps);
+
+        let quota_exceeded = c.traffic_limit_gb > 0
+            && (c.total_rx + c.total_tx) >= c.traffic_limit_gb * 1_073_741_824;
+        let expired = c.expires_at > 0 && unix_now() > c.expires_at;
+
         views.push(json!({
             "id": c.id,
             "name": c.name,
@@ -247,11 +359,37 @@ async fn status_handler(State(st): State<AppState>, headers: HeaderMap) -> Respo
             "created_at": c.created_at,
             "transport": c.transport,
             "stat": peer_stat,
+            "total_rx": c.total_rx,
+            "total_tx": c.total_tx,
+            "rx_bps": peer_stat.rx_bps,
+            "tx_bps": peer_stat.tx_bps,
+            "traffic_limit_gb": c.traffic_limit_gb,
+            "expires_at": c.expires_at,
+            "note": c.note,
+            "quota_exceeded": quota_exceeded,
+            "expired": expired,
             "link": st.store.encode_link(&cfg, c, None),
             "link_icmp": st.store.encode_link(&cfg, c, Some("icmp_cgnat")),
             "link_udp": st.store.encode_link(&cfg, c, Some("udp_wgobfs")),
+            "wg_conf_full": st.store.build_wg_conf(&cfg, c, "full"),
+            "wg_conf_split": st.store.build_wg_conf(&cfg, c, "split"),
         }));
     }
+
+    let ai_cfg = &cfg.ai_config;
+    let api_key_masked = if ai_cfg.api_key.is_empty() {
+        String::new()
+    } else {
+        format!("{}****", &ai_cfg.api_key[..4.min(ai_cfg.api_key.len())])
+    };
+    let ai_status = json!({
+        "enabled": ai_cfg.enabled,
+        "provider": ai_cfg.provider.as_str(),
+        "has_api_key": !ai_cfg.api_key.is_empty(),
+        "api_key_masked": api_key_masked,
+        "model": ai_cfg.model,
+        "sync_with_panel": ai_cfg.sync_with_panel,
+    });
 
     Json(json!({
         "wg_active": true,
@@ -262,16 +400,25 @@ async fn status_handler(State(st): State<AppState>, headers: HeaderMap) -> Respo
         "mem_used_mb": mem_used,
         "mem_total_mb": mem_tot,
         "online_count": online,
+        "total_rx": total_rx,
+        "total_tx": total_tx,
+        "total_rx_bps": total_rx_bps,
+        "total_tx_bps": total_tx_bps,
         "discord_voice_vpn": cfg.lists.vpn.iter().any(|d| d == "discord.media")
             && !cfg.lists.direct.iter().any(|d| d == "discord.media"),
         "server": {
             "public_ip": cfg.server.public_ip,
             "port": cfg.server.port,
+            "alt_port": cfg.server.alt_port,
+            "obfs_data": cfg.server.obfs_data,
             "wan_iface": cfg.server.wan_iface,
             "transport": cfg.server.transport,
             "mtu": cfg.server.mtu,
+            "keepalive": cfg.server.keepalive,
+            "dns_upstreams": cfg.server.dns_upstreams,
             "sub_url": st.store.sub_url(&cfg),
         },
+        "ai": ai_status,
         "clients": views,
     }))
     .into_response()
@@ -287,11 +434,19 @@ struct CreateClientReq {
 
 async fn create_client_handler(
     State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<CreateClientReq>,
 ) -> Response {
     if !is_authed(&headers, &st.store) {
         return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
     let name = {
         let s = req.name.trim();
@@ -317,6 +472,11 @@ async fn create_client_handler(
             enabled: true,
             created_at: iso_now(),
             transport,
+            total_rx: 0,
+            total_tx: 0,
+            traffic_limit_gb: 0,
+            expires_at: 0,
+            note: String::new(),
         };
         cfg.clients.push(c.clone());
         Ok(c)
@@ -365,11 +525,19 @@ async fn client_conf_handler(
 
 async fn client_toggle_handler(
     State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if !is_authed(&headers, &st.store) {
         return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
     let res = st.store.write(|cfg| {
         let c = cfg
@@ -399,12 +567,20 @@ struct RenameReq {
 
 async fn client_rename_handler(
     State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<RenameReq>,
 ) -> Response {
     if !is_authed(&headers, &st.store) {
         return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
     let new_name = req.name.trim().to_string();
     if new_name.is_empty() {
@@ -432,12 +608,20 @@ struct ClientTransportReq {
 
 async fn client_transport_handler(
     State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ClientTransportReq>,
 ) -> Response {
     if !is_authed(&headers, &st.store) {
         return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
     if req.transport != "icmp_cgnat" && req.transport != "udp_wgobfs" {
         return json_err(StatusCode::BAD_REQUEST, "invalid transport");
@@ -463,11 +647,19 @@ async fn client_transport_handler(
 
 async fn client_delete_handler(
     State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if !is_authed(&headers, &st.store) {
         return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
     let res = st.store.write(|cfg| {
         let idx = cfg
@@ -497,13 +689,24 @@ async fn get_lists_handler(State(st): State<AppState>, headers: HeaderMap) -> Re
 
 async fn save_lists_handler(
     State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<DomainLists>,
 ) -> Response {
     if !is_authed(&headers, &st.store) {
         return unauth();
     }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
     let dpi_trimmed = req.dpi_config.trim().to_string();
+    if dpi_trimmed.len() > 64 * 1024 {
+        return json_err(StatusCode::BAD_REQUEST, "dpi_config too large (max 64 KB)");
+    }
     let mut dpi_summary = String::new();
     if !dpi_trimmed.is_empty() {
         match DpiStrategy::parse(&dpi_trimmed) {
@@ -539,11 +742,19 @@ struct DiscordVoiceReq {
 
 async fn toggle_discord_voice_handler(
     State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<DiscordVoiceReq>,
 ) -> Response {
     if !is_authed(&headers, &st.store) {
         return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
     let res = st.store.write(|cfg| {
         if req.via_vpn {
@@ -582,11 +793,19 @@ struct TransportReq {
 
 async fn set_transport_handler(
     State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<TransportReq>,
 ) -> Response {
     if !is_authed(&headers, &st.store) {
         return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
     let Some(mode) = ServerTransportMode::parse(&req.transport) else {
         return json_err(
@@ -611,11 +830,19 @@ struct PasswordReq {
 
 async fn set_password_handler(
     State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<PasswordReq>,
 ) -> Response {
     if !is_authed(&headers, &st.store) {
         return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
     if req.password.len() < 10 {
         return json_err(
@@ -632,7 +859,9 @@ async fn set_password_handler(
     }
     let cfg = st.store.snapshot();
     let tok = sign_session(&cfg.session_secret, &cfg.admin_user, unix_now() + 7 * 86400);
-    let cookie = format!("zg_sess={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800");
+    let secure_attr = secure_cookie_attr(&headers);
+    let cookie =
+        format!("zg_sess={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{secure_attr}");
     (
         StatusCode::OK,
         [(header::SET_COOKIE, cookie)],
@@ -646,7 +875,11 @@ async fn logs_handler(State(st): State<AppState>, headers: HeaderMap) -> Respons
         return unauth();
     }
     let lines = st.logs.snapshot();
-    Json(json!({ "lines": lines })).into_response()
+    let redacted: Vec<String> = lines
+        .into_iter()
+        .map(|l| DpiTelemetryLog::redact_secrets(&l))
+        .collect();
+    Json(json!({ "lines": redacted })).into_response()
 }
 
 async fn update_check_handler(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -660,9 +893,20 @@ async fn update_check_handler(State(st): State<AppState>, headers: HeaderMap) ->
     }
 }
 
-async fn update_apply_handler(State(st): State<AppState>, headers: HeaderMap) -> Response {
+async fn update_apply_handler(
+    State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
     if !is_authed(&headers, &st.store) {
         return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
     st.logs.log("[UPDATE] запущено обновление узла с GitHub…");
     tokio::spawn(async {
@@ -681,7 +925,14 @@ async fn sub_get_handler(
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
     match file.as_str() {
-        "bundle.json" => Json(&cfg.lists).into_response(),
+        "bundle.json" => Json(build_cloud_bundle(&cfg)).into_response(),
+        "ai-config.json" => {
+            if cfg.ai_config.sync_with_panel {
+                Json(cfg.ai_config.redacted()).into_response()
+            } else {
+                (StatusCode::NOT_FOUND, "not found").into_response()
+            }
+        }
         "vpn-domains.txt" => plain_list(&cfg.lists.vpn),
         "direct-dpi.txt" => plain_list(&cfg.lists.direct),
         "smart-dns-domains.txt" => plain_list(&cfg.lists.smart),
@@ -703,6 +954,9 @@ async fn sub_post_handler(
         return (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response();
     }
     let dpi_trimmed = req.dpi_config.trim().to_string();
+    if dpi_trimmed.len() > 64 * 1024 {
+        return json_err(StatusCode::BAD_REQUEST, "dpi_config too large (max 64 KB)");
+    }
     if !dpi_trimmed.is_empty() {
         if let Err(err) = DpiStrategy::parse(&dpi_trimmed) {
             return json_err(StatusCode::BAD_REQUEST, format!("DPI конфиг: {err}"));
@@ -722,6 +976,386 @@ async fn sub_post_handler(
         Ok(updated) => Json(updated).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+#[derive(Deserialize)]
+struct ClientMetaReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    traffic_limit_gb: Option<u64>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    transport: Option<String>,
+}
+
+async fn client_meta_handler(
+    State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ClientMetaReq>,
+) -> Response {
+    if !is_authed(&headers, &st.store) {
+        return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+
+    let res = st.store.write(|cfg| {
+        let c = cfg
+            .clients
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or_else(|| anyhow::anyhow!("client not found"))?;
+
+        if let Some(name) = req.name {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Err(anyhow::anyhow!("Пустое имя устройства"));
+            }
+            if name.len() > 64 {
+                return Err(anyhow::anyhow!("Имя слишком длинное (макс. 64 символа)"));
+            }
+            c.name = name;
+        }
+
+        if let Some(note) = req.note {
+            if note.len() > 256 {
+                return Err(anyhow::anyhow!(
+                    "Заметка слишком длинная (макс. 256 символов)"
+                ));
+            }
+            c.note = note;
+        }
+
+        if let Some(limit) = req.traffic_limit_gb {
+            c.traffic_limit_gb = limit;
+        }
+
+        if let Some(expires) = req.expires_at {
+            if expires < 0 {
+                return Err(anyhow::anyhow!("expires_at должен быть >= 0"));
+            }
+            c.expires_at = expires;
+        }
+
+        if let Some(transport) = req.transport {
+            let transport = transport.trim();
+            if transport != "icmp_cgnat" && transport != "udp_wgobfs" {
+                return Err(anyhow::anyhow!("invalid transport"));
+            }
+            c.transport = transport.to_string();
+        }
+
+        Ok(c.clone())
+    });
+
+    match res {
+        Ok(c) => {
+            let cfg = st.store.snapshot();
+            Json(json!({
+                "ok": true,
+                "client": {
+                    "id": c.id,
+                    "name": c.name,
+                    "note": c.note,
+                    "traffic_limit_gb": c.traffic_limit_gb,
+                    "expires_at": c.expires_at,
+                    "transport": c.transport,
+                    "link": st.store.encode_link(&cfg, &c, None),
+                }
+            }))
+            .into_response()
+        }
+        Err(e) => json_err(StatusCode::NOT_FOUND, e.to_string()),
+    }
+}
+
+async fn client_reset_traffic_handler(
+    State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !is_authed(&headers, &st.store) {
+        return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+
+    let res = st.store.write(|cfg| {
+        let c = cfg
+            .clients
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or_else(|| anyhow::anyhow!("client not found"))?;
+        c.total_rx = 0;
+        c.total_tx = 0;
+        Ok(c.clone())
+    });
+
+    match res {
+        Ok(c) => Json(json!({ "ok": true, "client_id": c.id })).into_response(),
+        Err(e) => json_err(StatusCode::NOT_FOUND, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ServerSettingsReq {
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    alt_port: Option<u16>,
+    #[serde(default)]
+    obfs_data: Option<bool>,
+    #[serde(default)]
+    mtu: Option<u16>,
+    #[serde(default)]
+    keepalive: Option<u16>,
+    #[serde(default)]
+    dns_upstreams: Option<Vec<String>>,
+}
+
+async fn server_settings_handler(
+    State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<ServerSettingsReq>,
+) -> Response {
+    if !is_authed(&headers, &st.store) {
+        return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+
+    let mut listener_restarted = false;
+    let requested_dns_upstreams = req.dns_upstreams.clone();
+
+    let res = st.store.write(|cfg| {
+        if let Some(transport) = req.transport {
+            let mode = ServerTransportMode::parse(&transport)
+                .ok_or_else(|| anyhow::anyhow!("invalid transport"))?;
+            cfg.server.transport = mode.as_str().to_string();
+            st.wg.set_transport_mode(mode);
+            listener_restarted = true;
+        }
+
+        if let Some(port) = req.port {
+            if port == 0 {
+                return Err(anyhow::anyhow!("port must be > 0"));
+            }
+            cfg.server.port = port;
+            listener_restarted = true;
+        }
+
+        if let Some(alt_port) = req.alt_port {
+            cfg.server.alt_port = alt_port;
+            listener_restarted = true;
+        }
+
+        if let Some(obfs_data) = req.obfs_data {
+            cfg.server.obfs_data = obfs_data;
+        }
+
+        if let Some(mtu) = req.mtu {
+            if mtu < 576 {
+                return Err(anyhow::anyhow!("mtu must be between 576 and 65535"));
+            }
+            cfg.server.mtu = mtu;
+        }
+
+        if let Some(keepalive) = req.keepalive {
+            cfg.server.keepalive = keepalive;
+        }
+
+        if let Some(dns_upstreams) = req.dns_upstreams {
+            let was_empty = dns_upstreams.is_empty();
+            let valid: Vec<String> = dns_upstreams
+                .into_iter()
+                .filter(|s| s.parse::<SocketAddr>().is_ok())
+                .collect();
+            if valid.is_empty() && !was_empty {
+                return Err(anyhow::anyhow!("no valid dns upstreams"));
+            }
+            cfg.server.dns_upstreams = valid;
+        }
+
+        Ok(listener_restarted)
+    });
+
+    match res {
+        Ok(restarted) => {
+            if let Some(upstreams) = requested_dns_upstreams {
+                let parsed = upstreams
+                    .iter()
+                    .filter_map(|upstream| upstream.parse::<SocketAddr>().ok())
+                    .collect();
+                *st.dns_upstreams.write().await = parsed;
+            }
+            Json(json!({
+                "ok": true,
+                "listener_restarted": restarted,
+                "message": if restarted { "Transport settings changed, clients need to reconnect" } else { "Settings saved" }
+            })).into_response()
+        }
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn diag_handler(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_authed(&headers, &st.store) {
+        return unauth();
+    }
+
+    let cfg = st.store.snapshot();
+    let (udp_primary_bound, udp_alt_bound, icmp_bound) = st.wg.bound_status();
+    let mut checks = Vec::new();
+
+    // UDP primary bound
+    checks.push(json!({
+        "id": "udp_primary_bound",
+        "name": "UDP Primary Port",
+        "status": if udp_primary_bound { "ok" } else { "fail" },
+        "detail": format!("Port {}", cfg.server.port)
+    }));
+
+    // UDP alt bound
+    let alt_ok =
+        cfg.server.alt_port == 0 || cfg.server.alt_port == cfg.server.port || udp_alt_bound;
+    checks.push(json!({
+        "id": "udp_alt_bound",
+        "name": "UDP Alt Port",
+        "status": if alt_ok { "ok" } else { "fail" },
+        "detail": if cfg.server.alt_port > 0 { format!("Port {}", cfg.server.alt_port) } else { "disabled".to_string() }
+    }));
+
+    // ICMP raw socket
+    let icmp_raw_ok = icmp_bound || {
+        #[cfg(target_os = "linux")]
+        {
+            use socket2::{Domain, Protocol, Socket, Type};
+            Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)).is_ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    };
+    checks.push(json!({
+        "id": "icmp_raw_ok",
+        "name": "ICMP Raw Socket",
+        "status": if icmp_raw_ok { "ok" } else { "fail" },
+        "detail": "Requires CAP_NET_RAW or root"
+    }));
+
+    // IP forward
+    let ip_forward = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(|v| v == 1)
+        .unwrap_or(false);
+    checks.push(json!({
+        "id": "ip_forward",
+        "name": "IP Forwarding",
+        "status": if ip_forward { "ok" } else { "fail" },
+        "detail": "/proc/sys/net/ipv4/ip_forward"
+    }));
+
+    // ICMP ratelimit
+    let icmp_ratelimit = std::fs::read_to_string("/proc/sys/net/ipv4/icmp_ratelimit")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v == 0)
+        .unwrap_or(false);
+    checks.push(json!({
+        "id": "icmp_ratelimit",
+        "name": "ICMP Ratelimit",
+        "status": if icmp_ratelimit { "ok" } else { "warn" },
+        "detail": "/proc/sys/net/ipv4/icmp_ratelimit"
+    }));
+
+    // ICMP echo ignore all
+    let icmp_echo_ignore_all = std::fs::read_to_string("/proc/sys/net/ipv4/icmp_echo_ignore_all")
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(|v| v == 1)
+        .unwrap_or(false);
+    checks.push(json!({
+        "id": "icmp_echo_ignore_all",
+        "name": "ICMP Echo Ignore All",
+        "status": if icmp_echo_ignore_all { "ok" } else { "warn" },
+        "detail": "Set by zguard-server on start"
+    }));
+
+    // BBR
+    let bbr = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control")
+        .ok()
+        .map(|s| s.trim() == "bbr")
+        .unwrap_or(false);
+    checks.push(json!({
+        "id": "bbr",
+        "name": "BBR Congestion Control",
+        "status": if bbr { "ok" } else { "warn" },
+        "detail": "/proc/sys/net/ipv4/tcp_congestion_control"
+    }));
+
+    // qdisc
+    let qdisc = std::fs::read_to_string("/proc/sys/net/core/default_qdisc")
+        .ok()
+        .map(|s| s.trim() == "fq" || s.trim() == "fq_codel")
+        .unwrap_or(false);
+    checks.push(json!({
+        "id": "qdisc",
+        "name": "Default Qdisc",
+        "status": if qdisc { "ok" } else { "warn" },
+        "detail": "/proc/sys/net/core/default_qdisc"
+    }));
+
+    // nftables active
+    let nft_active = std::process::Command::new("nft")
+        .args(["list", "table", "ip", "zguard_nat"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    checks.push(json!({
+        "id": "nft_active",
+        "name": "nftables zguard_nat",
+        "status": if nft_active { "ok" } else { "warn" },
+        "detail": "Table ip zguard_nat"
+    }));
+
+    // Sessions count
+    let stats = st.wg.get_stats().await;
+    let sessions_count = stats.len();
+    checks.push(json!({
+        "id": "sessions_count",
+        "name": "Active Sessions",
+        "status": "info",
+        "detail": format!("{}", sessions_count)
+    }));
+
+    Json(json!({ "checks": checks })).into_response()
 }
 
 fn plain(s: String) -> Response {
@@ -763,4 +1397,622 @@ fn get_host_metrics() -> (u64, u64, u64) {
         }
     }
     (up, tot.saturating_sub(avail) / 1024, tot / 1024)
+}
+
+async fn ai_config_get_handler(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_authed(&headers, &st.store) {
+        return unauth();
+    }
+    let cfg = st.store.snapshot();
+    let ai_cfg = &cfg.ai_config;
+
+    let providers: Vec<serde_json::Value> = AiProvider::all()
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.as_str(),
+                "name": p.display_name(),
+                "default_base_url": p.default_base_url(),
+                "default_model": p.default_model(),
+                "preset_models": p.preset_models(),
+            })
+        })
+        .collect();
+
+    let default_prompts = AiPrompts::default();
+    let api_key_masked = if ai_cfg.api_key.is_empty() {
+        String::new()
+    } else {
+        format!("{}****", &ai_cfg.api_key[..4.min(ai_cfg.api_key.len())])
+    };
+
+    Json(json!({
+        "enabled": ai_cfg.enabled,
+        "provider": ai_cfg.provider.as_str(),
+        "api_key": "",
+        "has_api_key": !ai_cfg.api_key.is_empty(),
+        "api_key_masked": api_key_masked,
+        "base_url": ai_cfg.base_url,
+        "model": ai_cfg.model,
+        "temperature": ai_cfg.temperature,
+        "auto_resolve_tails": ai_cfg.auto_resolve_tails,
+        "sync_with_panel": ai_cfg.sync_with_panel,
+        "prompts": {
+            "tail_resolver": ai_cfg.prompts.tail_resolver,
+            "dpi_trainer": ai_cfg.prompts.dpi_trainer,
+            "routing_assistant": ai_cfg.prompts.routing_assistant,
+            "network_doctor": ai_cfg.prompts.network_doctor,
+        },
+        "providers": providers,
+        "default_prompts": {
+            "tail_resolver": default_prompts.tail_resolver,
+            "dpi_trainer": default_prompts.dpi_trainer,
+            "routing_assistant": default_prompts.routing_assistant,
+            "network_doctor": default_prompts.network_doctor,
+        },
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AiConfigPostReq {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: Option<bool>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    auto_resolve_tails: Option<bool>,
+    #[serde(default)]
+    sync_with_panel: Option<bool>,
+    #[serde(default)]
+    prompts: Option<AiPromptsPostReq>,
+}
+
+#[derive(Deserialize)]
+struct AiPromptsPostReq {
+    #[serde(default)]
+    tail_resolver: Option<String>,
+    #[serde(default)]
+    dpi_trainer: Option<String>,
+    #[serde(default)]
+    routing_assistant: Option<String>,
+    #[serde(default)]
+    network_doctor: Option<String>,
+}
+
+async fn ai_config_post_handler(
+    State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<AiConfigPostReq>,
+) -> Response {
+    if !is_authed(&headers, &st.store) {
+        return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+
+    let res = st.store.write(|cfg| {
+        if let Some(enabled) = req.enabled {
+            cfg.ai_config.enabled = enabled;
+        }
+        if let Some(provider_str) = req.provider {
+            if let Some(p) = AiProvider::all()
+                .iter()
+                .find(|p| p.as_str() == provider_str)
+            {
+                cfg.ai_config.provider = *p;
+            } else {
+                return Err(anyhow::anyhow!("unknown provider"));
+            }
+        }
+        if let Some(api_key) = req.api_key {
+            let clear = req.clear_api_key.unwrap_or(false);
+            if !api_key.trim().is_empty() || clear {
+                cfg.ai_config.api_key = api_key.trim().to_string();
+            }
+        }
+        if let Some(base_url) = req.base_url {
+            cfg.ai_config.base_url = base_url;
+        }
+        if let Some(model) = req.model {
+            cfg.ai_config.model = model;
+        }
+        if let Some(temperature) = req.temperature {
+            cfg.ai_config.temperature = temperature.clamp(0.0, 1.5);
+        }
+        if let Some(auto_resolve_tails) = req.auto_resolve_tails {
+            cfg.ai_config.auto_resolve_tails = auto_resolve_tails;
+        }
+        if let Some(sync_with_panel) = req.sync_with_panel {
+            cfg.ai_config.sync_with_panel = sync_with_panel;
+        }
+        if let Some(prompts) = req.prompts {
+            if let Some(tail_resolver) = prompts.tail_resolver {
+                cfg.ai_config.prompts.tail_resolver = tail_resolver;
+            }
+            if let Some(dpi_trainer) = prompts.dpi_trainer {
+                cfg.ai_config.prompts.dpi_trainer = dpi_trainer;
+            }
+            if let Some(routing_assistant) = prompts.routing_assistant {
+                cfg.ai_config.prompts.routing_assistant = routing_assistant;
+            }
+            if let Some(network_doctor) = prompts.network_doctor {
+                cfg.ai_config.prompts.network_doctor = network_doctor;
+            }
+        }
+        cfg.ai_config.normalize();
+        Ok(())
+    });
+
+    match res {
+        Ok(()) => {
+            let cfg = st.store.snapshot();
+            let ai_cfg = &cfg.ai_config;
+            let api_key_masked = if ai_cfg.api_key.is_empty() {
+                String::new()
+            } else {
+                format!("{}****", &ai_cfg.api_key[..4.min(ai_cfg.api_key.len())])
+            };
+            Json(json!({
+                "ok": true,
+                "enabled": ai_cfg.enabled,
+                "provider": ai_cfg.provider.as_str(),
+                "api_key": "",
+                "has_api_key": !ai_cfg.api_key.is_empty(),
+                "api_key_masked": api_key_masked,
+                "base_url": ai_cfg.base_url,
+                "model": ai_cfg.model,
+                "temperature": ai_cfg.temperature,
+                "auto_resolve_tails": ai_cfg.auto_resolve_tails,
+                "sync_with_panel": ai_cfg.sync_with_panel,
+            }))
+            .into_response()
+        }
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AiTestReq {
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    temperature: Option<f32>,
+}
+
+async fn ai_test_handler(
+    State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<AiTestReq>,
+) -> Response {
+    if !is_authed(&headers, &st.store) {
+        return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+
+    let cfg = st.store.snapshot();
+    let mut test_cfg = cfg.ai_config.clone();
+
+    if let Some(provider_str) = req.provider {
+        if let Some(p) = AiProvider::all()
+            .iter()
+            .find(|p| p.as_str() == provider_str)
+        {
+            test_cfg.provider = *p;
+        } else {
+            return json_err(StatusCode::BAD_REQUEST, "unknown provider");
+        }
+    }
+    if let Some(api_key) = req.api_key {
+        if !api_key.trim().is_empty() {
+            test_cfg.api_key = api_key.trim().to_string();
+        }
+    }
+    if let Some(base_url) = req.base_url {
+        test_cfg.base_url = base_url;
+    }
+    if let Some(model) = req.model {
+        test_cfg.model = model;
+    }
+    if let Some(temperature) = req.temperature {
+        test_cfg.temperature = temperature.clamp(0.0, 1.5);
+    }
+    test_cfg.normalize();
+
+    match test_ai_connection(&test_cfg).await {
+        Ok(resp) => Json(json!({ "ok": true, "response": resp })).into_response(),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AiModelsReq {
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn ai_models_handler(
+    State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<AiModelsReq>,
+) -> Response {
+    if !is_authed(&headers, &st.store) {
+        return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+
+    let cfg = st.store.snapshot();
+    let mut models_cfg = cfg.ai_config.clone();
+
+    if let Some(provider_str) = req.provider {
+        if let Some(p) = AiProvider::all()
+            .iter()
+            .find(|p| p.as_str() == provider_str)
+        {
+            models_cfg.provider = *p;
+        } else {
+            return json_err(StatusCode::BAD_REQUEST, "unknown provider");
+        }
+    }
+    if let Some(api_key) = req.api_key {
+        if !api_key.trim().is_empty() {
+            models_cfg.api_key = api_key.trim().to_string();
+        }
+    }
+    if let Some(base_url) = req.base_url {
+        models_cfg.base_url = base_url;
+    }
+    if let Some(model) = req.model {
+        models_cfg.model = model;
+    }
+    models_cfg.normalize();
+
+    if models_cfg.api_key.trim().is_empty() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "API key is required to list models",
+        );
+    }
+
+    match list_ai_models(&models_cfg).await {
+        Ok(models) => Json(json!({ "models": models })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AiResolveReq {
+    query: String,
+    #[serde(default)]
+    apply: bool,
+}
+
+async fn ai_resolve_handler(
+    State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<AiResolveReq>,
+) -> Response {
+    if !is_authed(&headers, &st.store) {
+        return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+
+    let cfg = st.store.snapshot();
+    if !cfg.ai_config.enabled || cfg.ai_config.api_key.trim().is_empty() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "AI agent is not configured or API key is missing",
+        );
+    }
+
+    match resolve_tail(
+        &cfg.ai_config,
+        &req.query,
+        &cfg.lists.vpn,
+        &cfg.lists.direct,
+    )
+    .await
+    {
+        Ok(res) => {
+            let mut response = json!({
+                "service": res.service,
+                "verdict": res.verdict,
+                "safe_dependencies": res.safe_dependencies,
+                "blocked_root_cdns": res.blocked_root_cdns,
+                "reason": res.reason,
+            });
+
+            if req.apply && (res.verdict == "vpn" || res.verdict == "dpi") {
+                let vpn_add = if res.verdict == "vpn" {
+                    res.safe_dependencies.clone()
+                } else {
+                    vec![]
+                };
+                let direct_add = if res.verdict == "dpi" {
+                    res.safe_dependencies.clone()
+                } else {
+                    vec![]
+                };
+
+                let write_res = st.store.write(|c| {
+                    for d in &vpn_add {
+                        if !c.lists.vpn.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                            c.lists.vpn.push(d.clone());
+                        }
+                    }
+                    for d in &direct_add {
+                        if !c.lists.direct.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                            c.lists.direct.push(d.clone());
+                        }
+                    }
+                    c.lists.vpn = clean_lines(&c.lists.vpn);
+                    c.lists.direct = clean_lines(&c.lists.direct);
+                    Ok((vpn_add.clone(), direct_add.clone()))
+                });
+
+                match write_res {
+                    Ok((vpn_add, direct_add)) => {
+                        response["applied"] =
+                            json!({ "vpn_add": vpn_add, "direct_add": direct_add });
+                    }
+                    Err(e) => {
+                        response["apply_error"] = json!(e.to_string());
+                    }
+                }
+            }
+
+            Json(response).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AiRouteReq {
+    query: String,
+    #[serde(default)]
+    apply: bool,
+}
+
+async fn ai_route_handler(
+    State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<AiRouteReq>,
+) -> Response {
+    if !is_authed(&headers, &st.store) {
+        return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+
+    let cfg = st.store.snapshot();
+    if !cfg.ai_config.enabled || cfg.ai_config.api_key.trim().is_empty() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "AI agent is not configured or API key is missing",
+        );
+    }
+
+    let running_processes: Vec<String> = cfg
+        .clients
+        .iter()
+        .flat_map(|c| {
+            if c.enabled {
+                vec![c.name.clone()]
+            } else {
+                vec![]
+            }
+        })
+        .collect();
+
+    match suggest_routing(
+        &cfg.ai_config,
+        &req.query,
+        &running_processes,
+        &cfg.lists.vpn,
+        &cfg.lists.direct,
+        &cfg.lists.apps,
+    )
+    .await
+    {
+        Ok(res) => {
+            let mut response = json!({
+                "explanation": res.explanation,
+                "vpn_add": res.vpn_add,
+                "direct_add": res.direct_add,
+                "smart_add": res.smart_add,
+                "apps_add": res.apps_add,
+                "apps_remove": res.apps_remove,
+            });
+
+            if req.apply {
+                let write_res = st.store.write(|c| {
+                    for d in &res.vpn_add {
+                        if !c.lists.vpn.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                            c.lists.vpn.push(d.clone());
+                        }
+                    }
+                    for d in &res.direct_add {
+                        if !c.lists.direct.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                            c.lists.direct.push(d.clone());
+                        }
+                    }
+                    for d in &res.smart_add {
+                        if !c.lists.smart.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                            c.lists.smart.push(d.clone());
+                        }
+                    }
+                    for a in &res.apps_add {
+                        if !c.lists.apps.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                            c.lists.apps.push(a.clone());
+                        }
+                    }
+                    for a in &res.apps_remove {
+                        c.lists.apps.retain(|x| !x.eq_ignore_ascii_case(a));
+                    }
+                    c.lists.vpn = clean_lines(&c.lists.vpn);
+                    c.lists.direct = clean_lines(&c.lists.direct);
+                    c.lists.smart = clean_lines(&c.lists.smart);
+                    c.lists.apps = clean_lines_preserve_case(&c.lists.apps);
+                    Ok(())
+                });
+
+                match write_res {
+                    Ok(()) => {
+                        response["applied"] = json!(true);
+                    }
+                    Err(e) => {
+                        response["apply_error"] = json!(e.to_string());
+                    }
+                }
+            }
+
+            Json(response).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AiDiagnoseReq {}
+
+async fn ai_diagnose_handler(
+    State(st): State<AppState>,
+    Extension(rate_limiter): Extension<ApiRateLimiter>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(_req): Json<AiDiagnoseReq>,
+) -> Response {
+    if !is_authed(&headers, &st.store) {
+        return unauth();
+    }
+    if !same_host_check(&headers) {
+        return json_err(StatusCode::FORBIDDEN, "Origin/Referer mismatch");
+    }
+    if !rate_limiter.check(peer.ip()) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+
+    let cfg = st.store.snapshot();
+    if !cfg.ai_config.enabled || cfg.ai_config.api_key.trim().is_empty() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "AI agent is not configured or API key is missing",
+        );
+    }
+
+    let stats = st.wg.get_stats().await;
+    let (_up_sec, _mem_used, _mem_tot) = get_host_metrics();
+    let (_udp_primary_bound, _udp_alt_bound, _icmp_bound) = st.wg.bound_status();
+
+    let adapters = vec![AdapterInfo {
+        name: cfg.server.wan_iface.clone(),
+        ip: cfg.server.public_ip.clone(),
+        gateway: None,
+        mtu: cfg.server.mtu,
+        dns_servers: cfg.server.dns_upstreams.clone(),
+    }];
+
+    let log_lines = st.logs.snapshot();
+    let log_tail = log_lines
+        .into_iter()
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let redacted_log_tail = DpiTelemetryLog::redact_secrets(&log_tail);
+
+    let ping_success = stats.values().any(|s| s.online);
+    let ping_rtt = stats
+        .values()
+        .filter(|s| s.online)
+        .map(|s| s.handshake)
+        .max()
+        .map(|h| {
+            let diff = unix_now().saturating_sub(h);
+            diff as u64
+        });
+
+    let snapshot = NetworkDiagSnapshot {
+        adapters,
+        conflicting_tuns: vec![],
+        dns_bind: DnsBindInfo {
+            port: 53,
+            success: true,
+            error: None,
+        },
+        ping_10_66_66_1: PingInfo {
+            rtt_ms: ping_rtt,
+            success: ping_success,
+        },
+        transport: cfg.server.transport.clone(),
+        alt_port: cfg.server.alt_port,
+        log_tail: redacted_log_tail,
+    };
+
+    match diagnose_network(&cfg.ai_config, &snapshot).await {
+        Ok(diag) => Json(json!({
+            "severity": diag.severity,
+            "summary": diag.summary,
+            "root_cause": diag.root_cause,
+            "actions": diag.actions,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
 }

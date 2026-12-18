@@ -1,46 +1,57 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gotatun::packet::{Packet, PacketBufPool};
 use gotatun::udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use zguard_core::LogBuffer;
-use zguard_proto::{
-    decap_server, encap_server, IcmpMessage, WgObfs, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST,
-};
+use zguard_proto::udp2icmp::decap_server_slice;
+use zguard_proto::{encode_server_icmp_into, IcmpMessage, WgObfs, ICMP_ECHO_REQUEST};
 
 use crate::store::ServerTransportMode;
 
 const MAX_UDP_DATAGRAM: usize = 65_535;
-const ICMP_CHANNEL_CAP: usize = 2048;
+const ICMP_CHANNEL_CAP: usize = 4096;
 const SESSION_TTL: Duration = Duration::from_secs(300);
+const MAX_SESSIONS: usize = 16_384;
+const MAX_SESSIONS_PER_IP: usize = 64;
+const SOCKET_RECV_BUFFER: usize = 4 * 1024 * 1024;
+const SOCKET_SEND_BUFFER: usize = 4 * 1024 * 1024;
+const MIN_SOCKET_RECV_BUFFER: usize = 1024 * 1024;
+const MIN_SOCKET_SEND_BUFFER: usize = 512 * 1024;
 
 fn configure_socket_buffers(sock: &Socket) {
-    for size in [
-        16 * 1024 * 1024,
-        8 * 1024 * 1024,
-        4 * 1024 * 1024,
-        2 * 1024 * 1024,
-    ] {
+    let mut recv_set = false;
+    for size in [SOCKET_RECV_BUFFER, MIN_SOCKET_RECV_BUFFER] {
         if sock.set_recv_buffer_size(size).is_ok() {
+            recv_set = true;
             break;
         }
     }
-    for size in [
-        16 * 1024 * 1024,
-        8 * 1024 * 1024,
-        4 * 1024 * 1024,
-        2 * 1024 * 1024,
-    ] {
+    if !recv_set {
+        let _ = sock.set_recv_buffer_size(MIN_SOCKET_RECV_BUFFER);
+    }
+
+    let mut send_set = false;
+    for size in [SOCKET_SEND_BUFFER, MIN_SOCKET_SEND_BUFFER] {
         if sock.set_send_buffer_size(size).is_ok() {
+            send_set = true;
             break;
         }
+    }
+    if !send_set {
+        let _ = sock.set_send_buffer_size(MIN_SOCKET_SEND_BUFFER);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = sock.set_tos(0x10);
     }
 }
 const PING_REPLY_MIN_INTERVAL: Duration = Duration::from_millis(200);
@@ -53,6 +64,7 @@ const PING_REPLY_PEERS_MAX: usize = 4096;
 struct IcmpEchoSysctlGuard {
     path: &'static str,
     original: String,
+    active: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -63,10 +75,12 @@ impl IcmpEchoSysctlGuard {
     /// without `/proc/sys` access, non-root, ...).
     fn activate() -> Option<Self> {
         let original = std::fs::read_to_string(Self::SYSCTL_PATH).ok()?;
+        let original_trimmed = original.trim().to_string();
         std::fs::write(Self::SYSCTL_PATH, "1\n").ok()?;
         Some(Self {
             path: Self::SYSCTL_PATH,
-            original,
+            original: original_trimmed,
+            active: true,
         })
     }
 }
@@ -74,7 +88,9 @@ impl IcmpEchoSysctlGuard {
 #[cfg(target_os = "linux")]
 impl Drop for IcmpEchoSysctlGuard {
     fn drop(&mut self) {
-        let _ = std::fs::write(self.path, self.original.as_bytes());
+        if self.active {
+            let _ = std::fs::write(self.path, format!("{}\n", self.original).as_bytes());
+        }
     }
 }
 
@@ -94,15 +110,33 @@ fn looks_like_wireguard(payload: &[u8]) -> bool {
     payload.len() >= 32 && matches!(payload.first(), Some(1..=4))
 }
 
+fn is_wireguard_data(payload: &[u8]) -> bool {
+    payload.len() >= 32 && payload[..4] == [4, 0, 0, 0]
+}
+
+fn decode_payload(obfs: &WgObfs, raw: &[u8], out: &mut Vec<u8>) -> Option<(bool, usize)> {
+    if let Some(len) = obfs.open_into(raw, out) {
+        return Some((true, len));
+    }
+    looks_like_wireguard(raw).then_some((false, raw.len()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct IcmpKey {
     ip: Ipv4Addr,
     observed_id: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SockKind {
+    PrimaryUdp,
+    AltUdp,
+    Icmp,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ClientTarget {
-    Udp(SocketAddr),
+    Udp(SocketAddr, SockKind),
     Icmp { ip: Ipv4Addr, observed_id: u16 },
 }
 
@@ -110,6 +144,7 @@ enum ClientTarget {
 struct SessionEntry {
     target: ClientTarget,
     last_seen: Instant,
+    client_sent_masked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +158,8 @@ struct SessionTable {
     icmp_to_vport: HashMap<IcmpKey, u16>,
     udp_to_vport: HashMap<SocketAddr, u16>,
     vport_to_entry: HashMap<u16, SessionEntry>,
+    udp_ip_counts: HashMap<IpAddr, usize>,
+    icmp_ip_counts: HashMap<Ipv4Addr, usize>,
     last_purge: Instant,
 }
 
@@ -133,6 +170,8 @@ impl SessionTable {
             icmp_to_vport: HashMap::new(),
             udp_to_vport: HashMap::new(),
             vport_to_entry: HashMap::new(),
+            udp_ip_counts: HashMap::new(),
+            icmp_ip_counts: HashMap::new(),
             last_purge: Instant::now(),
         }
     }
@@ -166,32 +205,69 @@ impl SessionTable {
         for vp in expired {
             if let Some(entry) = self.vport_to_entry.remove(&vp) {
                 match entry.target {
-                    ClientTarget::Udp(addr) => {
+                    ClientTarget::Udp(addr, _kind) => {
                         self.udp_to_vport.remove(&addr);
+                        if let Some(cnt) = self.udp_ip_counts.get_mut(&addr.ip()) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                self.udp_ip_counts.remove(&addr.ip());
+                            }
+                        }
                     }
                     ClientTarget::Icmp { ip, observed_id } => {
                         self.icmp_to_vport.remove(&IcmpKey { ip, observed_id });
+                        if let Some(cnt) = self.icmp_ip_counts.get_mut(&ip) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                self.icmp_ip_counts.remove(&ip);
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    fn map_udp(&mut self, real: SocketAddr) -> SocketAddr {
+    fn map_udp(&mut self, real: SocketAddr, kind: SockKind) -> SocketAddr {
         let now = Instant::now();
         self.purge_if_needed(now);
-        let vp = if let Some(&vp) = self.udp_to_vport.get(&real) {
-            vp
-        } else {
-            let vp = self.alloc_vport();
-            self.udp_to_vport.insert(real, vp);
-            vp
-        };
+
+        if self.vport_to_entry.len() >= MAX_SESSIONS {
+            self.evict_oldest();
+        }
+
+        let ip = real.ip();
+        if self.udp_to_vport.contains_key(&real) {
+            let vp = self.udp_to_vport[&real];
+            let client_sent_masked = self
+                .vport_to_entry
+                .get(&vp)
+                .map(|entry| entry.client_sent_masked)
+                .unwrap_or(false);
+            self.vport_to_entry.insert(
+                vp,
+                SessionEntry {
+                    target: ClientTarget::Udp(real, kind),
+                    last_seen: now,
+                    client_sent_masked,
+                },
+            );
+            return SocketAddr::new(real.ip(), vp);
+        }
+
+        if self.udp_ip_counts.get(&ip).copied().unwrap_or(0) >= MAX_SESSIONS_PER_IP {
+            return SocketAddr::new(ip, 0);
+        }
+
+        let vp = self.alloc_vport();
+        self.udp_to_vport.insert(real, vp);
+        *self.udp_ip_counts.entry(ip).or_insert(0) += 1;
         self.vport_to_entry.insert(
             vp,
             SessionEntry {
-                target: ClientTarget::Udp(real),
+                target: ClientTarget::Udp(real, kind),
                 last_seen: now,
+                client_sent_masked: false,
             },
         );
         SocketAddr::new(real.ip(), vp)
@@ -200,35 +276,111 @@ impl SessionTable {
     fn map_icmp(&mut self, ip: Ipv4Addr, observed_id: u16) -> SocketAddr {
         let now = Instant::now();
         self.purge_if_needed(now);
+
+        if self.vport_to_entry.len() >= MAX_SESSIONS {
+            self.evict_oldest();
+        }
+
         let key = IcmpKey { ip, observed_id };
-        let vp = if let Some(&vp) = self.icmp_to_vport.get(&key) {
-            vp
-        } else {
-            let vp = self.alloc_vport();
-            self.icmp_to_vport.insert(key, vp);
-            vp
-        };
+        if self.icmp_to_vport.contains_key(&key) {
+            let vp = self.icmp_to_vport[&key];
+            let client_sent_masked = self
+                .vport_to_entry
+                .get(&vp)
+                .map(|entry| entry.client_sent_masked)
+                .unwrap_or(false);
+            self.vport_to_entry.insert(
+                vp,
+                SessionEntry {
+                    target: ClientTarget::Icmp { ip, observed_id },
+                    last_seen: now,
+                    client_sent_masked,
+                },
+            );
+            return SocketAddr::new(IpAddr::V4(ip), vp);
+        }
+
+        if self.icmp_ip_counts.get(&ip).copied().unwrap_or(0) >= MAX_SESSIONS_PER_IP {
+            return SocketAddr::new(IpAddr::V4(ip), 0);
+        }
+
+        let vp = self.alloc_vport();
+        self.icmp_to_vport.insert(key, vp);
+        *self.icmp_ip_counts.entry(ip).or_insert(0) += 1;
         self.vport_to_entry.insert(
             vp,
             SessionEntry {
                 target: ClientTarget::Icmp { ip, observed_id },
                 last_seen: now,
+                client_sent_masked: false,
             },
         );
         SocketAddr::new(IpAddr::V4(ip), vp)
     }
 
-    fn resolve_target(&mut self, virtual_addr: SocketAddr) -> Option<ClientTarget> {
+    fn evict_oldest(&mut self) {
+        if let Some((&oldest_vp, _)) = self.vport_to_entry.iter().min_by_key(|(_, e)| e.last_seen) {
+            if let Some(entry) = self.vport_to_entry.remove(&oldest_vp) {
+                match entry.target {
+                    ClientTarget::Udp(addr, _kind) => {
+                        self.udp_to_vport.remove(&addr);
+                        if let Some(cnt) = self.udp_ip_counts.get_mut(&addr.ip()) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                self.udp_ip_counts.remove(&addr.ip());
+                            }
+                        }
+                    }
+                    ClientTarget::Icmp { ip, observed_id } => {
+                        self.icmp_to_vport.remove(&IcmpKey { ip, observed_id });
+                        if let Some(cnt) = self.icmp_ip_counts.get_mut(&ip) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                self.icmp_ip_counts.remove(&ip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_target(&mut self, virtual_addr: SocketAddr) -> Option<(ClientTarget, SockKind)> {
         let entry = self.vport_to_entry.get_mut(&virtual_addr.port())?;
         entry.last_seen = Instant::now();
-        Some(entry.target)
+        let kind = match entry.target {
+            ClientTarget::Udp(_, kind) => kind,
+            ClientTarget::Icmp { .. } => SockKind::Icmp,
+        };
+        Some((entry.target, kind))
+    }
+
+    fn set_client_sent_masked(&mut self, virtual_addr: SocketAddr, masked: bool) {
+        if let Some(entry) = self.vport_to_entry.get_mut(&virtual_addr.port()) {
+            entry.client_sent_masked = masked;
+        }
+    }
+
+    fn client_sent_masked(&self, virtual_addr: SocketAddr) -> bool {
+        self.vport_to_entry
+            .get(&virtual_addr.port())
+            .map(|e| e.client_sent_masked)
+            .unwrap_or(false)
     }
 
     fn describe_virtual(&self, virtual_addr: SocketAddr) -> Option<EndpointView> {
         let entry = self.vport_to_entry.get(&virtual_addr.port())?;
         Some(match entry.target {
-            ClientTarget::Udp(real) => EndpointView {
-                real_endpoint: real.to_string(),
+            ClientTarget::Udp(real, kind) => EndpointView {
+                real_endpoint: format!(
+                    "{} ({})",
+                    real,
+                    match kind {
+                        SockKind::PrimaryUdp => "udp-primary",
+                        SockKind::AltUdp => "udp-alt",
+                        SockKind::Icmp => "icmp",
+                    }
+                ),
                 transport: "udp_wgobfs",
             },
             ClientTarget::Icmp { ip, observed_id } => EndpointView {
@@ -246,6 +398,9 @@ pub struct TransportControl {
     wg_port: u16,
     icmp_rx_pkts: Arc<AtomicUsize>,
     udp_rx_pkts: Arc<AtomicUsize>,
+    udp_primary_bound: Arc<AtomicBool>,
+    udp_alt_bound: Arc<AtomicBool>,
+    icmp_bound: Arc<AtomicBool>,
 }
 
 impl TransportControl {
@@ -257,11 +412,33 @@ impl TransportControl {
         decode_mode(self.mode.load(Ordering::Relaxed))
     }
 
+    pub fn bound_status(&self) -> (bool, bool, bool) {
+        (
+            self.udp_primary_bound.load(Ordering::Relaxed),
+            self.udp_alt_bound.load(Ordering::Relaxed),
+            self.icmp_bound.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn describe_endpoint(&self, virtual_addr: SocketAddr) -> Option<EndpointView> {
         self.table
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .describe_virtual(virtual_addr)
+    }
+
+    pub fn set_client_sent_masked(&self, virtual_addr: SocketAddr, masked: bool) {
+        self.table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_client_sent_masked(virtual_addr, masked)
+    }
+
+    pub fn client_sent_masked(&self, virtual_addr: SocketAddr) -> bool {
+        self.table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .client_sent_masked(virtual_addr)
     }
 }
 
@@ -285,6 +462,7 @@ pub struct ServerObfsFactory {
     obfs: Arc<WgObfs>,
     control: TransportControl,
     logs: Arc<LogBuffer>,
+    alt_port: u16,
 }
 
 impl ServerObfsFactory {
@@ -292,6 +470,7 @@ impl ServerObfsFactory {
         mode: ServerTransportMode,
         secret: &str,
         wg_port: u16,
+        alt_port: u16,
         logs: Arc<LogBuffer>,
     ) -> anyhow::Result<(Self, TransportControl)> {
         let obfs = Arc::new(WgObfs::new(secret)?);
@@ -301,12 +480,16 @@ impl ServerObfsFactory {
             wg_port,
             icmp_rx_pkts: Arc::new(AtomicUsize::new(0)),
             udp_rx_pkts: Arc::new(AtomicUsize::new(0)),
+            udp_primary_bound: Arc::new(AtomicBool::new(false)),
+            udp_alt_bound: Arc::new(AtomicBool::new(false)),
+            icmp_bound: Arc::new(AtomicBool::new(false)),
         };
         Ok((
             Self {
                 obfs,
                 control: control.clone(),
                 logs,
+                alt_port,
             },
             control,
         ))
@@ -321,16 +504,40 @@ impl UdpTransportFactory for ServerObfsFactory {
         &mut self,
         _params: &UdpTransportFactoryParams,
     ) -> io::Result<(Self::Send, Self::Recv)> {
-        let udp_socket = Arc::new(bind_udp_socket(self.control.wg_port).await?);
+        let udp_primary = Arc::new(bind_udp_socket(self.control.wg_port).await?);
+        self.control
+            .udp_primary_bound
+            .store(true, Ordering::Relaxed);
+        let udp_alt = if self.alt_port > 0 && self.alt_port != self.control.wg_port {
+            match bind_udp_socket(self.alt_port).await {
+                Ok(sock) => {
+                    self.control.udp_alt_bound.store(true, Ordering::Relaxed);
+                    Some(Arc::new(sock))
+                }
+                Err(err) => {
+                    self.control.udp_alt_bound.store(false, Ordering::Relaxed);
+                    self.logs.log(format!(
+                        "[TRANSPORT] alt UDP :{} недоступен ({err}), остаёмся на :{}",
+                        self.alt_port, self.control.wg_port
+                    ));
+                    None
+                }
+            }
+        } else {
+            self.control.udp_alt_bound.store(false, Ordering::Relaxed);
+            None
+        };
 
         let (icmp_socket, icmp_rx) = match open_raw_icmp_socket() {
             Ok(sock) => {
                 let sock = Arc::new(sock);
                 let (tx, rx) = mpsc::channel(ICMP_CHANNEL_CAP);
                 spawn_icmp_reader(sock.clone(), tx);
+                self.control.icmp_bound.store(true, Ordering::Relaxed);
                 (Some(sock), Some(rx))
             }
             Err(err) => {
+                self.control.icmp_bound.store(false, Ordering::Relaxed);
                 self.logs.log(format!(
                     "[TRANSPORT] raw ICMP недоступен ({err}), работает только UDP"
                 ));
@@ -351,27 +558,37 @@ impl UdpTransportFactory for ServerObfsFactory {
             None
         };
 
-        self.logs.log(format!(
-            "[TRANSPORT] Rust hybrid listener готов: UDP :{} + ICMP RAW (режим={})",
-            self.control.wg_port,
-            self.control.mode().as_str()
-        ));
+        if udp_alt.is_some() {
+            self.logs.log(format!(
+                "[TRANSPORT] Rust hybrid listener готов: UDP primary :{} + UDP alt :{} + ICMP RAW (режим={})",
+                self.control.wg_port, self.alt_port, self.control.mode().as_str()
+            ));
+        } else {
+            self.logs.log(format!(
+                "[TRANSPORT] Rust hybrid listener готов: UDP :{} + ICMP RAW (режим={})",
+                self.control.wg_port,
+                self.control.mode().as_str()
+            ));
+        }
 
         Ok((
             ServerObfsSend {
-                udp: udp_socket.clone(),
+                udp_primary: udp_primary.clone(),
+                udp_alt: udp_alt.clone(),
                 icmp: icmp_socket.clone(),
                 obfs: self.obfs.clone(),
                 control: self.control.clone(),
+                icmp_buf: Arc::new(Mutex::new(Vec::new())),
                 _icmp_guard: icmp_guard.clone(),
             },
             ServerObfsRecv {
-                udp: udp_socket,
+                udp_primary,
+                udp_alt,
                 icmp: icmp_socket,
                 icmp_rx,
                 obfs: self.obfs.clone(),
                 control: self.control.clone(),
-                udp_buf: vec![0u8; MAX_UDP_DATAGRAM],
+                icmp_scratch: Vec::new(),
                 ping_replies: HashMap::new(),
                 _icmp_guard: icmp_guard,
             },
@@ -381,10 +598,12 @@ impl UdpTransportFactory for ServerObfsFactory {
 
 #[derive(Clone)]
 pub struct ServerObfsSend {
-    udp: Arc<UdpSocket>,
+    udp_primary: Arc<UdpSocket>,
+    udp_alt: Option<Arc<UdpSocket>>,
     icmp: Option<Arc<Socket>>,
     obfs: Arc<WgObfs>,
     control: TransportControl,
+    icmp_buf: Arc<Mutex<Vec<u8>>>,
     _icmp_guard: Option<Arc<IcmpEchoSysctlGuard>>,
 }
 
@@ -392,42 +611,39 @@ impl UdpSend for ServerObfsSend {
     type SendManyBuf = ();
 
     async fn send_to(&self, packet: Packet, destination: SocketAddr) -> io::Result<()> {
-        let target = {
+        let Some((target, sock_kind)) = ({
             let mut table = self.control.table.lock().unwrap_or_else(|e| e.into_inner());
             table.resolve_target(destination)
-        };
-        let Some(target) = target else {
+        }) else {
             // Fallback если пир обратился напрямую к UDP-порту без virtual mapping
-            let wire = self
-                .obfs
-                .encode(packet.as_ref())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            let _ = self.udp.send_to(wire.as_ref(), destination).await?;
+            let mut out_buf = Vec::new();
+            let _len = self.obfs.encode_into(packet.as_ref(), false, &mut out_buf);
+            let _ = self.udp_primary.send_to(&out_buf, destination).await?;
             return Ok(());
         };
 
-        let wire = self
+        let mask_data = self.control.client_sent_masked(destination);
+        let mut out_buf = Vec::new();
+        let _len = self
             .obfs
-            .encode(packet.as_ref())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            .encode_into(packet.as_ref(), mask_data, &mut out_buf);
 
         match target {
-            ClientTarget::Udp(real_addr) => {
-                self.udp.send_to(wire.as_ref(), real_addr).await?;
+            ClientTarget::Udp(real_addr, _kind) => {
+                let socket = match sock_kind {
+                    SockKind::AltUdp => self.udp_alt.as_ref().unwrap_or(&self.udp_primary),
+                    _ => &self.udp_primary,
+                };
+                socket.send_to(&out_buf, real_addr).await?;
             }
             ClientTarget::Icmp { ip, observed_id } => {
                 let Some(icmp) = &self.icmp else {
                     return Ok(());
                 };
-                let msg = encap_server(
-                    self.control.wg_port,
-                    self.control.wg_port,
-                    observed_id,
-                    wire.as_ref(),
-                );
-                let bytes = msg.to_bytes();
-                let dst = socket2::SockAddr::from(SocketAddr::new(IpAddr::V4(ip), 0));
-                icmp.send_to(&bytes, &dst)?;
+                let mut icmp_buf = self.icmp_buf.lock().unwrap_or_else(|e| e.into_inner());
+                encode_server_icmp_into(&mut icmp_buf, self.control.wg_port, observed_id, &out_buf);
+                let dst = SockAddr::from(SocketAddr::new(IpAddr::V4(ip), 0));
+                icmp.send_to(&icmp_buf, &dst)?;
             }
         }
         Ok(())
@@ -435,12 +651,13 @@ impl UdpSend for ServerObfsSend {
 }
 
 pub struct ServerObfsRecv {
-    udp: Arc<UdpSocket>,
+    udp_primary: Arc<UdpSocket>,
+    udp_alt: Option<Arc<UdpSocket>>,
     icmp: Option<Arc<Socket>>,
     icmp_rx: Option<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     obfs: Arc<WgObfs>,
     control: TransportControl,
-    udp_buf: Vec<u8>,
+    icmp_scratch: Vec<u8>,
     ping_replies: HashMap<Ipv4Addr, Instant>,
     _icmp_guard: Option<Arc<IcmpEchoSysctlGuard>>,
 }
@@ -449,78 +666,216 @@ impl UdpRecv for ServerObfsRecv {
     type RecvManyBuf = ();
 
     async fn recv_from(&mut self, _pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
-        loop {
-            enum Event {
-                Udp(io::Result<(usize, SocketAddr)>),
-                Icmp(Option<(Vec<u8>, SocketAddr)>),
-            }
+        let mut udp_primary_buf = vec![0u8; MAX_UDP_DATAGRAM];
+        let mut udp_alt_buf = vec![0u8; MAX_UDP_DATAGRAM];
+        let mut out_buf = Vec::new();
 
-            let ev = if let Some(icmp_rx) = &mut self.icmp_rx {
+        loop {
+            let mode = self.control.mode();
+
+            if let Some(icmp_rx) = &mut self.icmp_rx {
                 tokio::select! {
-                    r = self.udp.recv_from(&mut self.udp_buf) => Event::Udp(r),
-                    r = icmp_rx.recv() => Event::Icmp(r),
+                    biased;
+                    r = self.udp_primary.recv_from(&mut udp_primary_buf) => {
+                        let (len, real_src) = r?;
+                        if mode.allows_udp() && len >= 4 {
+                            let raw = &udp_primary_buf[..len];
+                            out_buf.clear();
+                            let Some((decoded, payload_len)) =
+                                decode_payload(&self.obfs, raw, &mut out_buf)
+                            else {
+                                continue;
+                            };
+                            let payload = if decoded {
+                                &out_buf[..payload_len]
+                            } else {
+                                raw
+                            };
+                            self.control.udp_rx_pkts.fetch_add(1, Ordering::Relaxed);
+                            let vaddr = {
+                                let mut table = self.control.table.lock().unwrap_or_else(|e| e.into_inner());
+                                table.map_udp(real_src, SockKind::PrimaryUdp)
+                            };
+                            if is_wireguard_data(payload) {
+                                let masked = !is_wireguard_data(raw);
+                                self.control.set_client_sent_masked(vaddr, masked);
+                            }
+                            return Ok((Packet::copy_from(payload), vaddr));
+                        }
+                    }
+                    r = async {
+                        if let Some(ref udp_alt) = self.udp_alt {
+                            udp_alt.recv_from(&mut udp_alt_buf).await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        if let Ok((len, real_src)) = r {
+                            if mode.allows_udp() && len >= 4 {
+                                let raw = &udp_alt_buf[..len];
+                                out_buf.clear();
+                                let Some((decoded, payload_len)) =
+                                    decode_payload(&self.obfs, raw, &mut out_buf)
+                                else {
+                                    continue;
+                                };
+                                let payload = if decoded {
+                                    &out_buf[..payload_len]
+                                } else {
+                                    raw
+                                };
+                                self.control.udp_rx_pkts.fetch_add(1, Ordering::Relaxed);
+                                let vaddr = {
+                                    let mut table = self.control.table.lock().unwrap_or_else(|e| e.into_inner());
+                                    table.map_udp(real_src, SockKind::AltUdp)
+                                };
+                                if is_wireguard_data(payload) {
+                                    let masked = !is_wireguard_data(raw);
+                                    self.control.set_client_sent_masked(vaddr, masked);
+                                }
+                                return Ok((Packet::copy_from(payload), vaddr));
+                            }
+                        }
+                    }
+                    r = icmp_rx.recv() => {
+                        match r {
+                            Some((bytes, src_addr)) => {
+                                let IpAddr::V4(src_ip) = src_addr.ip() else {
+                                    continue;
+                                };
+                                let Some((icmp_type, code, id, seq, payload)) =
+                                    IcmpMessage::parse_icmp_echo_slice(&bytes)
+                                else {
+                                    continue;
+                                };
+                                if icmp_type != ICMP_ECHO_REQUEST || code != 0 {
+                                    continue;
+                                }
+                                if !mode.allows_icmp() {
+                                    self.reply_to_plain_ping(src_ip, id, seq, payload);
+                                    continue;
+                                }
+
+                                let Some((_src_port, _dst_port, udp_payload)) =
+                                    decap_server_slice(id, seq, payload, true)
+                                else {
+                                    self.reply_to_plain_ping(src_ip, id, seq, payload);
+                                    continue;
+                                };
+                                out_buf.clear();
+                                let Some((decoded, payload_len)) =
+                                    decode_payload(&self.obfs, udp_payload, &mut out_buf)
+                                else {
+                                    self.reply_to_plain_ping(src_ip, id, seq, payload);
+                                    continue;
+                                };
+                                let wire_payload = if decoded {
+                                    &out_buf[..payload_len]
+                                } else {
+                                    udp_payload
+                                };
+                                self.control.icmp_rx_pkts.fetch_add(1, Ordering::Relaxed);
+                                let vaddr = {
+                                    let mut table = self.control.table.lock().unwrap_or_else(|e| e.into_inner());
+                                    table.map_icmp(src_ip, id)
+                                };
+                                if is_wireguard_data(wire_payload) {
+                                    let masked = !is_wireguard_data(udp_payload);
+                                    self.control.set_client_sent_masked(vaddr, masked);
+                                }
+                                return Ok((Packet::copy_from(wire_payload), vaddr));
+                            }
+                            None => self.icmp_rx = None,
+                        }
+                    }
                 }
             } else {
-                Event::Udp(self.udp.recv_from(&mut self.udp_buf).await)
-            };
-
-            let mode = self.control.mode();
-            match ev {
-                Event::Udp(Ok((len, real_src))) => {
-                    if !mode.allows_udp() || len < 4 {
-                        continue;
-                    }
-                    let raw = &self.udp_buf[..len];
-                    let decrypted = self.obfs.open(raw);
-                    let payload = decrypted.as_deref().unwrap_or(raw);
-                    self.control.udp_rx_pkts.fetch_add(1, Ordering::Relaxed);
-                    let vaddr = self
-                        .control
-                        .table
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .map_udp(real_src);
-                    return Ok((Packet::copy_from(payload), vaddr));
-                }
-                Event::Udp(Err(err)) => return Err(err),
-                Event::Icmp(Some((bytes, src_addr))) => {
-                    if !mode.allows_icmp() {
-                        continue;
-                    }
-                    let IpAddr::V4(src_ip) = src_addr.ip() else {
-                        continue;
-                    };
-                    let Some(msg) = IcmpMessage::parse(&bytes) else {
-                        continue;
-                    };
-                    if msg.icmp_type != ICMP_ECHO_REQUEST || msg.code != 0 {
-                        continue;
-                    }
-                    let payload = decap_server(&msg, true).and_then(|udp_view| {
-                        match self.obfs.open(&udp_view.payload) {
-                            Some(dec) => Some(dec),
-                            None if looks_like_wireguard(&udp_view.payload) => {
-                                Some(udp_view.payload)
+                // No ICMP, wait on UDP sockets
+                if let Some(ref udp_alt) = self.udp_alt {
+                    tokio::select! {
+                        biased;
+                        r = self.udp_primary.recv_from(&mut udp_primary_buf) => {
+                            let (len, real_src) = r?;
+                            if mode.allows_udp() && len >= 4 {
+                                let raw = &udp_primary_buf[..len];
+                                out_buf.clear();
+                                let Some((decoded, payload_len)) =
+                                    decode_payload(&self.obfs, raw, &mut out_buf)
+                                else {
+                                    continue;
+                                };
+                                let payload = if decoded {
+                                    &out_buf[..payload_len]
+                                } else {
+                                    raw
+                                };
+                                self.control.udp_rx_pkts.fetch_add(1, Ordering::Relaxed);
+                                let vaddr = {
+                                    let mut table = self.control.table.lock().unwrap_or_else(|e| e.into_inner());
+                                    table.map_udp(real_src, SockKind::PrimaryUdp)
+                                };
+                                if is_wireguard_data(payload) {
+                                    let masked = !is_wireguard_data(raw);
+                                    self.control.set_client_sent_masked(vaddr, masked);
+                                }
+                                return Ok((Packet::copy_from(payload), vaddr));
                             }
-                            None => None,
                         }
-                    });
-                    let Some(payload) = payload else {
-                        // Обычный ping: ядро заглушено guard'ом, отвечаем сами.
-                        self.reply_to_plain_ping(src_ip, &msg);
-                        continue;
-                    };
-                    self.control.icmp_rx_pkts.fetch_add(1, Ordering::Relaxed);
-                    let vaddr = self
-                        .control
-                        .table
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .map_icmp(src_ip, msg.id);
-                    return Ok((Packet::copy_from(payload.as_slice()), vaddr));
-                }
-                Event::Icmp(None) => {
-                    self.icmp_rx = None;
+                        r = udp_alt.recv_from(&mut udp_alt_buf) => {
+                            let (len, real_src) = r?;
+                            if mode.allows_udp() && len >= 4 {
+                                let raw = &udp_alt_buf[..len];
+                                out_buf.clear();
+                                let Some((decoded, payload_len)) =
+                                    decode_payload(&self.obfs, raw, &mut out_buf)
+                                else {
+                                    continue;
+                                };
+                                let payload = if decoded {
+                                    &out_buf[..payload_len]
+                                } else {
+                                    raw
+                                };
+                                self.control.udp_rx_pkts.fetch_add(1, Ordering::Relaxed);
+                                let vaddr = {
+                                    let mut table = self.control.table.lock().unwrap_or_else(|e| e.into_inner());
+                                    table.map_udp(real_src, SockKind::AltUdp)
+                                };
+                                if is_wireguard_data(payload) {
+                                    let masked = !is_wireguard_data(raw);
+                                    self.control.set_client_sent_masked(vaddr, masked);
+                                }
+                                return Ok((Packet::copy_from(payload), vaddr));
+                            }
+                        }
+                    }
+                } else {
+                    let (len, real_src) = self.udp_primary.recv_from(&mut udp_primary_buf).await?;
+                    if mode.allows_udp() && len >= 4 {
+                        let raw = &udp_primary_buf[..len];
+                        out_buf.clear();
+                        let Some((decoded, payload_len)) =
+                            decode_payload(&self.obfs, raw, &mut out_buf)
+                        else {
+                            continue;
+                        };
+                        let payload = if decoded {
+                            &out_buf[..payload_len]
+                        } else {
+                            raw
+                        };
+                        self.control.udp_rx_pkts.fetch_add(1, Ordering::Relaxed);
+                        let vaddr = {
+                            let mut table =
+                                self.control.table.lock().unwrap_or_else(|e| e.into_inner());
+                            table.map_udp(real_src, SockKind::PrimaryUdp)
+                        };
+                        if is_wireguard_data(payload) {
+                            let masked = !is_wireguard_data(raw);
+                            self.control.set_client_sent_masked(vaddr, masked);
+                        }
+                        return Ok((Packet::copy_from(payload), vaddr));
+                    }
                 }
             }
         }
@@ -532,22 +887,30 @@ impl ServerObfsRecv {
     /// so the VPS still responds to normal `ping` while `icmp_echo_ignore_all`
     /// is set. Rate-limited per source to avoid ICMP floods through the raw
     /// socket.
-    fn reply_to_plain_ping(&mut self, src_ip: Ipv4Addr, req: &IcmpMessage) {
+    fn reply_to_plain_ping(&mut self, src_ip: Ipv4Addr, id: u16, seq: u16, payload: &[u8]) {
         let Some(socket) = &self.icmp else {
             return;
         };
         let now = Instant::now();
+        let max_age = PING_REPLY_MIN_INTERVAL * 10;
+
+        if self.ping_replies.len() >= PING_REPLY_PEERS_MAX {
+            self.ping_replies
+                .retain(|_, &mut ts| now.duration_since(ts) < max_age);
+            if self.ping_replies.len() >= PING_REPLY_PEERS_MAX {
+                self.ping_replies.clear();
+            }
+        }
+
         if let Some(last) = self.ping_replies.get(&src_ip) {
             if now.duration_since(*last) < PING_REPLY_MIN_INTERVAL {
                 return;
             }
         }
-        if self.ping_replies.len() >= PING_REPLY_PEERS_MAX {
-            self.ping_replies.clear();
-        }
-        let reply = IcmpMessage::new(ICMP_ECHO_REPLY, 0, req.id, req.seq, req.payload.clone());
-        let dst = socket2::SockAddr::from(SocketAddr::new(IpAddr::V4(src_ip), 0));
-        if socket.send_to(&reply.to_bytes(), &dst).is_ok() {
+        self.icmp_scratch.clear();
+        encode_server_icmp_into(&mut self.icmp_scratch, seq, id, payload);
+        let dst = SockAddr::from(SocketAddr::new(IpAddr::V4(src_ip), 0));
+        if socket.send_to(&self.icmp_scratch, &dst).is_ok() {
             self.ping_replies.insert(src_ip, now);
         }
     }
@@ -573,7 +936,7 @@ fn spawn_icmp_reader(socket: Arc<Socket>, tx: mpsc::Sender<(Vec<u8>, SocketAddr)
     std::thread::Builder::new()
         .name("zguard-srv-icmp".to_string())
         .spawn(move || {
-            let mut buf = vec![std::mem::MaybeUninit::<u8>::uninit(); 65_536];
+            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 65_536];
             loop {
                 match socket.recv_from(&mut buf) {
                     Ok((len, addr)) => {
@@ -610,4 +973,121 @@ fn spawn_icmp_reader(socket: Arc<Socket>, tx: mpsc::Sender<(Vec<u8>, SocketAddr)
             }
         })
         .expect("spawn server ICMP thread");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Instant;
+
+    #[test]
+    fn session_table_global_limit() {
+        let mut table = SessionTable::new();
+        let _base_ip = Ipv4Addr::new(10, 0, 0, 1);
+
+        for i in 0..MAX_SESSIONS + 100 {
+            let ip = Ipv4Addr::new(10, 0, (((i / 254) % 254) + 1) as u8, ((i % 254) + 1) as u8);
+            let addr = SocketAddr::new(IpAddr::V4(ip), 12345 + ((i % 1000) as u16));
+            let vaddr = table.map_udp(addr, SockKind::PrimaryUdp);
+            assert_ne!(vaddr.port(), 0, "vport should not be 0 for valid mappings");
+        }
+
+        assert!(
+            table.vport_to_entry.len() <= MAX_SESSIONS,
+            "global session count should not exceed MAX_SESSIONS"
+        );
+    }
+
+    #[test]
+    fn session_table_per_ip_limit_udp() {
+        let mut table = SessionTable::new();
+        let ip = Ipv4Addr::new(192, 168, 1, 100);
+
+        for port in 10000..10000 + MAX_SESSIONS_PER_IP + 10 {
+            let addr = SocketAddr::new(IpAddr::V4(ip), port as u16);
+            let vaddr = table.map_udp(addr, SockKind::PrimaryUdp);
+            if port < 10000 + MAX_SESSIONS_PER_IP {
+                assert_ne!(
+                    vaddr.port(),
+                    0,
+                    "first MAX_SESSIONS_PER_IP should get valid vports"
+                );
+            }
+        }
+
+        let ip_count = table
+            .udp_ip_counts
+            .get(&IpAddr::V4(ip))
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            ip_count <= MAX_SESSIONS_PER_IP,
+            "per-IP UDP session count should not exceed MAX_SESSIONS_PER_IP"
+        );
+    }
+
+    #[test]
+    fn session_table_per_ip_limit_icmp() {
+        let mut table = SessionTable::new();
+        let ip = Ipv4Addr::new(192, 168, 1, 200);
+
+        for id in 0..MAX_SESSIONS_PER_IP + 10 {
+            let vaddr = table.map_icmp(ip, id as u16);
+            if id < MAX_SESSIONS_PER_IP {
+                assert_ne!(
+                    vaddr.port(),
+                    0,
+                    "first MAX_SESSIONS_PER_IP should get valid vports"
+                );
+            }
+        }
+
+        let ip_count = table.icmp_ip_counts.get(&ip).copied().unwrap_or(0);
+        assert!(
+            ip_count <= MAX_SESSIONS_PER_IP,
+            "per-IP ICMP session count should not exceed MAX_SESSIONS_PER_IP"
+        );
+    }
+
+    #[test]
+    fn session_table_purge_expired() {
+        let mut table = SessionTable::new();
+        let ip = Ipv4Addr::new(10, 10, 10, 10);
+        let addr = SocketAddr::new(IpAddr::V4(ip), 50000);
+
+        table.map_udp(addr, SockKind::PrimaryUdp);
+        assert_eq!(table.vport_to_entry.len(), 1);
+
+        if let Some(entry) = table.vport_to_entry.values_mut().next() {
+            entry.last_seen = Instant::now() - SESSION_TTL - Duration::from_secs(10);
+        }
+
+        let future = Instant::now() + Duration::from_secs(20);
+        table.purge_if_needed(future);
+
+        assert_eq!(
+            table.vport_to_entry.len(),
+            0,
+            "expired entries should be purged"
+        );
+        assert_eq!(table.udp_to_vport.len(), 0);
+        assert!(table.udp_ip_counts.is_empty());
+    }
+
+    #[test]
+    fn session_table_evict_oldest_on_cap() {
+        let mut table = SessionTable::new();
+
+        for i in 0..MAX_SESSIONS + 10 {
+            let ip = Ipv4Addr::new(10, 0, 0, ((i % 254) + 1) as u8);
+            let addr = SocketAddr::new(IpAddr::V4(ip), 12345 + (i as u16 % 1000));
+            table.map_udp(addr, SockKind::PrimaryUdp);
+        }
+
+        assert!(
+            table.vport_to_entry.len() <= MAX_SESSIONS,
+            "evict_oldest should keep session count at or below MAX_SESSIONS"
+        );
+    }
 }

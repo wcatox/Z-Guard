@@ -15,6 +15,13 @@ uci_get() {
 	uci -q get "zguard.main.$1"
 }
 
+sanitize_param() {
+	local val="$1"
+	val="${val%%[[:space:]]*}"
+	val="${val%%[;\&\|\$\`\>\<\'\"\*]*}"
+	printf '%s' "$val"
+}
+
 # no-resolv is owned by the watchdog (kept in sync with the running client);
 # these are thin wrappers so start/stop react immediately.
 setup_dnsmasq() {
@@ -41,15 +48,15 @@ start_service() {
 	# OpenWrt disables unprivileged ICMP DGRAM sockets by default (ping_group_range="1 0").
 	sysctl -w net.ipv4.ping_group_range="0 2147483647" >/dev/null 2>&1 || true
 
-	mode="$(uci_get mode)"; mode="${mode:-split}"
-	transport="$(uci_get transport)"; transport="${transport:-auto}"
-	engine="$(uci_get engine)"; engine="${engine:-auto}"
-	ifname="$(uci_get ifname)"; ifname="${ifname:-zg0}"
-	dns_listen="$(uci_get dns_listen)"; dns_listen="${dns_listen:-127.0.0.1:5353}"
-	dns_redirect="$(uci_get dns_redirect)"; dns_redirect="${dns_redirect:-1}"
-	upstream_dns="$(uci_get upstream_dns)"; upstream_dns="${upstream_dns:-77.88.8.8}"
-	router_nat="$(uci_get router_nat)"; router_nat="${router_nat:-1}"
-	dpi="$(uci_get dpi)"; dpi="${dpi:-1}"
+	mode="$(sanitize_param "$(uci_get mode)")"; mode="${mode:-split}"
+	transport="$(sanitize_param "$(uci_get transport)")"; transport="${transport:-auto}"
+	engine="$(sanitize_param "$(uci_get engine)")"; engine="${engine:-auto}"
+	ifname="$(sanitize_param "$(uci_get ifname)")"; ifname="${ifname:-zg0}"
+	dns_listen="$(sanitize_param "$(uci_get dns_listen)")"; dns_listen="${dns_listen:-127.0.0.1:5353}"
+	dns_redirect="$(sanitize_param "$(uci_get dns_redirect)")"; dns_redirect="${dns_redirect:-1}"
+	upstream_dns="$(sanitize_param "$(uci_get upstream_dns)")"; upstream_dns="${upstream_dns:-77.88.8.8}"
+	router_nat="$(sanitize_param "$(uci_get router_nat)")"; router_nat="${router_nat:-1}"
+	dpi="$(sanitize_param "$(uci_get dpi)")"; dpi="${dpi:-1}"
 
 	# Start from a clean slate; the watchdog only publishes no-resolv once the
 	# client is genuinely running and removes it if the client ever stops.

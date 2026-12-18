@@ -174,7 +174,8 @@ where
             }
             break;
         }
-        if body.len().saturating_add(size) > max_body {
+        let remaining = max_body.saturating_sub(body.len());
+        if size > remaining {
             return Err(HttpError::TooLarge);
         }
         let mut chunk = vec![0u8; size];
@@ -293,5 +294,13 @@ mod tests {
             request(&mut client, "GET", "/", "h", None, None, b"", 4).await,
             Err(HttpError::TooLarge)
         ));
+    }
+
+    #[tokio::test]
+    async fn rejects_huge_chunk_header_without_allocating() {
+        let huge_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFF\r\n";
+        let mut client = serve_once(huge_chunk).await;
+        let result = request(&mut client, "GET", "/", "h", None, None, b"", 1024).await;
+        assert!(matches!(result, Err(HttpError::TooLarge)));
     }
 }

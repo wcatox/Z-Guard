@@ -21,7 +21,7 @@
 
 set -eu
 
-VERSION=2.0.1
+VERSION=2.5.0
 RELEASE=1
 ARCHS="aarch64_cortex-a53 aarch64_generic arm_cortex-a7_neon-vfpv4 arm_cortex-a9 mipsel_24kc mips_24kc x86_64"
 SECTION=net

@@ -90,10 +90,18 @@ jobs:
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path rust/assets/windivert, rust/assets/wintun, .tmp-drv | Out-Null
           Invoke-WebRequest -Uri "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip" -OutFile ".tmp-drv/windivert.zip"
+          $windivert_sha = Get-FileHash -Algorithm SHA256 ".tmp-drv/windivert.zip" | Select-Object -ExpandProperty Hash
+          if ($windivert_sha -ne "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15") {
+            throw "WinDivert SHA256 mismatch: expected 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15, got $windivert_sha"
+          }
           Expand-Archive -Path ".tmp-drv/windivert.zip" -DestinationPath ".tmp-drv/wd" -Force
           Copy-Item ".tmp-drv/wd/WinDivert-2.2.2-A/x64/WinDivert.dll" "rust/assets/windivert/" -Force
           Copy-Item ".tmp-drv/wd/WinDivert-2.2.2-A/x64/WinDivert64.sys" "rust/assets/windivert/" -Force
           Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile ".tmp-drv/wintun.zip"
+          $wintun_sha = Get-FileHash -Algorithm SHA256 ".tmp-drv/wintun.zip" | Select-Object -ExpandProperty Hash
+          if ($wintun_sha -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
+            throw "Wintun SHA256 mismatch: expected 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51, got $wintun_sha"
+          }
           Expand-Archive -Path ".tmp-drv/wintun.zip" -DestinationPath ".tmp-drv/wt" -Force
           Copy-Item ".tmp-drv/wt/wintun/bin/amd64/wintun.dll" "rust/assets/wintun/" -Force
           Remove-Item -Recurse -Force .tmp-drv

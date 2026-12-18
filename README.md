@@ -29,7 +29,7 @@ WireGuard-совместимый протокол (`gotatun`) поверх об�
 
 ---
 
-## 🎨 Интерфейс (v2.0)
+## 🎨 Интерфейс (v2.5)
 
 <table>
   <tr>
@@ -89,14 +89,20 @@ flowchart LR
 
 ---
 
-## 🆕 Что нового в v2.0.1
+## 🆕 Что нового в v2.5.0 (Z-Guardian)
 
 > [!IMPORTANT]
+> **ИИ-агент и мультипровайдерная интеграция (Windows, Android/TV, веб-панель VPS):**
+> - Поддержка **OpenRouter, Google Gemini, NVIDIA NIM, OpenAI, Groq, DeepSeek, Anthropic Claude** и кастомных OpenAI-совместимых эндпоинтов, загрузка списка моделей, проверка соединения и 4 настраиваемых системных промпта, с синхронизацией через `/sub/{token}` и локальным режимом.
+> - **Резолвер хвостов (`autohostlist`)** с защитой от «CDN-взрыва» (блокировка корневых CDN `googleapis.com`, `cloudfront.net`, `akamaihd.net`, `cloudflare.com` и др.), **ИИ-тренер стратегий `zapret2` (`--lua-desync=`) / `zapret1`** с компактной телеметрией и автооткатом, **NL-маршрутизация с превью diff** и **ИИ-доктор сети** (без утечки ключей и секретов).
+> - **Обновлённый минималистичный UI Android/TV**, отдельная вкладка **«ИИ-агент»** на Windows, поддержка `zapret` v1 + `zapret2`/Lua, а также исправления ICMP/UDP хендшейка и потоковой скорости на ПК.
+
+### Основные изменения v2.0.1 / v2.0.0
+
+> [!NOTE]
 > **Восстановлена полная скорость и стабильный пинг на ПК + кратно снижено потребление ОЗУ:**
 > - Убран потолок `.worker_threads(2)` в движке `gotatun` (`zguard-desktop`, `zguard-server`, `zguard-linux`), из-за которого на многопоточных ПК пропускная способность падала и появлялся джиттер пинга.
 > - GUI `Z-Guard.exe` переведён с тяжёлого GPU-бэкенда `wgpu` (DirectX 12 / Vulkan) на лёгкий CPU-рендерер `tiny-skia`, исключающий выделение GPU-буферов и фоновые потоки видеодрайвера без потери качества UI.
-
-### Основные изменения v2.0.0
 
 > [!NOTE]
 > **Единый графитово-изумрудный дизайн (`#0F1012` + `#10E07A`) и новые векторные иконки** для Windows, Android/TV, веб-панели и OpenWrt LuCI, **полноценный установщик Windows (`*-windows-x64-setup.exe`)** в дополнение к портативному `.zip`, а также скрытие деталей профиля и настраиваемая подсказка DoH.
@@ -150,7 +156,7 @@ flowchart LR
 Поддерживаются **Ubuntu 22.04 / 24.04** и **Debian 12+** (`x86_64` / `aarch64`). Выполните на сервере:
 
 ```bash
-sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/install.sh)
+curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/install.sh -o /tmp/zguard-install.sh && sudo bash /tmp/zguard-install.sh && rm -f /tmp/zguard-install.sh
 ```
 
 Скрипт интерактивно предложит выбрать:
@@ -217,10 +223,10 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/ins
    ```bash
    sudo dpkg -i zguard-client_*_amd64.deb
    ```
-   Либо воспользуйтесь универсальным скриптом для Ubuntu / Debian / Arch / Fedora:
-   ```bash
-   sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/linux/install-linux.sh)
-   ```
+Либо воспользуйтесь универсальным скриптом для Ubuntu / Debian / Arch / Fedora:
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/linux/install-linux.sh -o /tmp/zguard-linux.sh && sudo bash /tmp/zguard-linux.sh && rm -f /tmp/zguard-linux.sh
+    ```
 2. Импортируйте профиль и запустите службу:
    ```bash
    sudo zguard-client --link 'zguard://...' --mode split
@@ -267,7 +273,7 @@ Z-Guard/
 ├── docs/                          # Документация MkDocs Material
 │   ├── index.md
 │   └── oracle-cloud.md
-├── rust/                          # Cargo workspace (v2.0.1)
+├── rust/                          # Cargo workspace (v2.5.0)
 │   ├── crates/
 │   │   ├── zguard-proto/          # Протокол, ссылки zguard://, wgobfs, udp2icmp
 │   │   ├── zguard-core/           # Списки доменов, Smart DNS (DoT/DoH/plain), CloudSync

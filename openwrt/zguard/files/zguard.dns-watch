@@ -13,7 +13,7 @@ PROG=zguard-client
 INTERVAL="${ZGUARD_DNS_WATCH_INTERVAL:-3}"
 
 uci_get() { uci -q get "zguard.main.$1"; }
-restart_dnsmasq() { [ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true; }
+restart_dnsmasq() { [ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true; }
 
 write_conf() {
 	local listen port

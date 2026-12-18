@@ -12,6 +12,8 @@ pub struct DnsMetrics {
     pub suppressed: AtomicU64,
     pub routes_added: AtomicU64,
     pub failures: AtomicU64,
+    pub cache_hits: AtomicU64,
+    pub cache_misses: AtomicU64,
 }
 
 /// A plain snapshot suitable for JSON serialization by the UI layer.
@@ -24,6 +26,8 @@ pub struct DnsMetricsSnapshot {
     pub suppressed: u64,
     pub routes_added: u64,
     pub failures: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
 }
 
 impl DnsMetrics {
@@ -40,6 +44,8 @@ impl DnsMetrics {
             suppressed: self.suppressed.load(Ordering::Relaxed),
             routes_added: self.routes_added.load(Ordering::Relaxed),
             failures: self.failures.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
         }
     }
 }

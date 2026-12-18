@@ -10,6 +10,8 @@ pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
 pub const TYPE_HTTPS: u16 = 65;
 pub const CLASS_IN: u16 = 1;
+const MAX_NAME_LEN: usize = 255;
+const MAX_POINTER_JUMPS: usize = 16;
 
 /// One parsed DNS question.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +34,7 @@ pub fn parse_question(msg: &[u8]) -> Option<Question> {
 
     let mut labels: Vec<String> = Vec::new();
     let mut offset = 12usize;
+    let mut name_len = 0usize;
     loop {
         let length = *msg.get(offset)? as usize;
         if length == 0 {
@@ -43,6 +46,10 @@ pub fn parse_question(msg: &[u8]) -> Option<Question> {
         }
         let end = offset.checked_add(1 + length)?;
         if end > msg.len() {
+            return None;
+        }
+        name_len = name_len.checked_add(1 + length)?;
+        if name_len > MAX_NAME_LEN {
             return None;
         }
         labels.push(String::from_utf8_lossy(&msg[offset + 1..end]).into_owned());
@@ -152,12 +159,17 @@ pub fn extract_a_answers(resp: &[u8]) -> Vec<Ipv4Addr> {
 
 /// Skip a possibly-compressed DNS name, returning the offset just past it.
 pub fn skip_name(msg: &[u8], mut offset: usize) -> Option<usize> {
+    let mut jumps = 0usize;
     while offset < msg.len() {
         let length = msg[offset];
         if length == 0 {
             return Some(offset + 1);
         }
         if length & 0xc0 == 0xc0 {
+            jumps = jumps.checked_add(1)?;
+            if jumps > MAX_POINTER_JUMPS {
+                return None;
+            }
             return (offset + 2 <= msg.len()).then_some(offset + 2);
         }
         let next = offset.checked_add(1 + length as usize)?;
@@ -305,6 +317,27 @@ mod tests {
         let mut compressed = build_a_query("example.com");
         compressed[12] = 0xc0;
         assert_eq!(parse_question(&compressed), None);
+    }
+
+    #[test]
+    fn rejects_overlong_dns_name() {
+        let long_name = "a".repeat(63)
+            + "."
+            + &"b".repeat(63)
+            + "."
+            + &"c".repeat(63)
+            + "."
+            + &"d".repeat(63)
+            + "."
+            + &"e".repeat(3);
+        assert!(long_name.len() > 255);
+        let query = build_a_query(&long_name);
+        assert_eq!(parse_question(&query), None);
+
+        let mut query = build_a_query("example.com");
+        query[12] = 0xff;
+        query[13] = 0xff;
+        assert_eq!(parse_question(&query), None);
     }
 
     #[test]

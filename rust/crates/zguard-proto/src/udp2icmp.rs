@@ -49,7 +49,7 @@ impl IcmpMessage {
         let mut out = Vec::with_capacity(ICMP_HEADER_LEN + self.payload.len());
         out.push(self.icmp_type);
         out.push(self.code);
-        out.extend_from_slice(&[0, 0]); // checksum placeholder
+        out.extend_from_slice(&[0, 0]);
         out.extend_from_slice(&self.id.to_be_bytes());
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.payload);
@@ -57,6 +57,29 @@ impl IcmpMessage {
         let sum = checksum(&out);
         out[2..4].copy_from_slice(&sum.to_be_bytes());
         out
+    }
+
+    /// Encode an ICMP echo message directly into `buf`, clearing it first.
+    /// Avoids intermediate allocations on hot paths.
+    pub fn encode_icmp_echo_into(
+        buf: &mut Vec<u8>,
+        icmp_type: u8,
+        code: u8,
+        id: u16,
+        seq: u16,
+        payload: &[u8],
+    ) {
+        buf.clear();
+        buf.reserve(ICMP_HEADER_LEN + payload.len());
+        buf.push(icmp_type);
+        buf.push(code);
+        buf.extend_from_slice(&[0, 0]);
+        buf.extend_from_slice(&id.to_be_bytes());
+        buf.extend_from_slice(&seq.to_be_bytes());
+        buf.extend_from_slice(payload);
+
+        let sum = checksum(buf);
+        buf[2..4].copy_from_slice(&sum.to_be_bytes());
     }
 
     /// Parse a bare ICMP message or an IPv4 packet whose payload is ICMP.
@@ -80,6 +103,26 @@ impl IcmpMessage {
             seq: u16::from_be_bytes([icmp[6], icmp[7]]),
             payload: icmp[ICMP_HEADER_LEN..].to_vec(),
         })
+    }
+
+    /// Zero-copy parse: verifies IPv4 header skip + ICMP checksum and returns
+    /// `(icmp_type, code, id, seq, payload_slice)` without cloning the payload.
+    pub fn parse_icmp_echo_slice(raw: &[u8]) -> Option<(u8, u8, u16, u16, &[u8])> {
+        let offset = ipv4_header_len(raw)?;
+        let icmp = raw.get(offset..)?;
+        if icmp.len() < ICMP_HEADER_LEN {
+            return None;
+        }
+        if checksum(icmp) != 0 {
+            return None;
+        }
+
+        let icmp_type = icmp[0];
+        let code = icmp[1];
+        let id = u16::from_be_bytes([icmp[4], icmp[5]]);
+        let seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+        let payload = &icmp[ICMP_HEADER_LEN..];
+        Some((icmp_type, code, id, seq, payload))
     }
 }
 
@@ -168,15 +211,97 @@ pub fn decap_client(msg: &IcmpMessage) -> Option<UdpView> {
     })
 }
 
-/// One's-complement Internet checksum, as used by ICMP.
-pub fn checksum(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let (chunks, remainder) = data.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u16::from_be_bytes(*chunk) as u32;
+/// Zero-copy decapsulation for server: recovers ports from raw ICMP payload
+/// slice without allocating. Requires the ICMP `id` and `seq` (dst_port) from
+/// the ICMP header. Returns `(src_port, dst_port, payload_slice)`.
+pub fn decap_server_slice(
+    id: u16,
+    seq: u16,
+    raw_payload: &[u8],
+    cgnat: bool,
+) -> Option<(u16, u16, &[u8])> {
+    if cgnat {
+        if raw_payload.len() < 2 {
+            return None;
+        }
+        let n = raw_payload.len();
+        let tail = u16::from_be_bytes([raw_payload[n - 2], raw_payload[n - 1]]);
+        Some((tail ^ seq, seq, &raw_payload[..n - 2]))
+    } else {
+        Some((id ^ seq, seq, raw_payload))
     }
-    if let Some(&byte) = remainder.first() {
-        sum += (byte as u32) << 8;
+}
+
+/// Zero-copy decapsulation for client: recovers ports from raw ICMP payload
+/// slice without allocating. Requires the observed `id` and `seq` from the
+/// ICMP header. Returns `(src_port, dst_port, payload_slice)`.
+pub fn decap_client_slice(id: u16, seq: u16, raw_payload: &[u8]) -> Option<(u16, u16, &[u8])> {
+    Some((seq, id ^ seq, raw_payload))
+}
+
+/// Zero-alloc encapsulation of a client UDP datagram into an ICMP echo request
+/// directly into `buf`. Computes checksum directly into the buffer without
+/// any intermediate allocations.
+///
+/// `cgnat` appends `be16(src_port ^ dst_port)` to the payload.
+pub fn encode_client_icmp_into(
+    buf: &mut Vec<u8>,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+    cgnat: bool,
+) {
+    let id = src_port ^ dst_port;
+    let cgnat_extra = usize::from(cgnat) * 2;
+    buf.clear();
+    buf.reserve(ICMP_HEADER_LEN + payload.len() + cgnat_extra);
+    buf.push(ICMP_ECHO_REQUEST);
+    buf.push(0);
+    buf.extend_from_slice(&[0, 0]);
+    buf.extend_from_slice(&id.to_be_bytes());
+    buf.extend_from_slice(&dst_port.to_be_bytes());
+    buf.extend_from_slice(payload);
+    if cgnat {
+        buf.extend_from_slice(&id.to_be_bytes());
+    }
+    let sum = checksum(buf);
+    buf[2..4].copy_from_slice(&sum.to_be_bytes());
+}
+
+/// Zero-alloc encapsulation of a server UDP datagram into an ICMP echo reply
+/// directly into `buf`. Computes checksum directly into the buffer without
+/// any intermediate allocations.
+pub fn encode_server_icmp_into(buf: &mut Vec<u8>, src_port: u16, icmp_id: u16, payload: &[u8]) {
+    buf.clear();
+    buf.reserve(ICMP_HEADER_LEN + payload.len());
+    buf.push(ICMP_ECHO_REPLY);
+    buf.push(0);
+    buf.extend_from_slice(&[0, 0]);
+    buf.extend_from_slice(&icmp_id.to_be_bytes());
+    buf.extend_from_slice(&src_port.to_be_bytes());
+    buf.extend_from_slice(payload);
+    let sum = checksum(buf);
+    buf[2..4].copy_from_slice(&sum.to_be_bytes());
+}
+
+/// One's-complement Internet checksum, as used by ICMP.
+/// Optimized using `as_chunks::<8>()` for 64-bit accumulation.
+pub fn checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u64;
+    let (chunks8, rem8) = data.as_chunks::<8>();
+    for chunk in chunks8 {
+        let word0 = u16::from_be_bytes([chunk[0], chunk[1]]) as u64;
+        let word1 = u16::from_be_bytes([chunk[2], chunk[3]]) as u64;
+        let word2 = u16::from_be_bytes([chunk[4], chunk[5]]) as u64;
+        let word3 = u16::from_be_bytes([chunk[6], chunk[7]]) as u64;
+        sum += word0 + word1 + word2 + word3;
+    }
+    let (chunks2, rem2) = rem8.as_chunks::<2>();
+    for chunk in chunks2 {
+        sum += u16::from_be_bytes(*chunk) as u64;
+    }
+    if let Some(&byte) = rem2.first() {
+        sum += (byte as u64) << 8;
     }
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -259,8 +384,10 @@ impl IcmpIdMap {
             if self.entries.len() >= MAX_ICMP_MAP_ENTRIES {
                 self.remove_oldest();
             }
+            self.last_purge = Some(now);
+        } else if self.last_purge != Some(now) {
+            self.purge(now);
         }
-        self.purge(now);
         self.entries.insert(key, MapEntry { id, seen: now });
     }
 
@@ -508,5 +635,216 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map.lookup(&new_key, 2000), Some(0x2222));
         assert_eq!(map.lookup(&expired_key, 2000), Some(0x1111));
+    }
+
+    #[test]
+    fn encode_icmp_echo_into_writes_checksummed_packet() {
+        let mut buf = Vec::new();
+        IcmpMessage::encode_icmp_echo_into(&mut buf, ICMP_ECHO_REQUEST, 0, 0x1234, 0x5678, b"test");
+        let expected =
+            IcmpMessage::new(ICMP_ECHO_REQUEST, 0, 0x1234, 0x5678, b"test".to_vec()).to_bytes();
+        assert_eq!(buf, expected);
+        assert_eq!(checksum(&buf), 0);
+    }
+
+    #[test]
+    fn encode_icmp_echo_into_reuses_buffer() {
+        let mut buf = vec![0xFF; 100];
+        IcmpMessage::encode_icmp_echo_into(&mut buf, ICMP_ECHO_REPLY, 0, 0xabcd, 1, b"abc");
+        assert_eq!(buf.len(), ICMP_HEADER_LEN + 3);
+        assert_eq!(checksum(&buf), 0);
+    }
+
+    #[test]
+    fn parse_icmp_echo_slice_bare_and_ipv4() {
+        let packet = IcmpMessage::new(8, 0, 0x1234, 0x5678, b"payload".to_vec()).to_bytes();
+        let (t, c, id, seq, payload) = IcmpMessage::parse_icmp_echo_slice(&packet).unwrap();
+        assert_eq!(
+            (t, c, id, seq, payload),
+            (8, 0, 0x1234, 0x5678, b"payload".as_slice())
+        );
+
+        let mut ip = vec![0u8; 20];
+        ip[0] = 0x45;
+        ip.extend_from_slice(&packet);
+        let (t, c, id, seq, payload) = IcmpMessage::parse_icmp_echo_slice(&ip).unwrap();
+        assert_eq!(
+            (t, c, id, seq, payload),
+            (8, 0, 0x1234, 0x5678, b"payload".as_slice())
+        );
+    }
+
+    #[test]
+    fn parse_icmp_echo_slice_rejects_bad_checksum() {
+        let mut packet = IcmpMessage::new(8, 0, 1, 2, b"x".to_vec()).to_bytes();
+        packet[2] ^= 0xff;
+        assert_eq!(IcmpMessage::parse_icmp_echo_slice(&packet), None);
+    }
+
+    #[test]
+    fn decap_server_slice_cgnat_recovers_ports() {
+        let msg = encap_client(51_000, 51_820, b"hello", true);
+        let (src, dst, payload) = decap_server_slice(msg.id, msg.seq, &msg.payload, true).unwrap();
+        assert_eq!(src, 51_000);
+        assert_eq!(dst, 51_820);
+        assert_eq!(payload, b"hello");
+    }
+
+    #[test]
+    fn decap_server_slice_non_cgnat() {
+        let msg = encap_client(40_000, 51_820, b"payload", false);
+        let (src, dst, payload) = decap_server_slice(msg.id, msg.seq, &msg.payload, false).unwrap();
+        assert_eq!(src, 40_000);
+        assert_eq!(dst, 51_820);
+        assert_eq!(payload, b"payload");
+    }
+
+    #[test]
+    fn decap_server_slice_cgnat_rejects_short() {
+        assert_eq!(decap_server_slice(0, 1, &[0xaa], true), None);
+    }
+
+    #[test]
+    fn decap_client_slice_recovers_ports() {
+        let msg = encap_server(51_820, 40_000, 40_000 ^ 51_820, b"reply");
+        let (src, dst, payload) = decap_client_slice(msg.id, msg.seq, &msg.payload).unwrap();
+        assert_eq!(src, 51_820);
+        assert_eq!(dst, 40_000);
+        assert_eq!(payload, b"reply");
+    }
+
+    #[test]
+    fn slice_helpers_avoid_allocation() {
+        let msg = encap_client(51_000, 51_820, b"test", true);
+        let payload_ptr = msg.payload.as_ptr();
+
+        let (_src, _dst, slice) = decap_server_slice(msg.id, msg.seq, &msg.payload, true).unwrap();
+        assert_eq!(slice.as_ptr(), payload_ptr);
+
+        let wire = msg.to_bytes();
+        let (t, c, id, seq, payload) = IcmpMessage::parse_icmp_echo_slice(&wire).unwrap();
+        let expected_payload_start = &wire[ICMP_HEADER_LEN..];
+        assert_eq!(payload.as_ptr(), expected_payload_start.as_ptr());
+        assert_eq!((t, c, id, seq), (msg.icmp_type, msg.code, msg.id, msg.seq));
+    }
+
+    #[test]
+    fn encode_client_icmp_into_zero_alloc() {
+        let mut buf = Vec::new();
+        encode_client_icmp_into(&mut buf, 51_000, 51_820, b"hello", true);
+        let expected = encap_client(51_000, 51_820, b"hello", true).to_bytes();
+        assert_eq!(buf, expected);
+        assert_eq!(checksum(&buf), 0);
+    }
+
+    #[test]
+    fn encode_client_icmp_into_non_cgnat() {
+        let mut buf = Vec::new();
+        encode_client_icmp_into(&mut buf, 40_000, 51_820, b"payload", false);
+        let expected = encap_client(40_000, 51_820, b"payload", false).to_bytes();
+        assert_eq!(buf, expected);
+        assert_eq!(checksum(&buf), 0);
+    }
+
+    #[test]
+    fn encode_server_icmp_into_zero_alloc() {
+        let mut buf = Vec::new();
+        encode_server_icmp_into(&mut buf, 51_820, 40_000 ^ 51_820, b"reply");
+        let expected = encap_server(51_820, 40_000, 40_000 ^ 51_820, b"reply").to_bytes();
+        assert_eq!(buf, expected);
+        assert_eq!(checksum(&buf), 0);
+    }
+
+    #[test]
+    fn encode_icmp_into_reuses_buffer() {
+        let mut buf = vec![0xFFu8; 200];
+        encode_client_icmp_into(&mut buf, 51_000, 51_820, b"test", true);
+        assert_eq!(buf.len(), ICMP_HEADER_LEN + 4 + 2);
+        assert_eq!(checksum(&buf), 0);
+
+        encode_server_icmp_into(&mut buf, 51_820, 40_000 ^ 51_820, b"reply2");
+        assert_eq!(buf.len(), ICMP_HEADER_LEN + 6);
+        assert_eq!(checksum(&buf), 0);
+    }
+
+    #[test]
+    fn checksum_optimized_matches_original() {
+        fn checksum_original(data: &[u8]) -> u16 {
+            let mut sum = 0u32;
+            let (chunks, remainder) = data.as_chunks::<2>();
+            for chunk in chunks {
+                sum += u16::from_be_bytes(*chunk) as u32;
+            }
+            if let Some(&byte) = remainder.first() {
+                sum += (byte as u32) << 8;
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+
+        let test_cases = [
+            &[][..],
+            &[0x00][..],
+            &[0xFF][..],
+            &[0x12, 0x34][..],
+            &[0x12, 0x34, 0x56][..],
+            &[0x12, 0x34, 0x56, 0x78][..],
+            &[0x12, 0x34, 0x56, 0x78, 0x9A][..],
+            &[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC][..],
+            &[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE][..],
+            &[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0][..],
+            &[0xFF; 100][..],
+            &[0x00; 100][..],
+            &[0xAA; 1500][..],
+        ];
+
+        for data in test_cases {
+            assert_eq!(
+                checksum(data),
+                checksum_original(data),
+                "checksum mismatch for len={}",
+                data.len()
+            );
+        }
+    }
+
+    #[test]
+    fn checksum_randomized_matches_original() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+
+        fn checksum_original(data: &[u8]) -> u16 {
+            let mut sum = 0u32;
+            let (chunks, remainder) = data.as_chunks::<2>();
+            for chunk in chunks {
+                sum += u16::from_be_bytes(*chunk) as u32;
+            }
+            if let Some(&byte) = remainder.first() {
+                sum += (byte as u32) << 8;
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+
+        let mut hasher = DefaultHasher::new();
+        for i in 0..1000 {
+            let len = (i * 7) % 2000 + 1;
+            let mut data = vec![0u8; len];
+            for (j, byte) in data.iter_mut().enumerate() {
+                hasher.write_usize(i * 2000 + j);
+                *byte = (hasher.finish() & 0xFF) as u8;
+            }
+            assert_eq!(
+                checksum(&data),
+                checksum_original(&data),
+                "random checksum mismatch at iteration {} len={}",
+                i,
+                len
+            );
+        }
     }
 }

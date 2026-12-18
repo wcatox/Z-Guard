@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use iced::widget::text_editor;
 use iced::widget::{
-    button, checkbox, column, container, mouse_area, opaque, pick_list, row, scrollable, stack,
-    text, text_editor as editor, text_input, Space,
+    button, checkbox, column, container, mouse_area, pick_list, row, scrollable, stack, text,
+    text_editor as editor, text_input, Space,
 };
 use iced::window::{self, Direction, Event as WindowEvent, Mode};
 use iced::{
@@ -18,12 +18,13 @@ use iced::{
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
+use zguard_core::ai::{NetworkDiagnosis, RoutingSuggestion, TailResolution};
 use zguard_core::LogBuffer;
 use zguard_dpi::{
     DpiStrategy, DEFAULT_DPI_CONFIG_LUA, DPI_CONFIG_FILE, PRESET_AGGRESSIVE_LUA, PRESET_RAW_CLI,
     PRESET_SOFT_SPLIT_LUA,
 };
-use zguard_proto::{AppConfig, CloudBundle, Profile};
+use zguard_proto::{AiConfig, AiPrompts, AiProvider, AppConfig, CloudBundle, Profile};
 use zguard_windows::{list_running_processes, RunningProcess};
 
 use crate::backend::{ensure_dpi_config_file, Backend, BackendEvent, Command, EngineState, Status};
@@ -42,6 +43,8 @@ const DPI_PRESETS: [(&str, &str); 4] = [
     ("Мягкий split", PRESET_SOFT_SPLIT_LUA),
     ("Флаги zapret2", PRESET_RAW_CLI),
 ];
+
+const AI_PROMPT_TABS: [&str; 4] = ["Хвосты", "DPI", "Маршруты", "Доктор"];
 
 fn default_data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
@@ -71,34 +74,35 @@ pub fn run() -> iced::Result {
     iced::application(App::new, App::update, App::view)
         .theme(App::theme)
         .subscription(App::subscription)
-        .title("Z-Guard")
+        .title("Z-Guard v2.5 — Z-Guardian")
         .window(settings)
         .run()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
+pub(crate) enum Tab {
     Connection,
     Routing,
     Config,
     Settings,
+    Ai,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConfigSubTab {
+pub(crate) enum ConfigSubTab {
     ProfileAndLogs,
     DpiConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LogSource {
+pub(crate) enum LogSource {
     Service,
     StreamA,
     StreamB,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum EditorKind {
+pub(crate) enum EditorKind {
     Vpn,
     Direct,
     Smart,
@@ -116,7 +120,8 @@ struct CenterNotice {
 }
 
 #[derive(Debug, Clone)]
-enum Message {
+pub(crate) enum Message {
+    Noop,
     Tick,
     Frame(Instant),
     WindowEvent(window::Id, WindowEvent),
@@ -143,6 +148,29 @@ enum Message {
     SmartPreset(String),
     CheckSmartDns,
     CheckYoutube,
+    AiEnabled(bool),
+    AiUseVpsSync(bool),
+    AiProviderPicked(String),
+    AiApiKeyChanged(String),
+    AiBaseUrlChanged(String),
+    AiModelChanged(String),
+    AiModelPicked(String),
+    AiFetchModels,
+    AiTest,
+    AiPromptTab(usize),
+    AiPromptEditor(usize, text_editor::Action),
+    AiResetPrompts,
+    AiTailInputChanged(String),
+    AiTailResolve,
+    AiApplyTailPreview,
+    AiDismissTailPreview,
+    AiRoutingInputChanged(String),
+    AiRoutingSuggest,
+    AiRepairService,
+    AiApplyRoutingPreview,
+    AiDismissRoutingPreview,
+    AiTrainDpi,
+    AiDiagnose,
     Editor(EditorKind, text_editor::Action),
     SaveRules,
     ClearAutoList,
@@ -215,6 +243,23 @@ pub struct App {
     apps: text_editor::Content,
     dpi_editor: text_editor::Content,
     smart_dns: String,
+    ai_prompt_tab: usize,
+    ai_prompt_editors: [text_editor::Content; 4],
+    ai_models: Vec<String>,
+    ai_models_error: Option<String>,
+    ai_test_result: Option<(String, bool)>,
+    ai_tail_input: String,
+    ai_tail_preview: Option<TailResolution>,
+    ai_tail_status: Option<(String, bool)>,
+    ai_tail_pending: bool,
+    ai_routing_input: String,
+    ai_routing_preview: Option<RoutingSuggestion>,
+    ai_routing_status: Option<(String, bool)>,
+    ai_routing_pending: bool,
+    ai_dpi_status: Option<(String, bool)>,
+    ai_dpi_running: bool,
+    ai_diag_result: Option<Result<NetworkDiagnosis, String>>,
+    ai_diag_running: bool,
     import_open: bool,
     import_link: String,
     proc_modal_open: bool,
@@ -254,6 +299,7 @@ pub struct App {
     last_good_size: Size,
     is_maximized: bool,
     is_minimized: bool,
+    window_hidden: bool,
     last_resize_fix: Option<Instant>,
     last_wall: SystemTime,
     last_mono: Instant,
@@ -271,7 +317,8 @@ impl App {
         let profile = Profile::load(dir.join("profile.json")).ok();
         let mut config = AppConfig::load(dir.join("app-config.json")).unwrap_or_default();
         config.normalize();
-        let prefs = UiPrefs::load(&dir.join("ui-prefs.json"));
+        let mut prefs = UiPrefs::load(&dir.join("ui-prefs.json"));
+        sync_ai_prefs_from_vps(&mut prefs, &dir);
         let logs = Arc::new(LogBuffer::new(250));
         let dpi_text = ensure_dpi_config_file(&dir);
         let backend = Backend::spawn(dir.clone(), logs.clone());
@@ -300,6 +347,23 @@ impl App {
             apps: editor_content(&config.apps.join("\n")),
             dpi_editor: editor_content(&dpi_text),
             smart_dns: config.smart_dns.clone(),
+            ai_prompt_tab: 0,
+            ai_prompt_editors: ai_prompt_editors_from(&prefs.ai_config),
+            ai_models: Vec::new(),
+            ai_models_error: None,
+            ai_test_result: None,
+            ai_tail_input: String::new(),
+            ai_tail_preview: None,
+            ai_tail_status: None,
+            ai_tail_pending: false,
+            ai_routing_input: String::new(),
+            ai_routing_preview: None,
+            ai_routing_status: None,
+            ai_routing_pending: false,
+            ai_dpi_status: None,
+            ai_dpi_running: false,
+            ai_diag_result: None,
+            ai_diag_running: false,
             import_open: false,
             import_link: String::new(),
             proc_modal_open: false,
@@ -352,6 +416,7 @@ impl App {
             last_good_size: Size::new(1160.0, 780.0),
             is_maximized: false,
             is_minimized: false,
+            window_hidden: false,
             last_resize_fix: None,
             last_wall: SystemTime::now(),
             last_mono: Instant::now(),
@@ -367,6 +432,10 @@ impl App {
             logs_cache_text: String::new(),
         };
         app.refresh_logs_cache();
+        app.backend.send(Command::UpdateAiConfig {
+            config: app.prefs.ai_config.clone(),
+            use_vps_ai_sync: app.prefs.use_vps_ai_sync,
+        });
 
         if auto_connect {
             if let Some(p) = &app.profile {
@@ -438,7 +507,7 @@ impl App {
             window::events().map(|(id, ev)| Message::WindowEvent(id, ev)),
             iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick),
         ];
-        if self.is_animating() {
+        if self.is_animating() && !self.window_hidden {
             subs.push(window::frames().map(Message::Frame));
         }
         Subscription::batch(subs)
@@ -446,6 +515,7 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Noop => Task::none(),
             Message::Frame(now) => {
                 let dt = self
                     .last_anim_frame
@@ -543,6 +613,137 @@ impl App {
                         BackendEvent::ListsSynced => {
                             self.reload_editors_from_disk();
                             self.auto_count_cache = clean_lines(&self.auto.text()).len();
+                            if sync_ai_prefs_from_vps(&mut self.prefs, &self.dir) {
+                                self.ai_prompt_editors =
+                                    ai_prompt_editors_from(&self.prefs.ai_config);
+                                self.ai_models.clear();
+                                self.ai_models_error = None;
+                                self.backend.send(Command::UpdateAiConfig {
+                                    config: self.prefs.ai_config.clone(),
+                                    use_vps_ai_sync: self.prefs.use_vps_ai_sync,
+                                });
+                            }
+                        }
+                        BackendEvent::AiTestResult(result) => match result {
+                            Ok(reply) => {
+                                self.ai_test_result =
+                                    Some((format!("Соединение OK: {reply}"), true));
+                                self.toast(format!("ИИ: соединение OK ({reply})"));
+                            }
+                            Err(error) => {
+                                self.ai_test_result = Some((error.clone(), false));
+                                self.toast(format!("ИИ: {error}"));
+                            }
+                        },
+                        BackendEvent::AiModelsLoaded(result) => match result {
+                            Ok(models) => {
+                                let count = models.len();
+                                self.ai_models = models;
+                                self.ai_models_error = None;
+                                self.toast(format!("ИИ: доступно моделей — {count}"));
+                            }
+                            Err(error) => {
+                                self.ai_models.clear();
+                                self.ai_models_error = Some(error.clone());
+                                self.toast(format!("ИИ модели: {error}"));
+                            }
+                        },
+                        BackendEvent::AiTailResult(result) => {
+                            if self.ai_tail_pending {
+                                self.ai_tail_pending = false;
+                                match result {
+                                    Ok(res) => {
+                                        self.ai_tail_status = Some((
+                                            format!(
+                                                "Вердикт: {} · доменов: {} (безопасных: {})",
+                                                res.verdict,
+                                                res.dependencies.len(),
+                                                res.safe_dependencies.len()
+                                            ),
+                                            true,
+                                        ));
+                                        self.ai_tail_preview = Some(res);
+                                    }
+                                    Err(error) => {
+                                        self.ai_tail_status = Some((error.clone(), false));
+                                        self.toast(format!("ИИ хвосты: {error}"));
+                                    }
+                                }
+                            } else {
+                                match result {
+                                    Ok(res) => {
+                                        self.ai_tail_status = Some((
+                                            format!(
+                                                "Авто: {} → {} (+{} доменов)",
+                                                res.service,
+                                                res.verdict,
+                                                res.safe_dependencies.len()
+                                            ),
+                                            true,
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        self.toast(format!("ИИ авто-хвост: {error}"));
+                                    }
+                                }
+                            }
+                        }
+                        BackendEvent::AiDpiResult(result) => {
+                            self.ai_dpi_running = false;
+                            match result {
+                                Ok(msg) => {
+                                    let dpi_text = ensure_dpi_config_file(&self.dir);
+                                    self.dpi_editor = editor_content(&dpi_text);
+                                    self.dpi_parse_cache =
+                                        DpiStrategy::parse(&dpi_text).map(|s| s.summary());
+                                    self.config.stream_a_args = dpi_text;
+                                    self.save_config();
+                                    self.ai_dpi_status = Some((msg.clone(), true));
+                                    self.toast(msg);
+                                }
+                                Err(error) => {
+                                    self.ai_dpi_status = Some((error.clone(), false));
+                                    self.toast(format!("ИИ-тренер DPI: {error}"));
+                                }
+                            }
+                        }
+                        BackendEvent::AiRoutingPreview(result) => {
+                            self.ai_routing_pending = false;
+                            match result {
+                                Ok(suggestion) => {
+                                    let summary = format!(
+                                        "VPN +{} · Direct +{} · Smart +{} · Apps +{}/-{}",
+                                        suggestion.vpn_add.len(),
+                                        suggestion.direct_add.len(),
+                                        suggestion.smart_add.len(),
+                                        suggestion.apps_add.len(),
+                                        suggestion.apps_remove.len()
+                                    );
+                                    self.ai_routing_status = Some((summary, true));
+                                    self.ai_routing_preview = Some(suggestion);
+                                }
+                                Err(error) => {
+                                    self.ai_routing_preview = None;
+                                    self.ai_routing_status = Some((error.clone(), false));
+                                    self.toast(format!("ИИ маршруты: {error}"));
+                                }
+                            }
+                        }
+                        BackendEvent::AiDiagResult(result) => {
+                            self.ai_diag_running = false;
+                            match &result {
+                                Ok(diag) => self.toast(format!(
+                                    "ИИ-доктор: {} — {}",
+                                    diag.severity, diag.summary
+                                )),
+                                Err(error) => self.toast(format!("ИИ-доктор: {error}")),
+                            }
+                            self.ai_diag_result = Some(result);
+                        }
+                        BackendEvent::AiListsApplied => {
+                            self.reload_editors_from_disk_quiet();
+                            self.auto_count_cache = clean_lines(&self.auto.text()).len();
+                            self.toast("Списки обновлены ИИ");
                         }
                     }
                 }
@@ -654,6 +855,7 @@ impl App {
                     self.window_size = target;
                     self.is_maximized = false;
                     self.logs.log("[UI] восстановлена геометрия окна после сна");
+                    self.window_hidden = false;
                     Task::batch([
                         window::set_mode(id, Mode::Windowed),
                         window::resize(id, target),
@@ -667,6 +869,7 @@ impl App {
                 if let Some(wid) = id {
                     self.window_id = Some(wid);
                     if self.prefs.start_minimized {
+                        self.window_hidden = true;
                         return window::set_mode(wid, Mode::Hidden);
                     }
                 }
@@ -698,6 +901,7 @@ impl App {
                 if self.prefs.minimize_to_tray {
                     if let Some(id) = self.window_id {
                         self.toast("Свёрнуто в трей");
+                        self.window_hidden = true;
                         return window::set_mode(id, Mode::Hidden);
                     }
                     Task::none()
@@ -826,6 +1030,220 @@ impl App {
             Message::CheckYoutube => {
                 self.toast("Проверка YouTube…");
                 self.backend.send(Command::ProbeYoutube);
+                Task::none()
+            }
+            Message::AiEnabled(value) => {
+                self.prefs.ai_config.enabled = value;
+                self.update_ai_prefs();
+                self.toast(if value {
+                    "ИИ-агент включён"
+                } else {
+                    "ИИ-агент выключен"
+                });
+                Task::none()
+            }
+            Message::AiUseVpsSync(value) => {
+                self.prefs.use_vps_ai_sync = value;
+                if value {
+                    if let Ok(mut synced) = zguard_core::load_ai_config(&self.dir) {
+                        if !synced.api_key.trim().is_empty() {
+                            let enabled = self.prefs.ai_config.enabled;
+                            synced.normalize();
+                            synced.enabled = enabled;
+                            self.prefs.ai_config = synced;
+                            self.ai_prompt_editors = ai_prompt_editors_from(&self.prefs.ai_config);
+                            self.ai_models.clear();
+                            self.ai_models_error = None;
+                        }
+                    }
+                }
+                self.update_ai_prefs();
+                self.toast(if value {
+                    "ИИ: настройки и ключ берутся с VPS (/sub)"
+                } else {
+                    "ИИ: используются локальные настройки"
+                });
+                Task::none()
+            }
+            Message::AiProviderPicked(name) => {
+                if let Some(provider) = AiProvider::all()
+                    .iter()
+                    .copied()
+                    .find(|provider| provider.display_name() == name)
+                {
+                    let was_vps = self.prefs.use_vps_ai_sync;
+                    self.prefs.set_ai_local();
+                    self.prefs.ai_config.provider = provider;
+                    self.prefs.ai_config.base_url = provider.default_base_url().to_string();
+                    self.prefs.ai_config.model = provider.default_model().to_string();
+                    self.ai_models.clear();
+                    self.ai_models_error = None;
+                    self.update_ai_prefs();
+                    self.toast(if was_vps {
+                        format!(
+                            "Провайдер ИИ: {} (переключено в локальный режим)",
+                            provider.display_name()
+                        )
+                    } else {
+                        format!("Провайдер ИИ: {}", provider.display_name())
+                    });
+                }
+                Task::none()
+            }
+            Message::AiApiKeyChanged(value) => {
+                self.prefs.set_ai_local();
+                self.prefs.ai_config.api_key = value;
+                self.update_ai_prefs();
+                Task::none()
+            }
+            Message::AiBaseUrlChanged(value) => {
+                self.prefs.set_ai_local();
+                self.prefs.ai_config.base_url = value;
+                self.update_ai_prefs();
+                Task::none()
+            }
+            Message::AiModelChanged(value) => {
+                self.prefs.set_ai_local();
+                self.prefs.ai_config.model = value;
+                self.update_ai_prefs();
+                Task::none()
+            }
+            Message::AiModelPicked(value) => {
+                self.prefs.set_ai_local();
+                self.prefs.ai_config.model = value;
+                self.update_ai_prefs();
+                Task::none()
+            }
+            Message::AiFetchModels => {
+                self.ai_models_error = None;
+                self.backend
+                    .send(Command::AiFetchModels(self.prefs.ai_config.clone()));
+                self.toast("Запрос списка моделей ИИ…");
+                Task::none()
+            }
+            Message::AiTest => {
+                self.ai_test_result = Some(("Проверка соединения…".into(), true));
+                self.backend
+                    .send(Command::AiTest(self.prefs.ai_config.clone()));
+                Task::none()
+            }
+            Message::AiPromptTab(index) => {
+                if index < AI_PROMPT_TABS.len() {
+                    self.ai_prompt_tab = index;
+                }
+                Task::none()
+            }
+            Message::AiPromptEditor(index, action) => {
+                if index < self.ai_prompt_editors.len() {
+                    self.prefs.set_ai_local();
+                    self.ai_prompt_editors[index].perform(action);
+                    let text = self.ai_prompt_editors[index].text();
+                    *ai_prompt_mut(&mut self.prefs.ai_config, index) = text;
+                    self.update_ai_prefs();
+                }
+                Task::none()
+            }
+            Message::AiResetPrompts => {
+                self.prefs.set_ai_local();
+                self.prefs.ai_config.prompts = AiPrompts::default();
+                self.prefs.ai_config.normalize();
+                self.ai_prompt_editors = ai_prompt_editors_from(&self.prefs.ai_config);
+                self.update_ai_prefs();
+                self.toast("Промпты ИИ сброшены по умолчанию");
+                Task::none()
+            }
+            Message::AiTailInputChanged(value) => {
+                self.ai_tail_input = value;
+                Task::none()
+            }
+            Message::AiTailResolve => {
+                let text = self.ai_tail_input.trim().to_string();
+                if text.is_empty() {
+                    self.toast("Введите домен или запрос для ИИ-хвостов");
+                    return Task::none();
+                }
+                self.ai_tail_pending = true;
+                self.ai_tail_preview = None;
+                self.ai_tail_status = Some(("Анализ хвоста сервиса…".into(), true));
+                self.backend.send(Command::AiResolveTail(text));
+                Task::none()
+            }
+            Message::AiApplyTailPreview => {
+                if let Some(preview) = self.ai_tail_preview.take() {
+                    self.ai_tail_status = Some(("Применение хвоста…".into(), true));
+                    self.backend.send(Command::AiApplyTail(preview));
+                }
+                Task::none()
+            }
+            Message::AiDismissTailPreview => {
+                self.ai_tail_preview = None;
+                self.ai_tail_status = None;
+                Task::none()
+            }
+            Message::AiRoutingInputChanged(value) => {
+                self.ai_routing_input = value;
+                Task::none()
+            }
+            Message::AiRoutingSuggest => {
+                let text = self.ai_routing_input.trim().to_string();
+                if text.is_empty() {
+                    self.toast("Опишите задачу для ИИ-помощника");
+                    return Task::none();
+                }
+                self.ai_routing_pending = true;
+                self.ai_routing_preview = None;
+                self.ai_routing_status = Some(("Подбор маршрутов…".into(), true));
+                self.backend.send(Command::AiSuggestRouting(text));
+                Task::none()
+            }
+            Message::AiRepairService => {
+                let text = if self.ai_routing_input.trim().is_empty() {
+                    "Проверь доступность YouTube, Discord и Telegram и предложи исправление маршрутизации".to_string()
+                } else {
+                    format!(
+                        "Починить доступ к сервису: {}",
+                        self.ai_routing_input.trim()
+                    )
+                };
+                self.ai_routing_pending = true;
+                self.ai_routing_preview = None;
+                self.ai_routing_status = Some(("Диагностика и подбор исправления…".into(), true));
+                self.backend.send(Command::AiSuggestRouting(text));
+                Task::none()
+            }
+            Message::AiApplyRoutingPreview => {
+                if let Some(preview) = self.ai_routing_preview.take() {
+                    self.ai_routing_status = Some(("Применение маршрутов…".into(), true));
+                    self.backend.send(Command::AiApplyRouting(preview));
+                }
+                Task::none()
+            }
+            Message::AiDismissRoutingPreview => {
+                self.ai_routing_preview = None;
+                self.ai_routing_status = None;
+                Task::none()
+            }
+            Message::AiTrainDpi => {
+                if self.ai_dpi_running {
+                    return Task::none();
+                }
+                self.ai_dpi_running = true;
+                self.ai_dpi_status = Some((
+                    "ИИ анализирует телеметрию и тестирует стратегии DPI…".into(),
+                    true,
+                ));
+                self.backend.send(Command::AiTrainDpi);
+                self.toast("ИИ-тренер DPI запущен");
+                Task::none()
+            }
+            Message::AiDiagnose => {
+                if self.ai_diag_running {
+                    return Task::none();
+                }
+                self.ai_diag_running = true;
+                self.ai_diag_result = None;
+                self.backend.send(Command::AiDiagnose);
+                self.toast("ИИ-доктор сети собирает диагностику…");
                 Task::none()
             }
             Message::Editor(kind, action) => {
@@ -1084,7 +1502,12 @@ impl App {
                 Task::none()
             }
             Message::ResetUiPrefs => {
+                let ai_config = self.prefs.ai_config.clone();
+                let use_vps_ai_sync = self.prefs.use_vps_ai_sync;
                 self.prefs = UiPrefs::default();
+                self.prefs.ai_config = ai_config;
+                self.prefs.use_vps_ai_sync = use_vps_ai_sync;
+                self.ai_prompt_editors = ai_prompt_editors_from(&self.prefs.ai_config);
                 self.save_prefs();
                 self.last_anim_frame = Some(Instant::now());
                 self.toast("Настройки интерфейса сброшены");
@@ -1147,6 +1570,7 @@ impl App {
             }
             Message::TrayShow => {
                 self.is_minimized = false;
+                self.window_hidden = false;
                 let target = Size::new(
                     self.last_good_size.width.max(960.0),
                     self.last_good_size.height.max(660.0),
@@ -1217,21 +1641,49 @@ impl App {
     }
 
     fn reload_editors_from_disk(&mut self) {
-        self.vpn = load_editor(&self.dir, "vpn-domains.txt");
-        self.direct = load_editor(&self.dir, "direct-dpi.txt");
-        self.smart = load_editor(&self.dir, "smart-dns-domains.txt");
-        self.auto = load_editor(&self.dir, "autohostlist.txt");
+        self.reload_editors_from_disk_quiet();
+        self.toast("Списки синхронизированы с сервером");
+    }
+
+    fn reload_editors_from_disk_quiet(&mut self) {
+        let vpn_text =
+            std::fs::read_to_string(self.dir.join("vpn-domains.txt")).unwrap_or_default();
+        if self.vpn.text() != vpn_text {
+            self.vpn = editor_content(&vpn_text);
+        }
+        let direct_text =
+            std::fs::read_to_string(self.dir.join("direct-dpi.txt")).unwrap_or_default();
+        if self.direct.text() != direct_text {
+            self.direct = editor_content(&direct_text);
+        }
+        let smart_text =
+            std::fs::read_to_string(self.dir.join("smart-dns-domains.txt")).unwrap_or_default();
+        if self.smart.text() != smart_text {
+            self.smart = editor_content(&smart_text);
+        }
+        let auto_text =
+            std::fs::read_to_string(self.dir.join("autohostlist.txt")).unwrap_or_default();
+        if self.auto.text() != auto_text {
+            self.auto = editor_content(&auto_text);
+        }
         if let Ok(cfg) = AppConfig::load(self.dir.join("app-config.json")) {
-            self.subnets = editor_content(&cfg.subnets.join("\n"));
-            self.apps = editor_content(&cfg.apps.join("\n"));
+            let subnets_text = cfg.subnets.join("\n");
+            if self.subnets.text() != subnets_text {
+                self.subnets = editor_content(&subnets_text);
+            }
+            let apps_text = cfg.apps.join("\n");
+            if self.apps.text() != apps_text {
+                self.apps = editor_content(&apps_text);
+            }
             self.config.subnets = cfg.subnets;
             self.config.apps = cfg.apps;
         }
         let dpi_text = ensure_dpi_config_file(&self.dir);
-        self.dpi_editor = editor_content(&dpi_text);
+        if self.dpi_editor.text() != dpi_text {
+            self.dpi_editor = editor_content(&dpi_text);
+        }
         self.dpi_parse_cache = DpiStrategy::parse(&dpi_text).map(|s| s.summary());
         self.auto_count_cache = clean_lines(&self.auto.text()).len();
-        self.toast("Списки синхронизированы с сервером");
     }
 
     fn save_rules(&mut self) {
@@ -1273,6 +1725,11 @@ impl App {
             subnets: clean_lines(&self.subnets.text()),
             apps: clean_lines(&self.apps.text()),
             dpi_config: self.dpi_editor.text(),
+            ai_config: if self.prefs.use_vps_ai_sync {
+                None
+            } else {
+                Some(self.prefs.ai_config.clone())
+            },
         };
         self.backend.send(Command::PushCloud {
             lists_url: url.to_string(),
@@ -1287,7 +1744,16 @@ impl App {
 
     fn save_prefs(&mut self) {
         self.prefs.normalize();
-        self.prefs.save(&self.dir.join("ui-prefs.json"));
+        self.prefs
+            .save_with_lists(&self.dir.join("ui-prefs.json"), &self.dir);
+    }
+
+    fn update_ai_prefs(&mut self) {
+        self.save_prefs();
+        self.backend.send(Command::UpdateAiConfig {
+            config: self.prefs.ai_config.clone(),
+            use_vps_ai_sync: self.prefs.use_vps_ai_sync,
+        });
     }
 
     fn toast(&mut self, message: impl Into<String>) {
@@ -1365,20 +1831,22 @@ impl App {
             Tab::Routing => self.view_routing(),
             Tab::Config => self.view_config(),
             Tab::Settings => self.view_settings(),
+            Tab::Ai => self.view_ai(),
         };
 
         let slide_y = ((1.0 - ease_out_cubic(self.tab_anim)) * p.px(10.0) * self.tab_dir).round();
         let main_pad = p.px(24.0);
+        let top_pad = if self.tab == Tab::Ai { 0.0 } else { main_pad };
         let main_padding = if slide_y >= 0.0 {
             Padding {
-                top: main_pad + slide_y,
+                top: top_pad + slide_y,
                 right: main_pad,
                 bottom: main_pad,
                 left: main_pad,
             }
         } else {
             Padding {
-                top: main_pad,
+                top: top_pad,
                 right: main_pad,
                 bottom: main_pad - slide_y,
                 left: main_pad,
@@ -1452,6 +1920,7 @@ impl App {
             })
             .into();
 
+        let has_modal = self.import_open || self.proc_modal_open;
         let mut layered: Element<'_, Message> = if self.import_open {
             modal(
                 base,
@@ -1477,13 +1946,17 @@ impl App {
         }
 
         if self.center_notice.is_some() {
-            layered = modal(
-                layered,
-                self.view_center_notice(),
-                1.0,
-                p,
-                Message::CloseUpdateNotice,
-            );
+            if has_modal {
+                layered = stack![layered, self.view_center_notice()].into();
+            } else {
+                layered = modal(
+                    layered,
+                    self.view_center_notice(),
+                    1.0,
+                    p,
+                    Message::CloseUpdateNotice,
+                );
+            }
         }
 
         layered
@@ -1641,6 +2114,7 @@ impl App {
             self.nav_item("Маршрутизация", Icon::Route, Tab::Routing),
             self.nav_item("Конфигурация", Icon::Terminal, Tab::Config),
             self.nav_item("Настройки", Icon::Settings, Tab::Settings),
+            self.nav_item("ИИ-агент", Icon::Spark, Tab::Ai),
         ]
         .spacing(p.px(4.0));
 
@@ -1989,7 +2463,10 @@ impl App {
             );
         }
 
-        scrollable(content).height(Fill).into()
+        scrollable(content)
+            .id("connection_tab_scroll")
+            .height(Fill)
+            .into()
     }
 
     fn view_routing(&self) -> Element<'_, Message> {
@@ -2210,10 +2687,211 @@ impl App {
         .clip(true)
         .style(theme::panel);
 
-        let mut list_blocks = if p.hide_doh_notice {
-            column![smart_panel]
+        let routing_status: Element<'_, Message> = match &self.ai_routing_status {
+            Some((message, ok)) => ai_status_el(message.clone(), *ok, p),
+            None => Space::new().height(0).into(),
+        };
+        let routing_preview: Element<'_, Message> =
+            if let Some(suggestion) = &self.ai_routing_preview {
+                let mut preview_col = column![text(suggestion.explanation.clone())
+                    .font(font)
+                    .size(p.font(12.0))
+                    .style(theme::muted)
+                    .wrapping(text::Wrapping::WordOrGlyph)]
+                .spacing(p.px(6.0));
+                for block in [
+                    ai_changes_line("VPN", &suggestion.vpn_add, p),
+                    ai_changes_line("Direct DPI", &suggestion.direct_add, p),
+                    ai_changes_line("Smart DNS", &suggestion.smart_add, p),
+                    ai_changes_line("Apps +", &suggestion.apps_add, p),
+                    ai_changes_line("Apps −", &suggestion.apps_remove, p),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    preview_col = preview_col.push(block);
+                }
+                preview_col = preview_col.push(
+                    row![
+                        button(text("Применить").font(font).size(p.font(12.0)))
+                            .padding([p.px(6.0), p.px(12.0)])
+                            .style(theme::primary_btn)
+                            .on_press(Message::AiApplyRoutingPreview),
+                        button(text("Скрыть").font(font).size(p.font(12.0)))
+                            .padding([p.px(6.0), p.px(12.0)])
+                            .style(theme::quiet_btn)
+                            .on_press(Message::AiDismissRoutingPreview),
+                    ]
+                    .spacing(p.px(8.0))
+                    .align_y(Center),
+                );
+                container(preview_col)
+                    .width(Fill)
+                    .padding(p.px(12.0))
+                    .style(theme::log_box)
+                    .into()
+            } else {
+                Space::new().height(0).into()
+            };
+
+        let ai_routing_panel = container(
+            column![
+                text("Умный ИИ-помощник").font(font).size(p.font(14.0)),
+                text("Опишите задачу обычными словами: «YouTube через VPN», «Discord напрямую», «Добавь Telegram в туннель» — ИИ предложит изменения маршрутизации и приложений.")
+                    .font(font)
+                    .size(p.font(12.0))
+                    .style(theme::muted)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                row![
+                    text_input(
+                        "Например: YouTube через VPN, Discord напрямую…",
+                        &self.ai_routing_input
+                    )
+                    .font(font)
+                    .size(p.font(13.0))
+                    .padding(p.px(8.0))
+                    .style(theme::dark_input)
+                    .on_input(Message::AiRoutingInputChanged)
+                    .on_submit(Message::AiRoutingSuggest)
+                    .width(Fill),
+                    button(text("Подобрать").font(font).size(p.font(12.0)))
+                        .padding([p.px(8.0), p.px(12.0)])
+                        .style(theme::secondary_btn)
+                        .on_press(Message::AiRoutingSuggest),
+                    button(text("Починить сервис").font(font).size(p.font(12.0)))
+                        .padding([p.px(8.0), p.px(12.0)])
+                        .style(theme::secondary_btn)
+                        .on_press(Message::AiRepairService),
+                ]
+                .spacing(p.px(8.0))
+                .align_y(Center),
+                routing_status,
+                routing_preview,
+            ]
+            .spacing(p.px(10.0)),
+        )
+        .width(Fill)
+        .padding(p.px(20.0))
+        .clip(true)
+        .style(theme::panel);
+
+        let tail_status: Element<'_, Message> = match &self.ai_tail_status {
+            Some((message, ok)) => ai_status_el(message.clone(), *ok, p),
+            None => Space::new().height(0).into(),
+        };
+        let tail_preview: Element<'_, Message> = if let Some(tail) = &self.ai_tail_preview {
+            let dependencies = if tail.dependencies.is_empty() {
+                "—".to_string()
+            } else {
+                tail.dependencies.join(", ")
+            };
+            let safe = if tail.safe_dependencies.is_empty() {
+                "—".to_string()
+            } else {
+                tail.safe_dependencies.join(", ")
+            };
+            let blocked = if tail.blocked_root_cdns.is_empty() {
+                "—".to_string()
+            } else {
+                tail.blocked_root_cdns.join(", ")
+            };
+            let can_apply =
+                !tail.safe_dependencies.is_empty() && matches!(tail.verdict.trim(), "vpn" | "dpi");
+            let mut apply_tail = button(text("Применить").font(font).size(p.font(12.0)))
+                .padding([p.px(6.0), p.px(12.0)])
+                .style(theme::primary_btn);
+            if can_apply {
+                apply_tail = apply_tail.on_press(Message::AiApplyTailPreview);
+            }
+            container(
+                column![
+                    text(format!(
+                        "Сервис: {} · вердикт: {}",
+                        tail.service, tail.verdict
+                    ))
+                    .font(font)
+                    .size(p.font(13.0)),
+                    text(format!("Причина: {}", tail.reason))
+                        .font(font)
+                        .size(p.font(12.0))
+                        .style(theme::muted)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(format!("Зависимости: {dependencies}"))
+                        .font(iced::Font::MONOSPACE)
+                        .size(p.font(12.0))
+                        .style(theme::muted)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(format!("Безопасные: {safe}"))
+                        .font(iced::Font::MONOSPACE)
+                        .size(p.font(12.0))
+                        .style(theme::muted)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(format!("Заблокированные root CDN: {blocked}"))
+                        .font(iced::Font::MONOSPACE)
+                        .size(p.font(12.0))
+                        .style(theme::subtle)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    row![
+                        apply_tail,
+                        button(text("Скрыть").font(font).size(p.font(12.0)))
+                            .padding([p.px(6.0), p.px(12.0)])
+                            .style(theme::quiet_btn)
+                            .on_press(Message::AiDismissTailPreview),
+                    ]
+                    .spacing(p.px(8.0))
+                    .align_y(Center),
+                ]
+                .spacing(p.px(6.0)),
+            )
+            .width(Fill)
+            .padding(p.px(12.0))
+            .style(theme::log_box)
+            .into()
         } else {
-            column![doh_notice, smart_panel]
+            Space::new().height(0).into()
+        };
+
+        let ai_tail_panel = container(
+            column![
+                text("Хвосты сервисов (Tail Resolver)").font(font).size(p.font(14.0)),
+                text("ИИ найдёт зависимые домены сервиса, отфильтрует корневые CDN и предложит добавить безопасные домены в VPN или прямой DPI-обход.")
+                    .font(font)
+                    .size(p.font(12.0))
+                    .style(theme::muted)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                row![
+                    text_input(
+                        "rutracker.org, discord.com или запрос «как открыть сервис…»",
+                        &self.ai_tail_input
+                    )
+                    .font(font)
+                    .size(p.font(13.0))
+                    .padding(p.px(8.0))
+                    .style(theme::dark_input)
+                    .on_input(Message::AiTailInputChanged)
+                    .on_submit(Message::AiTailResolve)
+                    .width(Fill),
+                    button(text("Найти хвост").font(font).size(p.font(12.0)))
+                        .padding([p.px(8.0), p.px(12.0)])
+                        .style(theme::secondary_btn)
+                        .on_press(Message::AiTailResolve),
+                ]
+                .spacing(p.px(8.0))
+                .align_y(Center),
+                tail_status,
+                tail_preview,
+            ]
+            .spacing(p.px(10.0)),
+        )
+        .width(Fill)
+        .padding(p.px(20.0))
+        .clip(true)
+        .style(theme::panel);
+
+        let mut list_blocks = if p.hide_doh_notice {
+            column![ai_routing_panel, ai_tail_panel, smart_panel]
+        } else {
+            column![ai_routing_panel, ai_tail_panel, doh_notice, smart_panel]
         }
         .spacing(p.px(16.0));
         if stack_columns {
@@ -2237,10 +2915,15 @@ impl App {
             left: 0.0,
         });
 
-        column![header, scrollable(scroll_content).height(Fill)]
-            .spacing(p.px(16.0))
-            .height(Fill)
-            .into()
+        column![
+            header,
+            scrollable(scroll_content)
+                .id("routing_tab_scroll")
+                .height(Fill)
+        ]
+        .spacing(p.px(16.0))
+        .height(Fill)
+        .into()
     }
 
     fn preset_btn<'a>(&'a self, label: &'a str, target: &'a str) -> Element<'a, Message> {
@@ -2422,6 +3105,100 @@ impl App {
             }
         };
 
+        let mut doctor_btn = button(text("ИИ-доктор сети").font(font).size(p.font(12.0)))
+            .padding([p.px(4.0), p.px(12.0)])
+            .style(theme::secondary_btn);
+        if !self.ai_diag_running {
+            doctor_btn = doctor_btn.on_press(Message::AiDiagnose);
+        }
+        let doctor_hint = if self.ai_diag_running {
+            "Сбор диагностики сети…".to_string()
+        } else {
+            "Анализ адаптеров, DNS 127.0.0.1:53, ping 10.66.66.1 и журналов".to_string()
+        };
+        let doctor_row = row![
+            doctor_btn,
+            text(doctor_hint)
+                .font(font)
+                .size(p.font(12.0))
+                .style(theme::subtle)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(p.px(12.0))
+        .align_y(Center);
+
+        let diag_card: Element<'_, Message> = match &self.ai_diag_result {
+            Some(Ok(diag)) => {
+                let (severity_label, severity_color) = match diag.severity.as_str() {
+                    "ok" => ("OK", theme::t2()),
+                    "warn" => ("Внимание", theme::warn()),
+                    "error" => ("Ошибка", theme::err()),
+                    other => (other, theme::t2()),
+                };
+                let mut diag_col = column![
+                    row![
+                        text("ИИ-доктор сети").font(font).size(p.font(13.0)),
+                        text(severity_label)
+                            .font(iced::Font::MONOSPACE)
+                            .size(p.font(12.0))
+                            .style(move |_: &Theme| text::Style {
+                                color: Some(severity_color),
+                            }),
+                    ]
+                    .spacing(p.px(8.0))
+                    .align_y(Center),
+                    text(diag.summary.clone())
+                        .font(font)
+                        .size(p.font(12.0))
+                        .style(theme::muted)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(p.px(6.0));
+                if let Some(root) = &diag.root_cause {
+                    diag_col = diag_col.push(
+                        text(format!("Причина: {root}"))
+                            .font(font)
+                            .size(p.font(12.0))
+                            .style(theme::muted)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    );
+                }
+                if !diag.actions.is_empty() {
+                    diag_col = diag_col.push(
+                        text("Рекомендации:")
+                            .font(font)
+                            .size(p.font(12.0))
+                            .style(theme::muted),
+                    );
+                    for action in &diag.actions {
+                        diag_col = diag_col.push(
+                            text(format!("• {action}"))
+                                .font(font)
+                                .size(p.font(12.0))
+                                .style(theme::muted)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        );
+                    }
+                }
+                container(diag_col)
+                    .width(Fill)
+                    .padding(p.px(12.0))
+                    .style(theme::log_box)
+                    .into()
+            }
+            Some(Err(error)) => container(
+                text(error.clone())
+                    .font(font)
+                    .size(p.font(12.0))
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .width(Fill)
+            .padding(p.px(12.0))
+            .style(theme::error_box)
+            .into(),
+            None => Space::new().height(0).into(),
+        };
+
         let logs_panel = container(
             column![
                 row![
@@ -2446,6 +3223,8 @@ impl App {
                 ]
                 .spacing(p.px(8.0))
                 .align_y(Center),
+                doctor_row,
+                diag_card,
                 container(
                     scrollable(
                         container(
@@ -2575,6 +3354,24 @@ impl App {
                 .into(),
         };
 
+        let mut trainer_btn = button(
+            text("ИИ-тренер стратегий (автотест + откат)")
+                .font(font)
+                .size(p.font(12.0)),
+        )
+        .padding([p.px(6.0), p.px(12.0)])
+        .style(theme::secondary_btn);
+        if !self.ai_dpi_running {
+            trainer_btn = trainer_btn.on_press(Message::AiTrainDpi);
+        }
+        let trainer_status: Element<'_, Message> = match &self.ai_dpi_status {
+            Some((message, ok)) => ai_status_el(message.clone(), *ok, p),
+            None => Space::new().height(0).into(),
+        };
+        let ai_trainer_row = row![trainer_btn, container(trainer_status).width(Fill)]
+            .spacing(p.px(12.0))
+            .align_y(Center);
+
         let mut apply_btn = button(text("Сохранить и применить").font(font).size(p.font(13.0)))
             .padding([p.px(8.0), p.px(16.0)])
             .style(theme::primary_btn);
@@ -2618,6 +3415,7 @@ impl App {
                 .spacing(p.px(12.0))
                 .align_y(Center),
                 status_bar,
+                ai_trainer_row,
                 editor_box,
             ]
             .spacing(p.px(12.0)),
@@ -2801,8 +3599,20 @@ impl App {
                     left: 0.0,
                 }),
         )
+        .id("settings_tab_scroll")
         .height(Fill)
         .into()
+    }
+
+    fn view_ai(&self) -> Element<'_, Message> {
+        crate::ai_view::view_ai(crate::ai_view::AiViewData {
+            prefs: &self.prefs,
+            models: &self.ai_models,
+            models_error: self.ai_models_error.as_deref(),
+            test_result: self.ai_test_result.as_ref(),
+            prompt_tab: self.ai_prompt_tab,
+            prompt_editors: &self.ai_prompt_editors,
+        })
     }
 
     fn editor_panel<'a>(
@@ -3019,7 +3829,7 @@ impl App {
                 .size(p.font(12.0))
                 .style(theme::muted),
             Space::new().width(Fill),
-            text(concat!("v", env!("CARGO_PKG_VERSION")))
+            text(format!("v{} · Z-Guardian", env!("CARGO_PKG_VERSION")))
                 .font(iced::Font::MONOSPACE)
                 .size(p.font(12.0)),
         ]
@@ -3221,22 +4031,24 @@ fn modal<'a>(
 ) -> Element<'a, Message> {
     let eased = ease_out_cubic(anim);
     let lift = ((1.0 - eased) * p.px(10.0)).round();
-    stack![
-        base,
-        opaque(
-            mouse_area(
-                iced::widget::center(
-                    column![Space::new().height(lift), opaque(content)].spacing(0),
-                )
-                .style(move |_| container::Style {
-                    background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.68 * eased).into()),
-                    ..container::Style::default()
-                })
-            )
-            .on_press(on_backdrop)
-        )
-    ]
-    .into()
+    let backdrop = mouse_area(
+        container(Space::new().width(Fill).height(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| container::Style {
+                background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.68 * eased).into()),
+                ..container::Style::default()
+            }),
+    )
+    .on_press(on_backdrop);
+    let dialog = iced::widget::center(
+        column![
+            Space::new().height(lift),
+            mouse_area(content).on_press(Message::Noop),
+        ]
+        .spacing(0),
+    );
+    stack![base, backdrop, dialog].into()
 }
 
 fn font_offset_label(value: i8) -> String {
@@ -3418,6 +4230,7 @@ fn tab_index(t: Tab) -> i32 {
         Tab::Routing => 1,
         Tab::Config => 2,
         Tab::Settings => 3,
+        Tab::Ai => 4,
     }
 }
 
@@ -3459,6 +4272,79 @@ fn clean_lines(text: &str) -> Vec<String> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::to_string)
         .collect()
+}
+
+fn ai_prompt_editors_from(cfg: &AiConfig) -> [text_editor::Content; 4] {
+    [
+        editor_content(&cfg.prompts.tail_resolver),
+        editor_content(&cfg.prompts.dpi_trainer),
+        editor_content(&cfg.prompts.routing_assistant),
+        editor_content(&cfg.prompts.network_doctor),
+    ]
+}
+
+fn sync_ai_prefs_from_vps(prefs: &mut UiPrefs, dir: &Path) -> bool {
+    let Ok(mut synced) = zguard_core::load_ai_config(dir) else {
+        return false;
+    };
+    if !prefs.should_apply_vps_ai(&synced) {
+        return false;
+    }
+    synced.normalize();
+    synced.enabled = prefs.ai_config.enabled;
+    prefs.ai_config = synced;
+    true
+}
+
+fn ai_prompt_mut(cfg: &mut AiConfig, index: usize) -> &mut String {
+    match index {
+        0 => &mut cfg.prompts.tail_resolver,
+        1 => &mut cfg.prompts.dpi_trainer,
+        2 => &mut cfg.prompts.routing_assistant,
+        _ => &mut cfg.prompts.network_doctor,
+    }
+}
+
+fn ai_status_el(message: String, ok: bool, p: &UiPrefs) -> Element<'static, Message> {
+    let font = p.ui_font();
+    let size = p.font(12.0);
+    if ok {
+        text(message)
+            .font(font)
+            .size(size)
+            .style(theme::muted)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .into()
+    } else {
+        text(message)
+            .font(font)
+            .size(size)
+            .style(|_: &Theme| text::Style {
+                color: Some(theme::err()),
+            })
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .into()
+    }
+}
+
+fn ai_changes_line(
+    label: &str,
+    items: &[String],
+    p: &UiPrefs,
+) -> Option<Element<'static, Message>> {
+    if items.is_empty() {
+        return None;
+    }
+    let font = p.ui_font();
+    let size = p.font(12.0);
+    Some(
+        text(format!("{label}: {}", items.join(", ")))
+            .font(font)
+            .size(size)
+            .style(theme::muted)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .into(),
+    )
 }
 
 fn write_lines(path: &Path, lines: &[String]) -> std::io::Result<()> {

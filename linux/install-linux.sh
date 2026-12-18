@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Z-Guard Linux desktop installer (Ubuntu/Debian, Arch, Fedora).
 #
-#   sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/linux/install-linux.sh)
+#   curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/linux/install-linux.sh -o /tmp/zguard-linux.sh && sudo bash /tmp/zguard-linux.sh && rm -f /tmp/zguard-linux.sh
 #   sudo bash install-linux.sh --link 'zguard://...'
 #   sudo bash install-linux.sh --bin ./zguard-client
 #
@@ -132,8 +132,10 @@ if [ -n "$BIN" ]; then
     log "installed local binary: $BIN"
 else
     URL="https://github.com/$REPO/releases/latest/download/$SERVICE-linux-$ARCH"
+    SUMS_URL="https://github.com/$REPO/releases/latest/download/SHA256SUMS.txt"
     TMP="$(mktemp "${TMPDIR:-/tmp}/zguard-client.XXXXXX")"
-    trap 'rm -f "$TMP"' EXIT
+    SUMS_TMP="$(mktemp "${TMPDIR:-/tmp}/SHA256SUMS.XXXXXX")"
+    trap 'rm -f "$TMP" "$SUMS_TMP"' EXIT
     command -v curl >/dev/null 2>&1 || die "curl is required (or pass --bin)"
     log "downloading $URL"
     if ! curl -fsSL --retry 3 -o "$TMP" "$URL"; then
@@ -141,8 +143,23 @@ else
   (cd rust && cargo build --release -p zguard-linux)
 and rerun with:  --bin rust/target/release/zguard-client"
     fi
+    if curl -fsSL -o "$SUMS_TMP" "$SUMS_URL" 2>/dev/null; then
+        EXPECTED_SHA="$(awk -v f="$SERVICE-linux-$ARCH" \
+            '{ name = $2; sub(/^\*?\.?\//, "", name); if (name == f || name ~ ("/" f "$")) { print $1; exit } }' \
+            "$SUMS_TMP")"
+        ACTUAL_SHA="$(sha256sum "$TMP" | awk '{print $1}')"
+        if [ -z "$EXPECTED_SHA" ]; then
+            log "[WARN] $SERVICE-linux-$ARCH не найден в SHA256SUMS.txt — пропускаем проверку"
+        elif [ "$(echo "$EXPECTED_SHA" | tr '[:upper:]' '[:lower:]')" != "$ACTUAL_SHA" ]; then
+            die "SHA-256 скачанного бинарника не совпадает с SHA256SUMS.txt — установка прервана"
+        else
+            log "[OK] SHA-256 релиза сверен с SHA256SUMS.txt"
+        fi
+    else
+        log "[WARN] SHA256SUMS.txt в релизе не найден — целостность бинарника не проверена"
+    fi
     $SUDO install -m 755 "$TMP" "$BIN_DIR/$SERVICE"
-    rm -f "$TMP"
+    rm -f "$TMP" "$SUMS_TMP"
     trap - EXIT
 fi
 

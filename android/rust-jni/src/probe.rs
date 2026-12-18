@@ -46,6 +46,7 @@ const PROBE_UDP_PORTS: &[u16] = &[443];
 const TCP_SLOTS_PER_PORT: usize = 3;
 
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const UDP_STALL_TIMEOUT: Duration = Duration::from_secs(4);
 const FAIL_WINDOW: Duration = Duration::from_secs(60);
 const FAIL_THRESHOLD: usize = 2;
 
@@ -105,6 +106,7 @@ impl AutoLearn {
                 if let Ok(mut nat) = self.nat.lock() {
                     nat.promote_to_vpn(&domain);
                 }
+                let _ = self.lists.flush_auto();
             }
             Ok(false) => {}
             Err(e) => self
@@ -211,6 +213,8 @@ enum FlowEvent {
     Failed { after_hello: bool },
     /// Upstream never connected (refused / unreachable) — never counted as a block.
     ConnectFailed,
+    /// TCP SYN timed out (4s) on a DPI port (443/80) — potential blackhole, record for auto-learn.
+    SynTimeout,
 }
 
 /// A single bridged inbound TCP connection.
@@ -254,6 +258,12 @@ struct UdpSlot {
     up_tx: Option<mpsc::UnboundedSender<(Vec<u8>, IpEndpoint)>>,
     /// Aborts the current relay task when the client changes.
     abort_tx: Option<watch::Sender<bool>>,
+    /// Domain name from FakeIpNat for QUIC stall detection.
+    domain: String,
+    /// First outbound datagram timestamp for stall detection.
+    first_tx_at: Option<Instant>,
+    /// Whether we've received any reply from the upstream server.
+    got_reply: bool,
 }
 
 /// Handle given to the tunnel so it can notify the relay of a newly-allocated probe IP.
@@ -388,7 +398,7 @@ async fn run_probe_relay(
                 if let Some(fake) = fake {
                     if registered.len() < MAX_FAKES && !registered.contains_key(&fake) {
                         registered.insert(fake, true);
-                        add_listeners(fake, &mut sockets, &mut slots, &mut udp_slots);
+                        add_listeners(fake, &mut sockets, &mut slots, &mut udp_slots, &nat);
                     }
                 }
             }
@@ -440,6 +450,7 @@ async fn run_probe_relay(
                 &protect,
                 &wakeup,
                 stop.clone(),
+                &mut auto,
             );
             check_stalls(&mut flows, &mut by_id, &mut sockets, &mut auto, &logs);
 
@@ -463,6 +474,7 @@ fn add_listeners(
     sockets: &mut SocketSet,
     slots: &mut Vec<TcpSlot>,
     udp_slots: &mut Vec<UdpSlot>,
+    nat: &Arc<Mutex<FakeIpNat>>,
 ) {
     for &port in PROBE_TCP_PORTS {
         for _ in 0..TCP_SLOTS_PER_PORT {
@@ -496,6 +508,8 @@ fn add_listeners(
         };
         let _ = sock.bind(ep);
         let handle = sockets.add(sock);
+        let target = nat.lock().ok().and_then(|n| n.probe_target(fake));
+        let domain = target.map(|t| t.domain).unwrap_or_default();
         udp_slots.push(UdpSlot {
             handle,
             fake,
@@ -505,6 +519,9 @@ fn add_listeners(
             replies: Arc::new(Mutex::new(VecDeque::new())),
             up_tx: None,
             abort_tx: None,
+            domain,
+            first_tx_at: None,
+            got_reply: false,
         });
     }
 }
@@ -696,9 +713,19 @@ fn start_upstream(
         let stream = match tokio::time::timeout(Duration::from_secs(4), socket.connect(peer)).await
         {
             Ok(Ok(s)) => s,
-            Ok(Err(_)) | Err(_) => {
-                // Connect failure (refused/unreachable) — not a DPI signal.
-                let _ = ev_tx.send((id, FlowEvent::ConnectFailed));
+            Ok(Err(e)) => {
+                // Real connection error (refused/unreachable) — not a DPI signal.
+                let is_timeout = matches!(e.kind(), std::io::ErrorKind::TimedOut);
+                let _ = ev_tx.send(if is_timeout {
+                    (id, FlowEvent::SynTimeout)
+                } else {
+                    (id, FlowEvent::ConnectFailed)
+                });
+                return;
+            }
+            Err(_) => {
+                // Timeout (Elapsed) — SYN blackhole on DPI port, record for auto-learn.
+                let _ = ev_tx.send((id, FlowEvent::SynTimeout));
                 return;
             }
         };
@@ -771,6 +798,14 @@ fn handle_flow_event(
             s.abort();
             teardown(handle, flows, by_id);
         }
+        FlowEvent::SynTimeout => {
+            // SYN timeout on DPI port (443/80) — potential ISP blackhole, record for auto-learn.
+            logs.log(format!("[AUTO-DPI] {domain} SYN timeout"));
+            auto.record_failure(&domain, "SYN timeout");
+            let s = sockets.get_mut::<tcp::Socket>(handle);
+            s.abort();
+            teardown(handle, flows, by_id);
+        }
         FlowEvent::Closed { after_hello } | FlowEvent::Failed { after_hello } => {
             // A reset / clean close right after the ClientHello with no reply => block.
             let got_reply = flows.get(&handle).map(|f| f.got_reply).unwrap_or(false);
@@ -839,7 +874,9 @@ fn pump_udp(
     protect: &ProtectFd,
     wakeup: &Arc<Notify>,
     stop: watch::Receiver<bool>,
+    auto: &mut AutoLearn,
 ) {
+    let now = Instant::now();
     for slot in udp_slots.iter_mut() {
         // Promoted / expired fake: hand the slot back to the gotatun path.
         let owned = nat
@@ -853,6 +890,8 @@ fn pump_udp(
                 }
                 slot.real = slot.fake;
                 slot.last_client = None;
+                slot.first_tx_at = None;
+                slot.got_reply = false;
             }
             continue;
         }
@@ -892,6 +931,8 @@ fn pump_udp(
                 slot.up_tx = Some(up_tx.clone());
                 slot.abort_tx = Some(abort_tx);
                 slot.real = real;
+                slot.first_tx_at = None;
+                slot.got_reply = false;
                 start_upstream_udp(
                     real,
                     slot.port,
@@ -904,22 +945,50 @@ fn pump_udp(
                 );
             }
             slot.last_client = Some(client);
+            if slot.first_tx_at.is_none() {
+                slot.first_tx_at = Some(now);
+            }
             let _ = slot.up_tx.as_ref().map(|tx| tx.send((data, client)));
         }
 
         // 2. Push relayed upstream replies back into the app-side smoltcp socket.
+        let mut got_any_reply = false;
         loop {
             let next = {
                 let mut q = slot.replies.lock().unwrap_or_else(|e| e.into_inner());
                 q.pop_front()
             };
             let Some((data, client)) = next else { break };
+            got_any_reply = true;
             let sent = sockets
                 .get_mut::<udp::Socket>(slot.handle)
                 .send_slice(&data, client)
                 .is_ok();
             if !sent {
                 break;
+            }
+        }
+        if got_any_reply {
+            slot.got_reply = true;
+        }
+
+        // 3. QUIC stall detection: if we've sent data but received no reply within
+        //    UDP_STALL_TIMEOUT, abort the slot and record a DPI failure for auto-learn.
+        if slot.first_tx_at.is_some() && !slot.got_reply {
+            if let Some(first_tx) = slot.first_tx_at {
+                if now.duration_since(first_tx) > UDP_STALL_TIMEOUT {
+                    if !slot.domain.is_empty() {
+                        auto.record_failure(&slot.domain, "QUIC stall");
+                    }
+                    if let Some(a) = slot.abort_tx.take() {
+                        let _ = a.send(true);
+                    }
+                    slot.up_tx = None;
+                    slot.first_tx_at = None;
+                    slot.got_reply = false;
+                    slot.real = slot.fake;
+                    slot.last_client = None;
+                }
             }
         }
     }

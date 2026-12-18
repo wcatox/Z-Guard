@@ -13,18 +13,30 @@ use tokio::sync::{mpsc as tokio_mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use zguard_core::ai::{
+    diagnose_network, list_ai_models, resolve_tail, suggest_dpi_candidates, suggest_routing,
+    test_ai_connection, AdapterInfo, DnsBindInfo, DpiCandidate, DpiTelemetryLog,
+    NetworkDiagSnapshot, NetworkDiagnosis, PingInfo, RoutingSuggestion, TailResolution,
+};
 use zguard_core::dns::{build_a_query, extract_a_answers, SmartResolver};
 use zguard_core::lists::{AUTO_FILE, DIRECT_FILE, SMART_FILE, VPN_FILE};
-use zguard_core::sync::CloudSync;
+use zguard_core::sync::{CloudSync, AI_CONFIG_FILE};
 use zguard_core::{
-    is_unsafe_ip, parse_cidr, DnsConfig, DnsMetrics, DnsProxy, ListStore, LogBuffer, RoutingMode,
-    SmartMode, TransportMode,
+    is_unsafe_ip, load_ai_config, parse_cidr, DnsConfig, DnsMetrics, DnsProxy, ListStore,
+    LogBuffer, RoutingMode, SmartMode, TransportMode,
 };
-use zguard_dpi::{DpiConfig, DpiEngine, RawFailHook, DEFAULT_DPI_CONFIG_LUA, DPI_CONFIG_FILE};
-use zguard_proto::{AppConfig, CloudBundle, Profile};
+use zguard_dpi::{
+    DpiConfig, DpiEngine, DpiStrategy, RawFailHook, DEFAULT_DPI_CONFIG_LUA, DPI_CONFIG_FILE,
+};
+use zguard_proto::{AiConfig, AppConfig, CloudBundle, Profile, Transport};
 use zguard_windows::tun::detect_lan;
-use zguard_windows::{flush_dns, restore_dns, set_dns, start_tunnel, WindowsTunnel};
+use zguard_windows::{
+    flush_dns, list_running_processes, restore_dns, set_dns, start_tunnel, start_tunnel_with_port,
+    WindowsTunnel,
+};
 use zguard_windows::{process_for_tcp_flow, remote_ips_for_apps};
+
+use crate::prefs::UiPrefs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineState {
@@ -53,6 +65,13 @@ pub enum BackendEvent {
     AutoListUpdated(String),
     AppAutoAdded(String),
     ListsSynced,
+    AiTestResult(Result<String, String>),
+    AiModelsLoaded(Result<Vec<String>, String>),
+    AiTailResult(Result<TailResolution, String>),
+    AiDpiResult(Result<String, String>),
+    AiRoutingPreview(Result<RoutingSuggestion, String>),
+    AiDiagResult(Result<NetworkDiagnosis, String>),
+    AiListsApplied,
 }
 
 pub enum Command {
@@ -63,6 +82,19 @@ pub enum Command {
     Disconnect,
     ReloadRules,
     UpdateConfig(AppConfig),
+    UpdateAiConfig {
+        config: AiConfig,
+        use_vps_ai_sync: bool,
+    },
+    AiTest(AiConfig),
+    AiFetchModels(AiConfig),
+    AiResolveTail(String),
+    AiApplyTail(TailResolution),
+    AiTrainDpi,
+    AiDpiCandidates(Result<Vec<DpiCandidate>, String>),
+    AiSuggestRouting(String),
+    AiApplyRouting(RoutingSuggestion),
+    AiDiagnose,
     AutoAddApp {
         exe: String,
         reason: String,
@@ -120,6 +152,459 @@ pub fn ensure_dpi_config_file(dir: &Path) -> String {
             let _ = std::fs::write(&path, DEFAULT_DPI_CONFIG_LUA);
             DEFAULT_DPI_CONFIG_LUA.to_string()
         }
+    }
+}
+
+fn read_list_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+fn append_unique_lines(path: &Path, lines: &[String]) -> Result<usize> {
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let mut existing = read_list_lines(path);
+    let mut added_lines = Vec::new();
+    for line in lines {
+        let normalized = line.trim().to_ascii_lowercase();
+        if normalized.is_empty() || normalized.starts_with('#') {
+            continue;
+        }
+        if !existing
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(&normalized))
+        {
+            existing.push(normalized.clone());
+            added_lines.push(normalized);
+        }
+    }
+    if !added_lines.is_empty() {
+        let mut out = raw;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        for line in &added_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        std::fs::write(path, out).with_context(|| format!("write {}", path.display()))?;
+    }
+    Ok(added_lines.len())
+}
+
+fn apply_tail_resolution(dir: &Path, tail: &TailResolution) -> Result<usize> {
+    let target = match tail.verdict.trim().to_ascii_lowercase().as_str() {
+        "vpn" => VPN_FILE,
+        "dpi" => DIRECT_FILE,
+        _ => return Ok(0),
+    };
+    append_unique_lines(&dir.join(target), &tail.safe_dependencies)
+}
+
+fn apply_routing_suggestion(dir: &Path, suggestion: &RoutingSuggestion) -> Result<usize> {
+    let mut changed = 0usize;
+    changed += append_unique_lines(&dir.join(VPN_FILE), &suggestion.vpn_add)?;
+    changed += append_unique_lines(&dir.join(DIRECT_FILE), &suggestion.direct_add)?;
+    changed += append_unique_lines(&dir.join(SMART_FILE), &suggestion.smart_add)?;
+    if !suggestion.apps_add.is_empty() || !suggestion.apps_remove.is_empty() {
+        let cfg_path = dir.join("app-config.json");
+        let mut cfg = AppConfig::load(&cfg_path).unwrap_or_default();
+        let before = cfg.apps.clone();
+        for exe in &suggestion.apps_remove {
+            cfg.apps.retain(|a| !a.eq_ignore_ascii_case(exe.trim()));
+        }
+        for exe in &suggestion.apps_add {
+            let mut value = exe.trim().to_ascii_lowercase();
+            if value.is_empty() {
+                continue;
+            }
+            if !value.ends_with(".exe") {
+                value.push_str(".exe");
+            }
+            if !cfg.apps.iter().any(|a| a.eq_ignore_ascii_case(&value)) {
+                cfg.apps.push(value);
+            }
+        }
+        cfg.apps.sort();
+        cfg.apps.dedup();
+        if cfg.apps != before {
+            cfg.save(&cfg_path)?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+fn effective_ai_config(local: &Option<(AiConfig, bool)>, dir: &Path) -> Option<AiConfig> {
+    let (cfg, use_vps) = match local {
+        Some((cfg, use_vps)) => (cfg.clone(), *use_vps),
+        None => {
+            let prefs = UiPrefs::load(&dir.join("ui-prefs.json"));
+            (prefs.ai_config, prefs.use_vps_ai_sync)
+        }
+    };
+    let mut resolved = cfg;
+    resolved.normalize();
+    if use_vps {
+        if let Ok(mut synced) = load_ai_config(dir) {
+            if !synced.api_key.trim().is_empty() {
+                synced.normalize();
+                synced.enabled = resolved.enabled;
+                return Some(synced);
+            }
+        }
+    }
+    Some(resolved)
+}
+
+/// Конфиг из UI имеет приоритет; disk `ai-config.json` подмешивается только
+/// если ключ пуст И включена синхронизация с панелью.
+fn resolve_ui_ai_config(
+    mut config: AiConfig,
+    ai_prefs: &Option<(AiConfig, bool)>,
+    dir: &Path,
+) -> AiConfig {
+    let use_vps = ai_prefs
+        .as_ref()
+        .map(|(_, use_vps)| *use_vps)
+        .unwrap_or_else(|| UiPrefs::load(&dir.join("ui-prefs.json")).use_vps_ai_sync);
+    if config.api_key.trim().is_empty() && use_vps {
+        if let Ok(synced) = load_ai_config(dir) {
+            if !synced.api_key.trim().is_empty() {
+                config = synced;
+            }
+        }
+    }
+    config.normalize();
+    config
+}
+
+/// Отпечаток содержимого списков и `ai-config.json` — чтобы не слать
+/// `ListsSynced`, когда файлы фактически не изменились.
+fn lists_state_fingerprint(dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for name in [
+        VPN_FILE,
+        DIRECT_FILE,
+        SMART_FILE,
+        AUTO_FILE,
+        DPI_CONFIG_FILE,
+        AI_CONFIG_FILE,
+    ] {
+        let bytes = std::fs::read(dir.join(name)).unwrap_or_default();
+        bytes.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn benchmark_targets(dir: &Path) -> Vec<String> {
+    let mut targets: Vec<String> = read_list_lines(&dir.join(DIRECT_FILE))
+        .into_iter()
+        .filter(|d| {
+            d.contains('.')
+                && !d.contains('*')
+                && !d.contains('/')
+                && !d.ends_with(".ru")
+                && !d.ends_with(".su")
+                && !d.ends_with(".by")
+                && !d.ends_with(".kz")
+        })
+        .take(2)
+        .collect();
+    for fallback in ["youtube.com", "discord.com"] {
+        if targets.len() >= 2 {
+            break;
+        }
+        if !targets.iter().any(|t| t.eq_ignore_ascii_case(fallback)) {
+            targets.push(fallback.to_string());
+        }
+    }
+    targets
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ProbeSummary {
+    successes: u32,
+    targets: u32,
+    bytes: u64,
+    avg_latency_ms: u64,
+}
+
+async fn direct_tls_probe(host: &str) -> (bool, u64, u64) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let started = Instant::now();
+    let lookup = timeout(Duration::from_secs(2), tokio::net::lookup_host((host, 443))).await;
+    let Ok(Ok(addrs)) = lookup else {
+        return (false, started.elapsed().as_millis() as u64, 0);
+    };
+    let Some(addr) = addrs.into_iter().find(SocketAddr::is_ipv4) else {
+        return (false, started.elapsed().as_millis() as u64, 0);
+    };
+    let Ok(Ok(mut stream)) = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await else {
+        return (false, started.elapsed().as_millis() as u64, 0);
+    };
+    let latency = started.elapsed().as_millis() as u64;
+    let io = timeout(Duration::from_millis(1500), async {
+        stream
+            .write_all(zguard_dpi::assets::TLS_CLIENT_HELLO)
+            .await?;
+        stream.flush().await?;
+        let mut total = 0u64;
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n as u64;
+                    if total >= 16_384 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        Ok::<u64, std::io::Error>(total)
+    })
+    .await;
+    let bytes = match io {
+        Ok(Ok(n)) => n,
+        _ => 0,
+    };
+    (bytes > 0, latency, bytes)
+}
+
+async fn run_dpi_benchmark(targets: &[String]) -> ProbeSummary {
+    let mut summary = ProbeSummary {
+        successes: 0,
+        targets: targets.len() as u32,
+        bytes: 0,
+        avg_latency_ms: 0,
+    };
+    let mut total_latency = 0u64;
+    for host in targets {
+        let (ok, latency, bytes) = direct_tls_probe(host).await;
+        if ok {
+            summary.successes += 1;
+            total_latency += latency;
+        }
+        summary.bytes += bytes;
+    }
+    summary.avg_latency_ms = if summary.successes > 0 {
+        total_latency / u64::from(summary.successes)
+    } else {
+        0
+    };
+    summary
+}
+
+fn probe_is_better(candidate: &ProbeSummary, baseline: &ProbeSummary) -> bool {
+    if candidate.successes != baseline.successes {
+        return candidate.successes > baseline.successes;
+    }
+    if candidate.bytes > baseline.bytes {
+        let baseline_lat = baseline.avg_latency_ms.max(50);
+        return candidate.avg_latency_ms <= baseline_lat.saturating_mul(3) + 250;
+    }
+    candidate.successes > 0
+        && candidate.bytes >= baseline.bytes
+        && candidate.avg_latency_ms.saturating_add(50) < baseline.avg_latency_ms
+}
+
+fn restart_dpi(
+    s: &mut Session,
+    strategy_text: &str,
+    lists_dir: &Path,
+    cmd_tx: &tokio_mpsc::UnboundedSender<Command>,
+    logs: &Arc<LogBuffer>,
+    label: String,
+) -> Result<()> {
+    if let Some(mut old) = s.dpi.take() {
+        old.stop();
+    }
+    let engine = DpiEngine::start(
+        DpiConfig {
+            wg_if_index: s.tunnel.if_index,
+            vps_ip: s.vps_ip,
+            lists_dir: lists_dir.to_path_buf(),
+            strategy_text: strategy_text.to_string(),
+            list_store: Some(s.lists.clone()),
+            routes: Some(s.tunnel.routes()),
+            ip_cache: Some(s.ip_cache.clone()),
+            on_raw_fail: Some(raw_fail_hook(cmd_tx)),
+            telemetry: Some(s.telemetry.clone()),
+            current_strategy_label: label,
+        },
+        logs.clone(),
+    )?;
+    s.dpi = Some(engine);
+    Ok(())
+}
+
+fn sanitized_log_tail(logs: &LogBuffer) -> String {
+    let lines = logs.snapshot();
+    let start = lines.len().saturating_sub(30);
+    let joined = lines[start..].join("\n");
+    DpiTelemetryLog::redact_secrets(&joined)
+        .chars()
+        .take(4000)
+        .collect()
+}
+
+fn collect_adapters() -> Vec<AdapterInfo> {
+    let script = r#"$items = @(); Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { $a = $_; $ips = @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue); $routes = @(Get-NetRoute -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue); $dns = @((Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses); $ip = if ($ips.Count -gt 0) { [string]$ips[0].IPAddress } else { '' }; if ($ip) { $items += [pscustomobject]@{ name = [string]$a.Name; ip = $ip; gateway = if ($routes.Count -gt 0) { [string]$routes[0].NextHop } else { $null }; mtu = [int]$a.MtuSize; dns_servers = @($dns) } } }; if ($items.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($items) -Compress }"#;
+    let mut command = std::process::Command::new("powershell.exe");
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ]);
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let Ok(out) = command.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let value: serde_json::Value = match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    let items = match value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(_) => vec![value],
+        _ => return Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let name = item["name"].as_str()?.to_string();
+            let ip = item["ip"].as_str().unwrap_or("").to_string();
+            if ip.is_empty() {
+                return None;
+            }
+            let gateway = item["gateway"]
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != "0.0.0.0")
+                .map(str::to_string);
+            let mtu = item["mtu"].as_u64().unwrap_or(1500) as u16;
+            let dns_servers = item["dns_servers"]
+                .as_array()
+                .map(|servers| {
+                    servers
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(AdapterInfo {
+                name,
+                ip,
+                gateway,
+                mtu,
+                dns_servers,
+            })
+        })
+        .collect()
+}
+
+fn detect_conflicting_tuns(adapters: &[AdapterInfo]) -> Vec<String> {
+    let suspicious_names = [
+        "tun",
+        "wintun",
+        "wireguard",
+        "openvpn",
+        "amnezia",
+        "outline",
+        "sing-box",
+        "singbox",
+        "clash",
+        "v2ray",
+        "nekoray",
+        "hiddify",
+        "tailscale",
+        "zerotier",
+        "radmin",
+        "warp",
+    ];
+    let mut conflicts = Vec::new();
+    for adapter in adapters {
+        let lower = adapter.name.to_ascii_lowercase();
+        if lower.contains("z-guard") || lower.contains("zguard") || lower == "wg0" {
+            continue;
+        }
+        let ip = adapter.ip.as_str();
+        let special_ip = ip.starts_with("198.18.")
+            || ip.starts_with("172.18.")
+            || ip.starts_with("172.19.")
+            || ip.starts_with("100.64.")
+            || ip.starts_with("100.100.");
+        let suspicious_name = suspicious_names.iter().any(|n| lower.contains(n));
+        if special_ip || suspicious_name {
+            conflicts.push(format!("{} ({})", adapter.name, adapter.ip));
+        }
+    }
+    conflicts
+}
+
+async fn probe_local_dns() -> DnsBindInfo {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 53));
+    let query = build_a_query("example.com");
+    let socket = match tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            return DnsBindInfo {
+                port: 53,
+                success: false,
+                error: Some(format!("не удалось открыть UDP-сокет: {error}")),
+            };
+        }
+    };
+    if let Err(error) = socket.send_to(&query, addr).await {
+        return DnsBindInfo {
+            port: 53,
+            success: false,
+            error: Some(format!("отправка DNS-запроса на 127.0.0.1:53: {error}")),
+        };
+    }
+    let mut buf = [0u8; 512];
+    match timeout(Duration::from_millis(700), socket.recv_from(&mut buf)).await {
+        Ok(Ok((n, _))) if n > 0 => DnsBindInfo {
+            port: 53,
+            success: true,
+            error: None,
+        },
+        Ok(Ok(_)) => DnsBindInfo {
+            port: 53,
+            success: false,
+            error: Some("пустой ответ DNS 127.0.0.1:53".into()),
+        },
+        Ok(Err(error)) => DnsBindInfo {
+            port: 53,
+            success: false,
+            error: Some(format!("ошибка приёма DNS: {error}")),
+        },
+        Err(_) => DnsBindInfo {
+            port: 53,
+            success: false,
+            error: Some("таймаут DNS 127.0.0.1:53 (прокси не отвечает)".into()),
+        },
     }
 }
 
@@ -196,6 +681,12 @@ async fn run_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut tick_count: u64 = 0;
+    let mut last_failover: Option<Instant> = None;
+    let mut ai_prefs: Option<(AiConfig, bool)> = None;
+    let mut ai_tail_seen: HashSet<String> = read_list_lines(&lists_dir.join(AUTO_FILE))
+        .into_iter()
+        .collect();
+    let mut ai_tail_last: Option<Instant> = None;
 
     let mut last_wall = SystemTime::now();
     let mut last_mono = Instant::now();
@@ -211,6 +702,7 @@ async fn run_loop(
                         if let Some(old) = session.take() {
                             old.stop().await;
                         }
+                        last_failover = None;
                         let profile_val = *profile;
                         desired = Some((profile_val.clone(), config.clone()));
                         let endpoint = format!("{}:{}", profile_val.endpoint, profile_val.port);
@@ -242,6 +734,8 @@ async fn run_loop(
                             }
                             Err(error) => {
                                 logs.log(format!("[ENGINE] ошибка подключения: {error:#}"));
+                                let diag = error.to_string();
+                                let _ = events.send(BackendEvent::Notice(diag));
                                 let _ = events.send(BackendEvent::Status(Status {
                                     state: EngineState::Error(error.to_string()),
                                     ping_ms: None,
@@ -257,6 +751,7 @@ async fn run_loop(
                     }
                     Command::Disconnect => {
                         desired = None;
+                        last_failover = None;
                         if let Some(session_value) = session.take() {
                             session_value.stop().await;
                         }
@@ -306,31 +801,16 @@ async fn run_loop(
                             }
 
                             if strategy_changed && s.routing == RoutingMode::Split {
-                                if let Some(mut old_dpi) = s.dpi.take() {
-                                    old_dpi.stop();
-                                }
                                 let strategy_text = if new_cfg.stream_a_args.trim().is_empty() {
                                     ensure_dpi_config_file(&lists_dir)
                                 } else {
                                     new_cfg.stream_a_args.clone()
                                 };
-                                match DpiEngine::start(
-                                    DpiConfig {
-                                        wg_if_index: s.tunnel.if_index,
-                                        vps_ip: s.vps_ip,
-                                        lists_dir: lists_dir.clone(),
-                                        strategy_text,
-                                        list_store: Some(s.lists.clone()),
-                                        routes: Some(s.tunnel.routes()),
-                                        ip_cache: Some(s.ip_cache.clone()),
-                                        on_raw_fail: Some(raw_fail_hook(&cmd_tx)),
-                                    },
-                                    logs.clone(),
-                                ) {
-                                    Ok(engine) => {
-                                        s.dpi = Some(engine);
-                                        logs.log("[DPI] конфиг применён без разрыва туннеля");
-                                    }
+                                let label = DpiStrategy::parse(&strategy_text)
+                                    .map(|st| st.summary())
+                                    .unwrap_or_default();
+                                match restart_dpi(s, &strategy_text, &lists_dir, &cmd_tx, &logs, label) {
+                                    Ok(()) => logs.log("[DPI] конфиг применён без разрыва туннеля"),
                                     Err(error) => {
                                         logs.log(format!("[DPI] ошибка перезапуска: {error:#}"));
                                         let _ = events.send(BackendEvent::Notice(format!("DPI ошибка: {error}")));
@@ -355,6 +835,8 @@ async fn run_loop(
                                         }
                                         Err(error) => {
                                             logs.log(format!("[ENGINE] переподключение не удалось: {error:#}"));
+                                            let diag = error.to_string();
+                                            let _ = events.send(BackendEvent::Notice(diag));
                                             let _ = events.send(BackendEvent::Status(Status {
                                                 state: EngineState::Error(error.to_string()),
                                                 ping_ms: None,
@@ -374,6 +856,520 @@ async fn run_loop(
                                 let _ = events.send(BackendEvent::Status(s.status()));
                             }
                         }
+                    }
+                    Command::UpdateAiConfig {
+                        config,
+                        use_vps_ai_sync,
+                    } => {
+                        let mut cfg = config;
+                        cfg.normalize();
+                        ai_prefs = Some((cfg, use_vps_ai_sync));
+                    }
+                    Command::AiTest(config) => {
+                        let events_c = events.clone();
+                        let logs_c = logs.clone();
+                        let resolved = resolve_ui_ai_config(config, &ai_prefs, &lists_dir);
+                        tokio::spawn(async move {
+                            let result = test_ai_connection(&resolved)
+                                .await
+                                .map_err(|error| format!("{error:#}"));
+                            match &result {
+                                Ok(reply) => logs_c.log(format!("[AI] тест соединения OK: {reply}")),
+                                Err(error) => logs_c.log(format!("[AI] тест соединения: {error}")),
+                            }
+                            let _ = events_c.send(BackendEvent::AiTestResult(result));
+                        });
+                    }
+                    Command::AiFetchModels(config) => {
+                        let events_c = events.clone();
+                        let logs_c = logs.clone();
+                        let resolved = resolve_ui_ai_config(config, &ai_prefs, &lists_dir);
+                        tokio::spawn(async move {
+                            let result = list_ai_models(&resolved)
+                                .await
+                                .map_err(|error| format!("{error:#}"));
+                            match &result {
+                                Ok(models) => {
+                                    logs_c.log(format!("[AI] моделей получено: {}", models.len()))
+                                }
+                                Err(error) => logs_c.log(format!("[AI] список моделей: {error}")),
+                            }
+                            let _ = events_c.send(BackendEvent::AiModelsLoaded(result));
+                        });
+                    }
+                    Command::AiResolveTail(query) => {
+                        let events_c = events.clone();
+                        let logs_c = logs.clone();
+                        let resolved = effective_ai_config(&ai_prefs, &lists_dir);
+                        let existing_vpn = read_list_lines(&lists_dir.join(VPN_FILE));
+                        let existing_direct = read_list_lines(&lists_dir.join(DIRECT_FILE));
+                        tokio::spawn(async move {
+                            let Some(mut cfg) = resolved else {
+                                let _ = events_c.send(BackendEvent::AiTailResult(Err(
+                                    "ИИ не настроен".into(),
+                                )));
+                                return;
+                            };
+                            cfg.normalize();
+                            if cfg.api_key.trim().is_empty() {
+                                let _ = events_c.send(BackendEvent::AiTailResult(Err(
+                                    "Не задан API-ключ ИИ (Настройки → ИИ-агент)".into(),
+                                )));
+                                return;
+                            }
+                            let result = resolve_tail(&cfg, &query, &existing_vpn, &existing_direct)
+                                .await
+                                .map_err(|error| format!("{error:#}"));
+                            if let Ok(ref res) = result {
+                                logs_c.log(format!(
+                                    "[AI] хвост {}: verdict={} deps={} safe={}",
+                                    query,
+                                    res.verdict,
+                                    res.dependencies.len(),
+                                    res.safe_dependencies.len()
+                                ));
+                            } else if let Err(ref error) = result {
+                                logs_c.log(format!("[AI] хвост {query}: {error}"));
+                            }
+                            let _ = events_c.send(BackendEvent::AiTailResult(result));
+                        });
+                    }
+                    Command::AiApplyTail(tail) => match apply_tail_resolution(&lists_dir, &tail) {
+                        Ok(added) => {
+                            let _ = cmd_tx.send(Command::ReloadRules);
+                            let _ = events.send(BackendEvent::AiListsApplied);
+                            let msg = if added == 0 {
+                                format!("ИИ: хвост «{}» уже в списках", tail.service)
+                            } else {
+                                format!(
+                                    "ИИ: добавлено {} доменов хвоста «{}» ({})",
+                                    added, tail.service, tail.verdict
+                                )
+                            };
+                            if added > 0 {
+                                if let Some(s) = session.as_ref() {
+                                    push_cloud_soon(
+                                        &lists_dir,
+                                        &s.config,
+                                        &s.lists,
+                                        &s.lists_url,
+                                        &logs,
+                                    );
+                                }
+                            }
+                            logs.log(format!("[AI] {msg}"));
+                            let _ = events.send(BackendEvent::Notice(msg));
+                        }
+                        Err(error) => {
+                            logs.log(format!("[AI] применение хвоста: {error:#}"));
+                            let _ = events.send(BackendEvent::Notice(format!(
+                                "Ошибка применения ИИ: {error}"
+                            )));
+                        }
+                    },
+                    Command::AiTrainDpi => {
+                        let Some(s) = session.as_ref() else {
+                            let _ = events.send(BackendEvent::AiDpiResult(Err(
+                                "ИИ-тренер DPI доступен только при активном подключении VPN".into(),
+                            )));
+                            continue;
+                        };
+                        if s.routing != RoutingMode::Split {
+                            let _ = events.send(BackendEvent::AiDpiResult(Err(
+                                "ИИ-тренер DPI работает только в режиме раздельной маршрутизации"
+                                    .into(),
+                            )));
+                            continue;
+                        }
+                        let Some(mut cfg) = effective_ai_config(&ai_prefs, &lists_dir) else {
+                            let _ = events.send(BackendEvent::AiDpiResult(Err(
+                                "ИИ не настроен".into(),
+                            )));
+                            continue;
+                        };
+                        cfg.normalize();
+                        if cfg.api_key.trim().is_empty() {
+                            let _ = events.send(BackendEvent::AiDpiResult(Err(
+                                "Не задан API-ключ ИИ (Настройки → ИИ-агент)".into(),
+                            )));
+                            continue;
+                        }
+                        let telemetry_events = s.telemetry.snapshot();
+                        let current_strategy = std::fs::read_to_string(lists_dir.join(DPI_CONFIG_FILE))
+                            .unwrap_or_else(|_| ensure_dpi_config_file(&lists_dir));
+                        let logs_c = logs.clone();
+                        let tx_c = cmd_tx.clone();
+                        tokio::spawn(async move {
+                            let result = suggest_dpi_candidates(
+                                &cfg,
+                                &telemetry_events,
+                                &current_strategy,
+                            )
+                            .await
+                            .map_err(|error| format!("{error:#}"));
+                            match &result {
+                                Ok(list) => logs_c.log(format!(
+                                    "[AI] DPI-тренер предложил кандидатов: {}",
+                                    list.len()
+                                )),
+                                Err(error) => logs_c.log(format!("[AI] DPI-тренер: {error}")),
+                            }
+                            let _ = tx_c.send(Command::AiDpiCandidates(result));
+                        });
+                    }
+                    Command::AiDpiCandidates(result) => {
+                        let candidates = match result {
+                            Ok(list) => list,
+                            Err(error) => {
+                                let _ = events.send(BackendEvent::AiDpiResult(Err(error)));
+                                continue;
+                            }
+                        };
+                        let Some(s) = session.as_mut() else {
+                            let _ = events.send(BackendEvent::AiDpiResult(Err(
+                                "VPN отключён во время теста DPI".into(),
+                            )));
+                            continue;
+                        };
+                        if s.routing != RoutingMode::Split {
+                            let _ = events.send(BackendEvent::AiDpiResult(Err(
+                                "ИИ-тренер DPI работает только в режиме раздельной маршрутизации"
+                                    .into(),
+                            )));
+                            continue;
+                        }
+                        let old_strategy = std::fs::read_to_string(lists_dir.join(DPI_CONFIG_FILE))
+                            .unwrap_or_else(|_| ensure_dpi_config_file(&lists_dir));
+                        let mut valid: Vec<(DpiCandidate, String)> = Vec::new();
+                        for cand in candidates.into_iter().take(3) {
+                            match DpiStrategy::parse(&cand.config) {
+                                Ok(strategy) => valid.push((cand, strategy.summary())),
+                                Err(error) => logs.log(format!(
+                                    "[AI] кандидат DPI «{}» отклонён парсером: {error}",
+                                    cand.label
+                                )),
+                            }
+                        }
+                        if valid.is_empty() {
+                            let _ = events.send(BackendEvent::AiDpiResult(Err(
+                                "ИИ не предложил валидных стратегий DPI".into(),
+                            )));
+                            continue;
+                        }
+                        let targets = benchmark_targets(&lists_dir);
+                        logs.log(format!(
+                            "[AI] DPI-бенчмарк целей: {}",
+                            targets.join(", ")
+                        ));
+                        let baseline = run_dpi_benchmark(&targets).await;
+                        logs.log(format!(
+                            "[AI] DPI baseline: {}/{}, {} Б, {} мс",
+                            baseline.successes,
+                            baseline.targets,
+                            baseline.bytes,
+                            baseline.avg_latency_ms
+                        ));
+                        let mut best_idx: Option<usize> = None;
+                        let mut best_probe = baseline;
+                        let mut bench_lines: Vec<String> = Vec::new();
+                        for (idx, (cand, label)) in valid.iter().enumerate() {
+                            let cand_name = cand.label.clone();
+                            if let Err(error) = restart_dpi(
+                                s,
+                                &cand.config,
+                                &lists_dir,
+                                &cmd_tx,
+                                &logs,
+                                label.clone(),
+                            ) {
+                                logs.log(format!(
+                                    "[AI] DPI «{cand_name}» не запущен: {error:#}"
+                                ));
+                                bench_lines.push(format!("{cand_name}: ошибка запуска"));
+                                continue;
+                            }
+                            let probe = run_dpi_benchmark(&targets).await;
+                            let improved = probe_is_better(&probe, &best_probe);
+                            logs.log(format!(
+                                "[AI] DPI «{cand_name}» ({label}): {}/{}, {} Б, {} мс -> {}",
+                                probe.successes,
+                                probe.targets,
+                                probe.bytes,
+                                probe.avg_latency_ms,
+                                if improved { "лучше" } else { "хуже" }
+                            ));
+                            bench_lines.push(format!(
+                                "{cand_name}: {}/{} OK, {} Б, {} мс",
+                                probe.successes, probe.targets, probe.bytes, probe.avg_latency_ms
+                            ));
+                            if improved {
+                                best_idx = Some(idx);
+                                best_probe = probe;
+                            }
+                        }
+                        let mut rolled_back = false;
+                        let outcome = if let Some(idx) = best_idx {
+                            let cand = &valid[idx].0;
+                            let label = &valid[idx].1;
+                            match restart_dpi(
+                                s,
+                                &cand.config,
+                                &lists_dir,
+                                &cmd_tx,
+                                &logs,
+                                label.clone(),
+                            ) {
+                                Ok(()) => match std::fs::write(
+                                    lists_dir.join(DPI_CONFIG_FILE),
+                                    &cand.config,
+                                ) {
+                                    Ok(()) => {
+                                        s.config.stream_a_args = cand.config.clone();
+                                        if let Some((_, desired_cfg)) = desired.as_mut() {
+                                            desired_cfg.stream_a_args = cand.config.clone();
+                                        }
+                                        Ok(format!(
+                                            "ИИ-тренер DPI: применена стратегия «{}» ({}) — {}/{}, {} Б, {} мс. {}",
+                                            cand.label,
+                                            label,
+                                            best_probe.successes,
+                                            best_probe.targets,
+                                            best_probe.bytes,
+                                            best_probe.avg_latency_ms,
+                                            bench_lines.join(" | ")
+                                        ))
+                                    }
+                                    Err(error) => {
+                                        let _ = restart_dpi(
+                                            s,
+                                            &old_strategy,
+                                            &lists_dir,
+                                            &cmd_tx,
+                                            &logs,
+                                            "rollback".into(),
+                                        );
+                                        rolled_back = true;
+                                        Err(format!(
+                                            "Не удалось сохранить dpi-config.lua: {error} — выполнен откат"
+                                        ))
+                                    }
+                                },
+                                Err(error) => {
+                                    let _ = restart_dpi(
+                                        s,
+                                        &old_strategy,
+                                        &lists_dir,
+                                        &cmd_tx,
+                                        &logs,
+                                        "rollback".into(),
+                                    );
+                                    rolled_back = true;
+                                    Err(format!(
+                                        "Не удалось запустить лучшую стратегию: {error:#} — выполнен откат"
+                                    ))
+                                }
+                            }
+                        } else {
+                            let rollback_started = Instant::now();
+                            match restart_dpi(
+                                s,
+                                &old_strategy,
+                                &lists_dir,
+                                &cmd_tx,
+                                &logs,
+                                "rollback".into(),
+                            ) {
+                                Ok(()) => {
+                                    rolled_back = true;
+                                    Ok(format!(
+                                        "ИИ-тренер DPI: улучшения нет, выполнен откат к исходной стратегии за {} мс. {}",
+                                        rollback_started.elapsed().as_millis(),
+                                        bench_lines.join(" | ")
+                                    ))
+                                }
+                                Err(error) => {
+                                    rolled_back = true;
+                                    Err(format!(
+                                        "ИИ-тренер DPI: улучшения нет, но откат не удался: {error:#}"
+                                    ))
+                                }
+                            }
+                        };
+                        if rolled_back {
+                            logs.log("[AI] DPI-тренер: выполнен откат стратегии");
+                        }
+                        let _ = events.send(BackendEvent::AiDpiResult(outcome));
+                    }
+                    Command::AiSuggestRouting(text) => {
+                        let events_c = events.clone();
+                        let logs_c = logs.clone();
+                        let resolved = effective_ai_config(&ai_prefs, &lists_dir);
+                        let existing_vpn = read_list_lines(&lists_dir.join(VPN_FILE));
+                        let existing_direct = read_list_lines(&lists_dir.join(DIRECT_FILE));
+                        let existing_apps = session
+                            .as_ref()
+                            .map(|s| s.config.apps.clone())
+                            .unwrap_or_else(|| {
+                                AppConfig::load(lists_dir.join("app-config.json"))
+                                    .map(|cfg| cfg.apps)
+                                    .unwrap_or_default()
+                            });
+                        tokio::spawn(async move {
+                            let Some(mut cfg) = resolved else {
+                                let _ = events_c.send(BackendEvent::AiRoutingPreview(Err(
+                                    "ИИ не настроен".into(),
+                                )));
+                                return;
+                            };
+                            cfg.normalize();
+                            if cfg.api_key.trim().is_empty() {
+                                let _ = events_c.send(BackendEvent::AiRoutingPreview(Err(
+                                    "Не задан API-ключ ИИ (Настройки → ИИ-агент)".into(),
+                                )));
+                                return;
+                            }
+                            let running = tokio::task::spawn_blocking(|| {
+                                list_running_processes()
+                                    .into_iter()
+                                    .map(|p| p.exe)
+                                    .collect::<Vec<_>>()
+                            })
+                            .await
+                            .unwrap_or_default();
+                            let result = suggest_routing(
+                                &cfg,
+                                &text,
+                                &running,
+                                &existing_vpn,
+                                &existing_direct,
+                                &existing_apps,
+                            )
+                            .await
+                            .map_err(|error| format!("{error:#}"));
+                            if let Ok(ref s) = result {
+                                logs_c.log(format!(
+                                    "[AI] маршруты: vpn+{} direct+{} smart+{} apps+{}/-{}",
+                                    s.vpn_add.len(),
+                                    s.direct_add.len(),
+                                    s.smart_add.len(),
+                                    s.apps_add.len(),
+                                    s.apps_remove.len()
+                                ));
+                            } else if let Err(ref error) = result {
+                                logs_c.log(format!("[AI] маршруты: {error}"));
+                            }
+                            let _ = events_c.send(BackendEvent::AiRoutingPreview(result));
+                        });
+                    }
+                    Command::AiApplyRouting(suggestion) => {
+                        match apply_routing_suggestion(&lists_dir, &suggestion) {
+                            Ok(changed) => {
+                                if let Some(s) = session.as_mut() {
+                                    if let Ok(cfg) =
+                                        AppConfig::load(lists_dir.join("app-config.json"))
+                                    {
+                                        s.config.apps = cfg.apps.clone();
+                                        if let Some((_, ref mut desired_cfg)) = desired {
+                                            desired_cfg.apps = cfg.apps;
+                                        }
+                                    }
+                                }
+                                if changed > 0 {
+                                    if let Some(s) = session.as_ref() {
+                                        push_cloud_soon(
+                                            &lists_dir,
+                                            &s.config,
+                                            &s.lists,
+                                            &s.lists_url,
+                                            &logs,
+                                        );
+                                    }
+                                }
+                                let _ = cmd_tx.send(Command::ReloadRules);
+                                let _ = events.send(BackendEvent::AiListsApplied);
+                                let msg = format!(
+                                    "ИИ: применено изменений маршрутизации: {changed}"
+                                );
+                                logs.log(format!("[AI] {msg}"));
+                                let _ = events.send(BackendEvent::Notice(msg));
+                            }
+                            Err(error) => {
+                                logs.log(format!("[AI] применение маршрутов: {error:#}"));
+                                let _ = events.send(BackendEvent::Notice(format!(
+                                    "Ошибка применения ИИ: {error}"
+                                )));
+                            }
+                        }
+                    }
+                    Command::AiDiagnose => {
+                        let events_c = events.clone();
+                        let logs_c = logs.clone();
+                        let resolved = effective_ai_config(&ai_prefs, &lists_dir);
+                        let log_tail = sanitized_log_tail(&logs);
+                        let (transport, alt_port) = desired
+                            .as_ref()
+                            .map(|(prof, _)| {
+                                (
+                                    match prof.transport_kind() {
+                                        Transport::UdpWgobfs => "udp_wgobfs",
+                                        Transport::IcmpCgnat => "icmp_cgnat",
+                                    }
+                                    .to_string(),
+                                    prof.alt_port,
+                                )
+                            })
+                            .unwrap_or_else(|| ("udp_wgobfs".to_string(), 0));
+                        tokio::spawn(async move {
+                            let Some(mut cfg) = resolved else {
+                                let _ = events_c.send(BackendEvent::AiDiagResult(Err(
+                                    "ИИ не настроен".into(),
+                                )));
+                                return;
+                            };
+                            cfg.normalize();
+                            if cfg.api_key.trim().is_empty() {
+                                let _ = events_c.send(BackendEvent::AiDiagResult(Err(
+                                    "Не задан API-ключ ИИ (Настройки → ИИ-агент)".into(),
+                                )));
+                                return;
+                            }
+                            let adapters = tokio::task::spawn_blocking(collect_adapters)
+                                .await
+                                .unwrap_or_default();
+                            let conflicting_tuns = detect_conflicting_tuns(&adapters);
+                            let dns_bind = probe_local_dns().await;
+                            let ping_10_66_66_1 = match ping(Some(Ipv4Addr::new(10, 66, 66, 1))).await {
+                                Some(ms) => PingInfo {
+                                    rtt_ms: Some(ms),
+                                    success: true,
+                                },
+                                None => PingInfo {
+                                    rtt_ms: None,
+                                    success: false,
+                                },
+                            };
+                            let snapshot = NetworkDiagSnapshot {
+                                adapters,
+                                conflicting_tuns,
+                                dns_bind,
+                                ping_10_66_66_1,
+                                transport,
+                                alt_port,
+                                log_tail,
+                            };
+                            let result = diagnose_network(&cfg, &snapshot)
+                                .await
+                                .map_err(|error| format!("{error:#}"));
+                            if let Ok(ref diag) = result {
+                                logs_c.log(format!(
+                                    "[AI] доктор сети: {} — {}",
+                                    diag.severity, diag.summary
+                                ));
+                            } else if let Err(ref error) = result {
+                                logs_c.log(format!("[AI] доктор сети: {error}"));
+                            }
+                            let _ = events_c.send(BackendEvent::AiDiagResult(result));
+                        });
                     }
                     Command::AutoAddApp { exe, reason } => {
                         if let Some(s) = session.as_mut() {
@@ -529,13 +1525,14 @@ async fn run_loop(
                             if let Some(old) = session.take() {
                                 old.stop().await;
                             }
+                            let endpoint = format!("{}:{}", prof.endpoint, prof.port);
                             let _ = events.send(BackendEvent::Status(Status {
                                 state: EngineState::Connecting,
                                 ping_ms: None,
                                 stream_a: false,
                                 stream_b: false,
                                 routes: 0,
-                                endpoint: format!("{}:{}", prof.endpoint, prof.port),
+                                endpoint: endpoint.clone(),
                                 tun_ip: prof.wg.address.clone(),
                                 auto_count: 0,
                             }));
@@ -551,6 +1548,8 @@ async fn run_loop(
                                 }
                                 Err(error) => {
                                     logs.log(format!("[POWER] переподключение не удалось: {error:#}"));
+                                    let diag = error.to_string();
+                                    let _ = events.send(BackendEvent::Notice(diag));
                                     let _ = events.send(BackendEvent::Status(Status {
                                         state: EngineState::Error(format!("После сна: {error}")),
                                         ping_ms: None,
@@ -605,24 +1604,79 @@ async fn run_loop(
                         let _ = events.send(BackendEvent::Notice(
                             "Автосписок обновлён — домен переведён в WireGuard".into(),
                         ));
-                        if s.config.cloud_sync && !s.lists_url.trim().is_empty() {
-                            let bundle = build_local_bundle(&lists_dir, &s.config);
-                            let sync = CloudSync::new(
-                                s.lists_url.clone(),
-                                lists_dir.clone(),
-                                s.lists.clone(),
-                                logs.clone(),
-                            );
-                            tokio::spawn(async move {
-                                let _ = sync.push_bundle(&bundle).await;
-                            });
+                        let lines: Vec<String> = read_list_lines(&lists_dir.join(AUTO_FILE));
+                        let new_domains: Vec<String> = lines
+                            .iter()
+                            .filter(|domain| !ai_tail_seen.contains(*domain))
+                            .cloned()
+                            .collect();
+                        for domain in &lines {
+                            ai_tail_seen.insert(domain.clone());
                         }
+                        if let Some(domain) = new_domains.into_iter().next() {
+                            let cooldown_ok = ai_tail_last
+                                .is_none_or(|last| last.elapsed() >= Duration::from_secs(10));
+                            if cooldown_ok {
+                                if let Some(mut cfg) = effective_ai_config(&ai_prefs, &lists_dir) {
+                                    cfg.normalize();
+                                    if cfg.enabled
+                                        && cfg.auto_resolve_tails
+                                        && !cfg.api_key.trim().is_empty()
+                                    {
+                                        ai_tail_last = Some(Instant::now());
+                                        let events_c = events.clone();
+                                        let logs_c = logs.clone();
+                                        let tx_c = cmd_tx.clone();
+                                        let existing_vpn = read_list_lines(&lists_dir.join(VPN_FILE));
+                                        let existing_direct =
+                                            read_list_lines(&lists_dir.join(DIRECT_FILE));
+                                        tokio::spawn(async move {
+                                            match resolve_tail(
+                                                &cfg,
+                                                &domain,
+                                                &existing_vpn,
+                                                &existing_direct,
+                                            )
+                                            .await
+                                            {
+                                                Ok(res) => {
+                                                    logs_c.log(format!(
+                                                        "[AI-AUTO] {} -> {} ({} доменов хвоста)",
+                                                        domain,
+                                                        res.verdict,
+                                                        res.safe_dependencies.len()
+                                                    ));
+                                                    let _ = events_c
+                                                        .send(BackendEvent::AiTailResult(Ok(res.clone())));
+                                                    let _ = tx_c.send(Command::AiApplyTail(res));
+                                                }
+                                                Err(error) => {
+                                                    logs_c.log(format!(
+                                                        "[AI-AUTO] {domain}: {error:#}"
+                                                    ));
+                                                    let _ = events_c.send(
+                                                        BackendEvent::AiTailResult(Err(format!(
+                                                            "{error:#}"
+                                                        ))),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        push_cloud_soon(&lists_dir, &s.config, &s.lists, &s.lists_url, &logs);
                     }
 
                     let sync_gen = s.lists.sync_generation();
                     if sync_gen != s.last_sync_gen {
                         s.last_sync_gen = sync_gen;
-                        let _ = events.send(BackendEvent::ListsSynced);
+                        let fingerprint = lists_state_fingerprint(s.lists.dir());
+                        if fingerprint != s.last_lists_fingerprint {
+                            s.last_lists_fingerprint = fingerprint;
+                            let _ = events.send(BackendEvent::ListsSynced);
+                        }
                     }
                 }
 
@@ -632,14 +1686,32 @@ async fn run_loop(
                     if let Some(session_value) = session.as_mut() {
                         let p = ping(session_value.ping_server).await;
                         session_value.ping_ms = p;
-                        if p.is_some() {
+                        if let Some(ms) = p {
+                            if let Some(prev) = session_value.last_ping_ok_ms {
+                                session_value.ping_jitter_ms = Some(ms.abs_diff(prev));
+                            }
+                            session_value.last_ping_ok_ms = Some(ms);
                             session_value.fail_streak = 0;
                         } else {
                             session_value.fail_streak = session_value.fail_streak.saturating_add(1);
-                            if session_value.fail_streak >= 3 {
+                            if session_value.fail_streak == 2 {
+                                let jitter = session_value
+                                    .ping_jitter_ms
+                                    .map(|j| format!(", джиттер {j} мс"))
+                                    .unwrap_or_default();
+                                logs.log(format!(
+                                    "[PING] потеря пакетов: 2 пропущенных пинга подряд{jitter} — проверка туннеля…"
+                                ));
+                            }
+                            if session_value.fail_streak == 3 {
                                 if session_value.tunnel.force_handshake().await.is_ok() {
-                                    session_value.ping_ms = ping(session_value.ping_server).await;
-                                    if session_value.ping_ms.is_some() {
+                                    let retry = ping(session_value.ping_server).await;
+                                    session_value.ping_ms = retry;
+                                    if let Some(ms) = retry {
+                                        if let Some(prev) = session_value.last_ping_ok_ms {
+                                            session_value.ping_jitter_ms = Some(ms.abs_diff(prev));
+                                        }
+                                        session_value.last_ping_ok_ms = Some(ms);
                                         session_value.fail_streak = 0;
                                     } else {
                                         should_recover = true;
@@ -647,41 +1719,66 @@ async fn run_loop(
                                 } else {
                                     should_recover = true;
                                 }
+                            } else if session_value.fail_streak > 3 {
+                                should_recover = true;
                             }
                         }
                     }
 
                     if should_recover {
                         if let Some((prof, cfg)) = desired.clone() {
-                            logs.log("[WATCHDOG] потеряна связь с сервером — перезапуск сессии…");
-                            if let Some(old) = session.take() {
-                                old.stop().await;
-                            }
-                            tokio::time::sleep(Duration::from_millis(600)).await;
-                            let endpoint = format!("{}:{}", prof.endpoint, prof.port);
-                            let tun_ip = prof.wg.address.clone();
-                            match Session::start(prof, cfg, lists_dir.clone(), cmd_tx.clone(), logs.clone()).await {
-                                Ok(new_session) => {
-                                    let st = new_session.status();
-                                    session = Some(new_session);
-                                    let _ = events.send(BackendEvent::Status(st));
+                            let failover = prof.failover;
+                            let cooldown_ok = last_failover
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(45));
+                            if cooldown_ok {
+                                if failover {
+                                    logs.log(
+                                        "[WATCHDOG] связь потеряна — авто failover (alt_port/ICMP)…",
+                                    );
                                     let _ = events.send(BackendEvent::Notice(
-                                        "Соединение автоматически восстановлено".into(),
+                                        "Связь прервалась — автоматическое переподключение (failover)…"
+                                            .into(),
                                     ));
-                                    continue;
+                                } else {
+                                    logs.log(
+                                        "[WATCHDOG] потеряна связь с сервером — перезапуск сессии…",
+                                    );
                                 }
-                                Err(error) => {
-                                    logs.log(format!("[WATCHDOG] перезапуск не удался: {error:#}"));
-                                    let _ = events.send(BackendEvent::Status(Status {
-                                        state: EngineState::Error(error.to_string()),
-                                        ping_ms: None,
-                                        stream_a: false,
-                                        stream_b: false,
-                                        routes: 0,
-                                        endpoint,
-                                        tun_ip,
-                                        auto_count: 0,
-                                    }));
+                                last_failover = Some(Instant::now());
+                                if let Some(old) = session.take() {
+                                    old.stop().await;
+                                }
+                                tokio::time::sleep(Duration::from_millis(600)).await;
+                                let endpoint = format!("{}:{}", prof.endpoint, prof.port);
+                                let tun_ip = prof.wg.address.clone();
+                                match Session::start(prof, cfg, lists_dir.clone(), cmd_tx.clone(), logs.clone()).await {
+                                    Ok(new_session) => {
+                                        let st = new_session.status();
+                                        session = Some(new_session);
+                                        let _ = events.send(BackendEvent::Status(st));
+                                        let notice = if failover {
+                                            "Соединение восстановлено (failover)".to_string()
+                                        } else {
+                                            "Соединение автоматически восстановлено".to_string()
+                                        };
+                                        let _ = events.send(BackendEvent::Notice(notice));
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        logs.log(format!("[WATCHDOG] перезапуск не удался: {error:#}"));
+                                        let diag = error.to_string();
+                                        let _ = events.send(BackendEvent::Notice(diag));
+                                        let _ = events.send(BackendEvent::Status(Status {
+                                            state: EngineState::Error(error.to_string()),
+                                            ping_ms: None,
+                                            stream_a: false,
+                                            stream_b: false,
+                                            routes: 0,
+                                            endpoint,
+                                            tun_ip,
+                                            auto_count: 0,
+                                        }));
+                                    }
                                 }
                             }
                         }
@@ -710,6 +1807,14 @@ fn build_local_bundle(dir: &Path, config: &AppConfig) -> CloudBundle {
             .map(str::to_string)
             .collect()
     };
+    let prefs = UiPrefs::load(&dir.join("ui-prefs.json"));
+    let ai_config = if prefs.use_vps_ai_sync {
+        None
+    } else {
+        let mut cfg = prefs.ai_config;
+        cfg.normalize();
+        Some(cfg)
+    };
     CloudBundle {
         vpn: read_lines(VPN_FILE),
         direct: read_lines(DIRECT_FILE),
@@ -718,7 +1823,30 @@ fn build_local_bundle(dir: &Path, config: &AppConfig) -> CloudBundle {
         subnets: config.subnets.clone(),
         apps: config.apps.clone(),
         dpi_config: std::fs::read_to_string(dir.join(DPI_CONFIG_FILE)).unwrap_or_default(),
+        ai_config,
     }
+}
+
+fn push_cloud_soon(
+    dir: &Path,
+    config: &AppConfig,
+    lists: &Arc<ListStore>,
+    lists_url: &str,
+    logs: &Arc<LogBuffer>,
+) {
+    if !config.cloud_sync || lists_url.trim().is_empty() {
+        return;
+    }
+    let bundle = build_local_bundle(dir, config);
+    let sync = CloudSync::new(
+        lists_url.to_string(),
+        dir.to_path_buf(),
+        lists.clone(),
+        logs.clone(),
+    );
+    tokio::spawn(async move {
+        let _ = sync.push_bundle(&bundle).await;
+    });
 }
 
 fn disconnected_status() -> Status {
@@ -808,6 +1936,7 @@ struct Session {
     dpi: Option<DpiEngine>,
     lists: Arc<ListStore>,
     ip_cache: Arc<zguard_core::DnsIpCache>,
+    telemetry: Arc<DpiTelemetryLog>,
     dns_tasks: Vec<JoinHandle<()>>,
     cloud: Option<JoinHandle<()>>,
     stop: watch::Sender<bool>,
@@ -818,11 +1947,14 @@ struct Session {
     app_ips_seen: HashSet<Ipv4Addr>,
     last_auto_gen: u64,
     last_sync_gen: u64,
+    last_lists_fingerprint: u64,
     lan_name: String,
     lan_gateway: Ipv4Addr,
     lan_if_index: u32,
     ping_server: Option<Ipv4Addr>,
     ping_ms: Option<u64>,
+    last_ping_ok_ms: Option<u64>,
+    ping_jitter_ms: Option<u64>,
     fail_streak: u32,
     endpoint: String,
     tun_ip: String,
@@ -837,12 +1969,19 @@ impl Session {
         logs: Arc<LogBuffer>,
     ) -> Result<Self> {
         let routing = RoutingMode::from_config(&config.routing_mode);
-        let transport = match profile.transport_kind() {
-            zguard_proto::Transport::UdpWgobfs => TransportMode::UdpWgobfs,
-            zguard_proto::Transport::IcmpCgnat => TransportMode::IcmpCgnat,
-        };
+        let transport_kind = profile.transport_kind();
+        let is_udp_mode = matches!(transport_kind, Transport::UdpWgobfs);
+        let endpoint_host = profile.endpoint.clone();
 
-        let tunnel = start_tunnel(&profile, transport, routing, logs.clone()).await?;
+        let (tunnel, connected_port, transport_mode) = if is_udp_mode {
+            Self::try_connect_with_failover(&profile, routing, logs.clone()).await?
+        } else {
+            let tunnel =
+                start_tunnel(&profile, TransportMode::IcmpCgnat, routing, logs.clone()).await?;
+            (tunnel, 0, TransportMode::IcmpCgnat)
+        };
+        let used_icmp_failover = is_udp_mode && matches!(transport_mode, TransportMode::IcmpCgnat);
+
         let lan_if_index = tunnel.lan_if_index;
         let lists = Arc::new(ListStore::new(&lists_dir)?);
         let (stop, stop_rx) = watch::channel(false);
@@ -960,6 +2099,11 @@ impl Session {
                 .unwrap_or_else(|_| config.stream_a_args.clone())
         };
 
+        let telemetry = Arc::new(DpiTelemetryLog::new());
+        let strategy_label = DpiStrategy::parse(&strategy_text)
+            .map(|strategy| strategy.summary())
+            .unwrap_or_default();
+
         let dpi = if routing == RoutingMode::Split {
             match DpiEngine::start(
                 DpiConfig {
@@ -971,6 +2115,8 @@ impl Session {
                     routes: Some(tunnel.routes()),
                     ip_cache: Some(ip_cache.clone()),
                     on_raw_fail: Some(raw_fail_hook(&cmd_tx)),
+                    telemetry: Some(telemetry.clone()),
+                    current_strategy_label: strategy_label,
                 },
                 logs.clone(),
             ) {
@@ -991,12 +2137,25 @@ impl Session {
         let lan_gateway = tunnel.lan_gateway;
         let last_auto_gen = lists.auto_generation();
         let last_sync_gen = lists.sync_generation();
+        let last_lists_fingerprint = lists_state_fingerprint(lists.dir());
+
+        let actual_port = if connected_port == 0 {
+            profile.port
+        } else {
+            connected_port
+        };
+        let actual_endpoint = if used_icmp_failover {
+            format!("{endpoint_host} (ICMP)")
+        } else {
+            format!("{endpoint_host}:{actual_port}")
+        };
 
         Ok(Self {
             tunnel,
             dpi,
             lists,
             ip_cache,
+            telemetry,
             dns_tasks,
             cloud,
             stop,
@@ -1007,15 +2166,138 @@ impl Session {
             app_ips_seen: HashSet::new(),
             last_auto_gen,
             last_sync_gen,
+            last_lists_fingerprint,
             lan_name,
             lan_gateway,
             lan_if_index,
             ping_server,
             ping_ms,
+            last_ping_ok_ms: None,
+            ping_jitter_ms: None,
             fail_streak: 0,
-            endpoint: format!("{}:{}", profile.endpoint, profile.port),
+            endpoint: actual_endpoint,
             tun_ip: profile.wg.address,
         })
+    }
+
+    async fn try_connect_with_failover(
+        profile: &Profile,
+        routing: RoutingMode,
+        logs: Arc<LogBuffer>,
+    ) -> Result<(WindowsTunnel, u16, TransportMode)> {
+        let primary_port = profile.port;
+        let alt_port = profile.alt_port;
+        let failover = profile.failover;
+
+        struct Attempt {
+            port: u16,
+            mode: TransportMode,
+            label: &'static str,
+        }
+
+        let ports_to_try = {
+            let mut attempts = Vec::new();
+            attempts.push(Attempt {
+                port: primary_port,
+                mode: TransportMode::UdpWgobfs,
+                label: "primary UDP",
+            });
+            if alt_port > 0 && alt_port != primary_port {
+                attempts.push(Attempt {
+                    port: alt_port,
+                    mode: TransportMode::UdpWgobfs,
+                    label: "alt_port UDP",
+                });
+            }
+            if failover {
+                attempts.push(Attempt {
+                    port: 0,
+                    mode: TransportMode::IcmpCgnat,
+                    label: "ICMP/CGNAT fallback",
+                });
+            }
+            attempts
+        };
+
+        let mut last_error = None;
+        for attempt in &ports_to_try {
+            let attempt_log = match attempt.mode {
+                TransportMode::IcmpCgnat => {
+                    "[ENGINE] UDP attempts failed -> trying ICMP/CGNAT fallback".to_string()
+                }
+                TransportMode::UdpWgobfs => {
+                    format!("[ENGINE] trying {} port {}", attempt.label, attempt.port)
+                }
+            };
+            logs.log(attempt_log);
+
+            let timeout_dur = match attempt.mode {
+                TransportMode::IcmpCgnat => Duration::from_secs(5),
+                TransportMode::UdpWgobfs => Duration::from_millis(4_500),
+            };
+
+            let connect_fut = async {
+                let port_override = match attempt.mode {
+                    TransportMode::IcmpCgnat => None,
+                    TransportMode::UdpWgobfs => Some(attempt.port),
+                };
+                start_tunnel_with_port(profile, attempt.mode, routing, logs.clone(), port_override)
+                    .await
+            };
+
+            match timeout(timeout_dur, connect_fut).await {
+                Ok(Ok(tunnel)) => {
+                    let connected_port = match attempt.mode {
+                        TransportMode::IcmpCgnat => 0,
+                        TransportMode::UdpWgobfs => attempt.port,
+                    };
+                    let success_msg = match attempt.mode {
+                        TransportMode::IcmpCgnat => {
+                            "[ENGINE] connected via ICMP/CGNAT fallback".to_string()
+                        }
+                        TransportMode::UdpWgobfs => {
+                            format!(
+                                "[ENGINE] connected via {} port {}",
+                                attempt.label, attempt.port
+                            )
+                        }
+                    };
+                    logs.log(success_msg);
+                    return Ok((tunnel, connected_port, attempt.mode));
+                }
+                Ok(Err(error)) => {
+                    logs.log(format!("[ENGINE] {} failed: {error:#}", attempt.label));
+                    last_error = Some(error);
+                }
+                Err(_) => {
+                    logs.log(format!(
+                        "[ENGINE] {} timed out after {:?}",
+                        attempt.label, timeout_dur
+                    ));
+                    last_error = Some(anyhow::anyhow!("handshake timeout after {:?}", timeout_dur));
+                }
+            }
+        }
+
+        let tried = ports_to_try
+            .iter()
+            .map(|attempt| match attempt.mode {
+                TransportMode::IcmpCgnat => attempt.label.to_string(),
+                TransportMode::UdpWgobfs => format!("{} port {}", attempt.label, attempt.port),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let diagnostic = if failover {
+            format!(
+                "Не удалось подключиться через UDP/ICMP failover. Попробовано: {tried}. Проверьте UDP-порты на VPS, поддержку UDP+ICMP/CGNAT на сервере, секрет и firewall."
+            )
+        } else {
+            format!(
+                "Не удалось подключиться через UDP. Попробовано: {tried}. Проверьте UDP-порт {primary_port} на VPS, режим сервера UDP, секрет и firewall."
+            )
+        };
+        let error = last_error.unwrap_or_else(|| anyhow::anyhow!("all transport attempts failed"));
+        Err(error.context(diagnostic))
     }
 
     fn status(&self) -> Status {
@@ -1034,11 +2316,21 @@ impl Session {
 
     async fn stop(self) {
         let _ = self.stop.send(true);
-        for task in self.dns_tasks {
-            let _ = timeout(Duration::from_secs(1), task).await;
+        for mut task in self.dns_tasks {
+            if timeout(Duration::from_millis(300), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
         }
-        if let Some(task) = self.cloud {
-            let _ = timeout(Duration::from_secs(1), task).await;
+        if let Some(mut task) = self.cloud {
+            if timeout(Duration::from_millis(300), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
         }
         if let Some(mut dpi) = self.dpi {
             dpi.stop();

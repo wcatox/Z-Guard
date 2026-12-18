@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Semaphore;
+
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use gotatun::device::{Device, DeviceBuilder, Peer};
@@ -24,11 +26,15 @@ use tokio::io::unix::AsyncFd;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
+use zguard_core::ai::{
+    diagnose_network, list_ai_models, resolve_tail, AdapterInfo, DnsBindInfo, DpiTelemetryLog,
+    NetworkDiagSnapshot, PingInfo,
+};
 use zguard_core::dns::SmartResolver;
 use zguard_core::lists::{is_auto_eligible, normalize_domain, DomainSet, ListStore};
-use zguard_core::sync::CloudSync;
+use zguard_core::sync::{load_ai_config, save_ai_config, CloudSync};
 use zguard_core::{LogBuffer, RoutingMode, TransportMode};
-use zguard_proto::{Profile, Transport};
+use zguard_proto::{AiConfig, AiPrompts, AiProvider, Profile, Transport};
 
 use dns::{
     build_a_response, build_empty_noerror, extract_a_records, parse_question, wrap_ipv4_udp,
@@ -61,8 +67,9 @@ struct AndroidTunTx {
     tx: mpsc::Sender<Vec<u8>>,
 }
 
+#[derive(Clone)]
 struct AndroidTunRx {
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>>,
     mtu: MtuWatcher,
 }
 
@@ -83,6 +90,8 @@ impl IpRecv for AndroidTunRx {
     ) -> io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
         let bytes = self
             .rx
+            .lock()
+            .await
             .recv()
             .await
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "android tun closed"))?;
@@ -279,6 +288,9 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_startTunnel(
         }
     };
     let protect: ProtectFd = Arc::new(move |fd: i32| -> bool {
+        if fd < 0 {
+            return false;
+        }
         let Ok(mut env) = jvm.attach_current_thread() else {
             return false;
         };
@@ -642,6 +654,475 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_stopTunnel(
     }
 }
 
+// ===== AI JNI Functions =====
+// Conversion between Kotlin (camelCase, flat prompts) and Rust (snake_case, nested prompts) formats
+
+fn kotlin_ai_config_to_rust(kotlin_json: &str) -> Result<AiConfig> {
+    let v: serde_json::Value =
+        serde_json::from_str(kotlin_json).context("parse Kotlin AIConfig JSON")?;
+
+    let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+    let use_cloud_sync = v
+        .get("useCloudSync")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(true);
+    let provider_str = v
+        .get("provider")
+        .and_then(|x| x.as_str())
+        .unwrap_or("openrouter");
+    let api_key = v
+        .get("apiKey")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let base_url = v
+        .get("baseUrl")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let model = v
+        .get("model")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let temperature = v.get("temperature").and_then(|x| x.as_f64()).unwrap_or(0.2) as f32;
+    let auto_resolve_tails = v
+        .get("autoResolveTails")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+
+    let provider = AiProvider::all()
+        .iter()
+        .copied()
+        .find(|p| p.as_str() == provider_str)
+        .unwrap_or(AiProvider::default());
+
+    let prompts = AiPrompts {
+        tail_resolver: v
+            .get("systemPromptTails")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        dpi_trainer: v
+            .get("systemPromptDpi")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        routing_assistant: v
+            .get("systemPromptRoutes")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        network_doctor: v
+            .get("systemPromptDoctor")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+    };
+
+    let mut cfg = AiConfig {
+        enabled,
+        provider,
+        api_key,
+        base_url,
+        model,
+        temperature,
+        auto_resolve_tails,
+        sync_with_panel: use_cloud_sync,
+        prompts,
+    };
+    cfg.normalize();
+    Ok(cfg)
+}
+
+fn rust_ai_config_to_kotlin(cfg: &AiConfig) -> serde_json::Value {
+    let redacted = cfg.redacted();
+    serde_json::json!({
+        "enabled": redacted.enabled,
+        "useCloudSync": redacted.sync_with_panel,
+        "provider": redacted.provider.as_str(),
+        "apiKey": redacted.api_key,
+        "baseUrl": redacted.base_url,
+        "model": redacted.model,
+        "temperature": redacted.temperature,
+        "autoResolveTails": redacted.auto_resolve_tails,
+        "systemPromptTails": redacted.prompts.tail_resolver,
+        "systemPromptDpi": redacted.prompts.dpi_trainer,
+        "systemPromptRoutes": redacted.prompts.routing_assistant,
+        "systemPromptDoctor": redacted.prompts.network_doctor,
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_aiDefaultConfigJson(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let default_cfg = AiConfig::default();
+    let json = serde_json::to_string(&rust_ai_config_to_kotlin(&default_cfg))
+        .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()}).to_string());
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_aiGetConfig(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) -> jstring {
+    let dir: String = match env.get_string(&data_dir) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+
+    let base = list_dir_from(&dir);
+    let json = match load_ai_config(&base) {
+        Ok(cfg) => {
+            let kotlin_json = rust_ai_config_to_kotlin(&cfg);
+            serde_json::to_string(&kotlin_json).unwrap_or_else(|e| {
+                serde_json::json!({"ok": false, "error": e.to_string()}).to_string()
+            })
+        }
+        Err(_) => {
+            let default_cfg = AiConfig::default();
+            let kotlin_json = rust_ai_config_to_kotlin(&default_cfg);
+            serde_json::to_string(&kotlin_json).unwrap_or_else(|e| {
+                serde_json::json!({"ok": false, "error": e.to_string()}).to_string()
+            })
+        }
+    };
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_aiSaveConfig(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    cfg_json: JString,
+) -> jstring {
+    let dir: String = match env.get_string(&data_dir) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+    let cfg_str: String = match env.get_string(&cfg_json) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+
+    let base = list_dir_from(&dir);
+    let json = match kotlin_ai_config_to_rust(&cfg_str) {
+        Ok(cfg) => match save_ai_config(&base, &cfg) {
+            Ok(()) => serde_json::json!({"ok": true}).to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        },
+        Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+    };
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_aiFetchModels(
+    mut env: JNIEnv,
+    _class: JClass,
+    cfg_json: JString,
+) -> jstring {
+    let cfg_str: String = match env.get_string(&cfg_json) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+
+    let json = rt.block_on(async move {
+        match kotlin_ai_config_to_rust(&cfg_str) {
+            Ok(cfg) => match list_ai_models(&cfg).await {
+                Ok(models) => serde_json::json!({"ok": true, "models": models}).to_string(),
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            },
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    });
+
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_aiResolveTail(
+    mut env: JNIEnv,
+    _class: JClass,
+    cfg_json: JString,
+    query: JString,
+    data_dir: JString,
+) -> jstring {
+    let cfg_str: String = match env.get_string(&cfg_json) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+    let query_str: String = match env.get_string(&query) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+    let dir: String = match env.get_string(&data_dir) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+
+    let base = list_dir_from(&dir);
+    let lists = match ListStore::new(&base) {
+        Ok(l) => l,
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+
+    let json = rt.block_on(async move {
+        let snap = lists.snapshot();
+        let vpn_domains: Vec<String> = snap.vpn.iter().map(|s| s.to_string()).collect();
+        let direct_domains: Vec<String> = snap.direct.iter().map(|s| s.to_string()).collect();
+
+        match kotlin_ai_config_to_rust(&cfg_str) {
+            Ok(cfg) => match resolve_tail(&cfg, &query_str, &vpn_domains, &direct_domains).await {
+                Ok(res) => {
+                    let action = match res.verdict.as_str() {
+                        "junk" => "direct",
+                        _ => "vpn",
+                    };
+                    let json_val = serde_json::json!({
+                        "ok": true,
+                        "service": res.service,
+                        "verdict": res.verdict,
+                        "domains": res.safe_dependencies,
+                        "action": action,
+                        "safe_dependencies": res.safe_dependencies,
+                        "blocked_root_cdns": res.blocked_root_cdns,
+                        "reason": res.reason,
+                    });
+                    json_val.to_string()
+                }
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            },
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    });
+
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+fn parse_android_diag_snapshot(diag_str: &str) -> Result<NetworkDiagSnapshot> {
+    if let Ok(snap) = serde_json::from_str::<NetworkDiagSnapshot>(diag_str) {
+        return Ok(snap);
+    }
+    let v: serde_json::Value = serde_json::from_str(diag_str).context("parse diagJson JSON")?;
+    let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("unknown");
+    let ping_ms = v.get("pingMs").and_then(|x| x.as_i64()).unwrap_or(-1);
+    let rx_bytes = v.get("rxBytes").and_then(|x| x.as_u64()).unwrap_or(0);
+    let tx_bytes = v.get("txBytes").and_then(|x| x.as_u64()).unwrap_or(0);
+    let fake_ip = v.get("fakeIpCount").and_then(|x| x.as_u64()).unwrap_or(0);
+    let vpn_cnt = v.get("vpnDomains").and_then(|x| x.as_u64()).unwrap_or(0);
+    let direct_cnt = v.get("directDomains").and_then(|x| x.as_u64()).unwrap_or(0);
+    let auto_cnt = v.get("autoDomains").and_then(|x| x.as_u64()).unwrap_or(0);
+    let transport = v
+        .get("transport")
+        .and_then(|x| x.as_str())
+        .unwrap_or("icmp_cgnat")
+        .to_string();
+    let routing_mode = v
+        .get("routingMode")
+        .and_then(|x| x.as_str())
+        .unwrap_or("electrovelik");
+    let raw_logs = v.get("logs").and_then(|x| x.as_str()).unwrap_or("");
+    let redacted_logs = DpiTelemetryLog::redact_secrets(raw_logs);
+    let summary_header = format!(
+        "android state={state} routing={routing_mode} rx={rx_bytes} tx={tx_bytes} fake_ip={fake_ip} domains(vpn={vpn_cnt},direct={direct_cnt},auto={auto_cnt})\n"
+    );
+    Ok(NetworkDiagSnapshot {
+        adapters: vec![AdapterInfo {
+            name: "Android VpnService (tun0)".to_string(),
+            ip: "10.66.66.x".to_string(),
+            gateway: Some("10.66.66.1".to_string()),
+            mtu: 1280,
+            dns_servers: vec!["10.66.66.254".to_string()],
+        }],
+        conflicting_tuns: Vec::new(),
+        dns_bind: DnsBindInfo {
+            port: 53,
+            success: state == "connected",
+            error: None,
+        },
+        ping_10_66_66_1: PingInfo {
+            rtt_ms: (ping_ms >= 0).then_some(ping_ms as u64),
+            success: ping_ms >= 0 && state == "connected",
+        },
+        transport,
+        alt_port: 0,
+        log_tail: format!("{summary_header}{redacted_logs}"),
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_aiDiagnose(
+    mut env: JNIEnv,
+    _class: JClass,
+    cfg_json: JString,
+    diag_json: JString,
+) -> jstring {
+    let cfg_str: String = match env.get_string(&cfg_json) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+    let diag_str: String = match env.get_string(&diag_json) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let json = serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            return env
+                .new_string(json)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+    };
+
+    let json = rt.block_on(async move {
+        let snapshot: NetworkDiagSnapshot = match parse_android_diag_snapshot(&diag_str) {
+            Ok(s) => s,
+            Err(e) => {
+                return serde_json::json!({"ok": false, "error": format!("parse diagJson: {e}")})
+                    .to_string();
+            }
+        };
+
+        match kotlin_ai_config_to_rust(&cfg_str) {
+            Ok(cfg) => match diagnose_network(&cfg, &snapshot).await {
+                Ok(res) => {
+                    let severity = match res.severity.as_str() {
+                        "ok" => "low",
+                        "warn" => "medium",
+                        "error" => "high",
+                        other => other,
+                    };
+                    let json_val = serde_json::json!({
+                        "ok": true,
+                        "severity": severity,
+                        "summary": res.summary,
+                        "explanation": res.summary,
+                        "root_cause": res.root_cause.unwrap_or_default(),
+                        "actions": res.actions,
+                    });
+                    json_val.to_string()
+                }
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            },
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    });
+
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 fn list_dir_from(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -658,7 +1139,7 @@ fn sync_once_blocking(lists_url: &str, data_dir: &str) -> Result<serde_json::Val
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let changed = rt.block_on(async {
+    let changed: bool = rt.block_on(async {
         let sync = CloudSync::new(lists_url, &dir, lists.clone(), logs);
         sync.sync_once().await
     })?;
@@ -727,6 +1208,10 @@ fn start_inner(
 ) -> Result<TunnelHandle> {
     if tun_fd < 0 {
         return Err(anyhow!("invalid tun fd"));
+    }
+    let fd_valid = unsafe { libc::fcntl(tun_fd, libc::F_GETFD) } != -1;
+    if !fd_valid {
+        return Err(anyhow!("invalid tun fd: fcntl(F_GETFD) failed"));
     }
     let owned_fd = unsafe { OwnedFd::from_raw_fd(tun_fd) };
     let flags = unsafe { libc::fcntl(owned_fd.as_raw_fd(), libc::F_GETFL) };
@@ -838,6 +1323,7 @@ fn start_inner(
     let rx_bytes = Arc::new(AtomicU64::new(0));
     let tx_bytes = Arc::new(AtomicU64::new(0));
     let nat = Arc::new(Mutex::new(FakeIpNat::new()));
+    let dns_semaphore = Arc::new(Semaphore::new(256));
 
     let (to_dev_tx, to_dev_rx) = mpsc::channel::<Vec<u8>>(256);
     let (from_dev_tx, mut from_dev_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -845,7 +1331,7 @@ fn start_inner(
 
     let tun_tx = AndroidTunTx { tx: from_dev_tx };
     let tun_rx = AndroidTunRx {
-        rx: to_dev_rx,
+        rx: Arc::new(tokio::sync::Mutex::new(to_dev_rx)),
         mtu: MtuWatcher::new(profile.wg.mtu.clamp(1280, 1420)),
     };
 
@@ -854,7 +1340,13 @@ fn start_inner(
         .with_allowed_ip("0.0.0.0/0".parse().context("AllowedIPs")?);
     peer.keepalive = Some(profile.wg.keepalive.max(1));
 
-    let factory = ProtectedObfsFactory::new(mode, &profile.secret, peer_addr, protect.clone())?;
+    let factory = ProtectedObfsFactory::new(
+        mode,
+        &profile.secret,
+        peer_addr,
+        protect.clone(),
+        profile.obfs_data,
+    )?;
 
     let connected_c = connected.clone();
     let ping_c = ping_ms.clone();
@@ -872,32 +1364,98 @@ fn start_inner(
     let lists_probe = lists.clone();
     let logs_probe = logs.clone();
 
+    let _ = peer;
+    let dns_semaphore_tun = dns_semaphore.clone();
     let device = runtime.block_on(async move {
-        let dev = DeviceBuilder::new()
-            .with_udp(factory)
-            .with_private_key(client_secret)
-            .with_peer(peer)
-            .with_ip_pair(tun_tx, tun_rx)
-            .build()
-            .await
-            .context("gotatun build")?;
+        let current_mode = mode;
+        let mut dev = None;
+        let failover_enabled = profile.failover;
+        let alt_port = profile.alt_port;
+        let primary_port = profile.port;
 
-        let started = Instant::now();
-        match timeout(Duration::from_secs(10), dev.force_handshake(&server_pub)).await {
-            Ok(Ok(())) => {
-                let rtt = started.elapsed().as_millis() as i64;
-                ping_c.store(rtt, Ordering::Relaxed);
-                logs_c.log(format!("[WG] handshake OK ({rtt} мс)"));
+        for attempt in 0..3 {
+            let (try_mode, try_port, try_factory) = match attempt {
+                0 => (current_mode, primary_port, factory.clone()),
+                1 if failover_enabled
+                    && alt_port > 0
+                    && alt_port != primary_port
+                    && current_mode == TransportMode::UdpWgobfs =>
+                {
+                    let alt_peer = SocketAddr::new(peer_ip.into(), alt_port);
+                    let alt_factory = ProtectedObfsFactory::new(
+                        TransportMode::UdpWgobfs,
+                        &profile.secret,
+                        alt_peer,
+                        protect.clone(),
+                        profile.obfs_data,
+                    )?;
+                    (TransportMode::UdpWgobfs, alt_port, alt_factory)
+                }
+                2 if failover_enabled && current_mode == TransportMode::UdpWgobfs => {
+                    let icmp_peer = SocketAddr::new(peer_ip.into(), primary_port);
+                    let icmp_factory = ProtectedObfsFactory::new(
+                        TransportMode::IcmpCgnat,
+                        &profile.secret,
+                        icmp_peer,
+                        protect.clone(),
+                        profile.obfs_data,
+                    )?;
+                    (TransportMode::IcmpCgnat, primary_port, icmp_factory)
+                }
+                _ => break,
+            };
+
+            if attempt > 0 {
+                logs_c.log(format!(
+                    "[WG] failover attempt {}: mode={:?} port={}",
+                    attempt + 1,
+                    try_mode,
+                    try_port
+                ));
             }
-            Ok(Err(e)) => {
-                let _ = timeout(Duration::from_secs(1), dev.stop()).await;
-                return Err(anyhow!("handshake error: {e}"));
-            }
-            Err(_) => {
-                let _ = timeout(Duration::from_secs(1), dev.stop()).await;
-                return Err(anyhow!("handshake timeout (10s)"));
+
+            let mut attempt_peer = Peer::new(server_pub)
+                .with_endpoint(SocketAddr::new(peer_ip.into(), try_port))
+                .with_allowed_ip("0.0.0.0/0".parse()?);
+            attempt_peer.keepalive = Some(profile.wg.keepalive.max(1));
+
+            let d = DeviceBuilder::new()
+                .with_udp(try_factory)
+                .with_private_key(client_secret.clone())
+                .with_peer(attempt_peer)
+                .with_ip_pair(tun_tx.clone(), tun_rx.clone())
+                .build()
+                .await
+                .context("gotatun build")?;
+
+            let started = Instant::now();
+            match timeout(Duration::from_secs(5), d.force_handshake(&server_pub)).await {
+                Ok(Ok(())) => {
+                    let rtt = started.elapsed().as_millis() as i64;
+                    ping_c.store(rtt, Ordering::Relaxed);
+                    logs_c.log(format!("[WG] handshake OK on {:?}:{} ({rtt} мс)", try_mode, try_port));
+                    dev = Some(d);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    let _ = timeout(Duration::from_secs(1), d.stop()).await;
+                    logs_c.log(format!("[WG] handshake error on {:?}:{} — {}", try_mode, try_port, e));
+                }
+                Err(_) => {
+                    let _ = timeout(Duration::from_secs(1), d.stop()).await;
+                    logs_c.log(format!("[WG] handshake timeout on {:?}:{}", try_mode, try_port));
+                }
             }
         }
+
+        let Some(dev) = dev else {
+            let err_msg = if mode == TransportMode::UdpWgobfs {
+                format!("Тайм-аут UDP handshake ({peer_addr}) — проверьте UDP-порт или переключитесь на ICMP")
+            } else {
+                format!("Тайм-аут ICMP handshake ({peer_addr}) — проверьте ICMP-доступность")
+            };
+            return Err(anyhow!(err_msg));
+        };
 
         if cloud_sync_enabled && !lists_url.trim().is_empty() {
             let sync = Arc::new(CloudSync::new(
@@ -994,6 +1552,10 @@ fn start_inner(
                             match r {
                                 Ok(Ok(0)) => return,
                                 Ok(Ok(n)) => {
+                                    if n == 0 || n > buf.len() {
+                                        if drained >= 128 { break; }
+                                        continue;
+                                    }
                                     drained += 1;
                                     if n >= 20 && (buf[0] >> 4) == 4 {
                                         let ihl = ((buf[0] & 0x0F) as usize) * 4;
@@ -1004,44 +1566,46 @@ fn start_inner(
                                             && ihl >= 20
                                             && n >= ihl + 8
                                         {
-                                            let dport = u16::from_be_bytes([buf[ihl + 2], buf[ihl + 3]]);
-                                            if dport == 53 {
-                                                let src = Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]);
-                                                let sport = u16::from_be_bytes([buf[ihl], buf[ihl + 1]]);
-                                                let dns_req = buf[ihl + 8..n].to_vec();
-                                                let reply_tx = dns_reply_tx.clone();
-                                                let nat_d = nat_r.clone();
-                                                let lists_d = lists_r.clone();
-                                                let cv = custom_vpn.clone();
-                                                let cd = custom_direct.clone();
-                                                let protect_d = protect.clone();
-                                                let smart_t = smart_dns_target.clone();
-                                                let smart_res = smart_resolver.clone();
-                                                let logs_d = logs_r.clone();
-                                                let relay_d = relay_h.clone();
-                                                let auto_probe_d = auto_probe;
-                                                tokio::spawn(async move {
-                                                    if let Some(reply) = handle_dns_query(
-                                                        &dns_req,
-                                                        src,
-                                                        sport,
-                                                        vpn_dns_ip,
-                                                        &lists_d,
-                                                        &cv,
-                                                        &cd,
-                                                        &smart_t,
-                                                        smart_res.as_deref(),
-                                                        &nat_d,
-                                                        &protect_d,
-                                                        &logs_d,
-                                                        &relay_d,
-                                                        auto_probe_d,
-                                                    )
-                                                    .await
-                                                    {
-                                                        let _ = reply_tx.try_send(reply);
-                                                    }
-                                                });
+                                                let dport = u16::from_be_bytes([buf[ihl + 2], buf[ihl + 3]]);
+                                                if dport == 53 {
+                                                    let src = Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]);
+                                                    let sport = u16::from_be_bytes([buf[ihl], buf[ihl + 1]]);
+                                                    let dns_req = buf[ihl + 8..n].to_vec();
+                                                    let reply_tx = dns_reply_tx.clone();
+                                                    let nat_d = nat_r.clone();
+                                                    let lists_d = lists_r.clone();
+                                                    let cv = custom_vpn.clone();
+                                                    let cd = custom_direct.clone();
+                                                    let protect_d = protect.clone();
+                                                    let smart_t = smart_dns_target.clone();
+                                                    let smart_res = smart_resolver.clone();
+                                                    let logs_d = logs_r.clone();
+                                                    let relay_d = relay_h.clone();
+                                                    let auto_probe_d = auto_probe;
+                                                    let sem = dns_semaphore_tun.clone();
+                                                    tokio::spawn(async move {
+                                                        let _permit = sem.acquire().await.ok();
+                                                        if let Some(reply) = handle_dns_query(
+                                                            &dns_req,
+                                                            src,
+                                                            sport,
+                                                            vpn_dns_ip,
+                                                            &lists_d,
+                                                            &cv,
+                                                            &cd,
+                                                            &smart_t,
+                                                            smart_res.as_deref(),
+                                                            &nat_d,
+                                                            &protect_d,
+                                                            &logs_d,
+                                                            &relay_d,
+                                                            auto_probe_d,
+                                                        )
+                                                        .await
+                                                        {
+                                                            let _ = reply_tx.try_send(reply);
+                                                        }
+                                                    });
                                                 if drained >= 128 { break; }
                                                 continue;
                                             }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -281,7 +281,9 @@ pub struct FakeIpNat {
     /// Fake-IPs currently owned by the direct-probe relay (subset of the probe pool).
     probe_fakes: HashSet<Ipv4Addr>,
     fake_domain: HashMap<Ipv4Addr, String>,
-    domain_fake: HashMap<String, Ipv4Addr>,
+    domain_fake: HashMap<String, Vec<Ipv4Addr>>,
+    /// FIFO order of probe fake-IPs for LRU eviction when pool is full (>= 512).
+    probe_order: VecDeque<Ipv4Addr>,
     flows: HashMap<(u8, u16, Ipv4Addr), (Ipv4Addr, Instant)>,
 }
 
@@ -296,6 +298,7 @@ impl FakeIpNat {
             probe_fakes: HashSet::new(),
             fake_domain: HashMap::new(),
             domain_fake: HashMap::new(),
+            probe_order: VecDeque::new(),
             flows: HashMap::new(),
         }
     }
@@ -319,7 +322,7 @@ impl FakeIpNat {
         }
         if !domain.is_empty() {
             self.fake_domain.insert(fake, domain.clone());
-            self.domain_fake.insert(domain, fake);
+            self.domain_fake.entry(domain).or_default().push(fake);
         }
     }
 
@@ -333,23 +336,48 @@ impl FakeIpNat {
         self.bind_fake(fake, real, domain);
         self.probe_fakes.remove(&fake);
         self.real_to_vpn.insert(real, fake);
+        if !domain.is_empty() {
+            let d = normalize_domain(domain);
+            if let Some(vec) = self.domain_fake.get_mut(&d) {
+                vec.retain(|&ip| ip != fake);
+            }
+        }
         fake
     }
 
     /// Allocate a direct-probe relay fake-IP (`198.19.x.x`) for `real`/`domain`.
-    /// Returns `None` once the active probe pool reaches 512 entries so callers fall back to real IPs.
+    /// Returns `None` if allocation fails. When the pool reaches 512 entries, evicts
+    /// the oldest non-promoted probe fake-IP (LRU) so AutoHostList keeps learning indefinitely.
     pub fn alloc_probe_fake(&mut self, real: Ipv4Addr, domain: &str) -> Option<Ipv4Addr> {
         if let Some(&existing) = self.real_to_probe.get(&real) {
             self.probe_fakes.insert(existing);
             return Some(existing);
         }
         if self.probe_fakes.len() >= 512 {
-            return None;
+            while let Some(oldest) = self.probe_order.pop_front() {
+                if self.probe_fakes.remove(&oldest) {
+                    if let Some(old_real) = self.fake_to_real.remove(&oldest) {
+                        if self.real_to_probe.get(&old_real) == Some(&oldest) {
+                            self.real_to_probe.remove(&old_real);
+                        }
+                    }
+                    if let Some(old_dom) = self.fake_domain.remove(&oldest) {
+                        if let Some(vec) = self.domain_fake.get_mut(&old_dom) {
+                            vec.retain(|&ip| ip != oldest);
+                            if vec.is_empty() {
+                                self.domain_fake.remove(&old_dom);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
         }
         let fake = Self::next_slot(&mut self.probe_next, PROBE_OCTET);
         self.bind_fake(fake, real, domain);
         self.real_to_probe.insert(real, fake);
         self.probe_fakes.insert(fake);
+        self.probe_order.push_back(fake);
         Some(fake)
     }
 
@@ -368,19 +396,28 @@ impl FakeIpNat {
         Some(ProbeTarget { real, domain })
     }
 
-    /// Move a domain's probe fake-IP onto the WireGuard path so any already-resolved
-    /// `198.19.x.x` connection (and retries) is NAT'd straight to gotatun.
-    /// Returns the promoted real IP if a probe entry existed.
+    /// Move ALL of a domain's probe fake-IPs onto the WireGuard path so any
+    /// already-resolved `198.19.x.x` connections (and retries) are NAT'd straight to gotatun.
+    /// Returns the first promoted real IP if any probe entries existed.
     pub fn promote_to_vpn(&mut self, domain: &str) -> Option<Ipv4Addr> {
         let domain = normalize_domain(domain);
-        let &fake = self.domain_fake.get(&domain)?;
-        if !self.probe_fakes.remove(&fake) {
-            return None;
+        let fakes = self.domain_fake.remove(&domain)?;
+        let mut first_real = None;
+        for fake in fakes {
+            if !self.probe_fakes.remove(&fake) {
+                continue;
+            }
+            let Some(&real) = self.fake_to_real.get(&fake) else {
+                continue;
+            };
+            self.real_to_probe.retain(|_, v| *v != fake);
+            self.real_to_vpn.insert(real, fake);
+            if first_real.is_none() {
+                first_real = Some(real);
+            }
         }
-        let real = *self.fake_to_real.get(&fake)?;
-        self.real_to_probe.retain(|_, v| *v != fake);
-        self.real_to_vpn.insert(real, fake);
-        Some(real)
+        self.probe_order.retain(|ip| self.probe_fakes.contains(ip));
+        first_real
     }
 
     /// Rewrites destination Fake-IP -> real IP before sending packet to gotatun.

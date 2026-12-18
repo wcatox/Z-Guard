@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use windivert_sys::address::WINDIVERT_ADDRESS;
@@ -19,6 +19,7 @@ use windivert_sys::{
 };
 use windows::Win32::Foundation::HANDLE;
 
+use zguard_core::ai::{DpiFailureReason, DpiTelemetryEvent, DpiTelemetryLog};
 use zguard_core::lists::{normalize_domain, ListStore};
 use zguard_core::{is_unsafe_ip, DnsIpCache, LogBuffer, RouteSink};
 
@@ -44,6 +45,8 @@ pub struct DpiConfig {
     pub routes: Option<Arc<dyn RouteSink>>,
     pub ip_cache: Option<Arc<DnsIpCache>>,
     pub on_raw_fail: Option<RawFailHook>,
+    pub telemetry: Option<Arc<DpiTelemetryLog>>,
+    pub current_strategy_label: String,
 }
 
 impl Default for DpiConfig {
@@ -57,6 +60,8 @@ impl Default for DpiConfig {
             routes: None,
             ip_cache: None,
             on_raw_fail: None,
+            telemetry: None,
+            current_strategy_label: String::new(),
         }
     }
 }
@@ -191,6 +196,7 @@ struct AutoLearnState {
     active: HashMap<FlowKey, ActiveFlow>,
     excluded: HashSet<FlowKey>,
     failures: HashMap<String, Vec<Instant>>,
+    telemetry_throttle: HashMap<String, Instant>,
 }
 
 struct AutoLearn {
@@ -200,6 +206,8 @@ struct AutoLearn {
     routes: Option<Arc<dyn RouteSink>>,
     ip_cache: Option<Arc<DnsIpCache>>,
     on_raw_fail: Option<RawFailHook>,
+    telemetry: Option<Arc<DpiTelemetryLog>>,
+    strategy_label: String,
     logs: Arc<LogBuffer>,
     state: Mutex<AutoLearnState>,
 }
@@ -216,6 +224,7 @@ fn learn_domain_name(domain: &str) -> String {
 }
 
 impl AutoLearn {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cfg: AutoLearnConfig,
         vps_ip: Ipv4Addr,
@@ -223,6 +232,8 @@ impl AutoLearn {
         routes: Option<Arc<dyn RouteSink>>,
         ip_cache: Option<Arc<DnsIpCache>>,
         on_raw_fail: Option<RawFailHook>,
+        telemetry: Option<Arc<DpiTelemetryLog>>,
+        strategy_label: String,
         logs: Arc<LogBuffer>,
     ) -> Self {
         Self {
@@ -232,12 +243,15 @@ impl AutoLearn {
             routes,
             ip_cache,
             on_raw_fail,
+            telemetry,
+            strategy_label,
             logs,
             state: Mutex::new(AutoLearnState {
                 pending: HashMap::new(),
                 active: HashMap::new(),
                 excluded: HashSet::new(),
                 failures: HashMap::new(),
+                telemetry_throttle: HashMap::new(),
             }),
         }
     }
@@ -280,9 +294,14 @@ impl AutoLearn {
             if prev.syn_seq == Some(seq) {
                 if prev.started.elapsed() >= Duration::from_millis(250) {
                     let target = prev.target.clone();
+                    let delay_ms = prev.started.elapsed().as_millis();
                     st.pending.remove(&key);
                     drop(st);
-                    self.record_target_failure(target, key, "SYN retransmit");
+                    self.record_target_failure(
+                        target,
+                        key,
+                        &format!("SYN retransmit (+{delay_ms}ms)"),
+                    );
                 }
                 return;
             }
@@ -318,9 +337,14 @@ impl AutoLearn {
         if let Some(prev) = st.pending.get_mut(&key) {
             if prev.hello_seq == Some(seq) {
                 if prev.started.elapsed() >= Duration::from_millis(250) {
+                    let delay_ms = prev.started.elapsed().as_millis();
                     st.pending.remove(&key);
                     drop(st);
-                    self.record_failure(&domain, key.remote_ip, "TLS retransmit");
+                    self.record_failure(
+                        &domain,
+                        key.remote_ip,
+                        &format!("TLS retransmit (+{delay_ms}ms)"),
+                    );
                 }
                 return;
             }
@@ -356,11 +380,12 @@ impl AutoLearn {
         };
         if prev.hello_seq == Some(seq) && prev.started.elapsed() >= Duration::from_millis(250) {
             let target = prev.target.clone();
+            let delay_ms = prev.started.elapsed().as_millis();
             drop(st);
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.pending.remove(&key);
             drop(st);
-            self.record_target_failure(target, key, "TLS retransmit");
+            self.record_target_failure(target, key, &format!("TLS retransmit (+{delay_ms}ms)"));
         }
     }
 
@@ -376,9 +401,10 @@ impl AutoLearn {
             if prev.hello_seq == Some(seq) {
                 if prev.started.elapsed() >= Duration::from_millis(250) {
                     let target = prev.target.clone();
+                    let delay_ms = prev.started.elapsed().as_millis();
                     st.pending.remove(&key);
                     drop(st);
-                    self.record_target_failure(target, key, "retransmit");
+                    self.record_target_failure(target, key, &format!("retransmit (+{delay_ms}ms)"));
                 }
                 return;
             }
@@ -483,18 +509,19 @@ impl AutoLearn {
                 .remove(&key)
                 .filter(|f| f.started.elapsed() <= Duration::from_secs(10))
             {
-                Some(pending.target)
+                let delay_ms = pending.started.elapsed().as_millis();
+                Some((pending.target, delay_ms))
             } else if let Some(active) = st.active.remove(&key) {
                 let ok = active.last_seen.elapsed() <= Duration::from_secs(4)
                     && (active.started.elapsed() <= Duration::from_secs(12)
                         || active.retransmit_count >= 1);
-                ok.then_some(active.target)
+                ok.then(|| (active.target, active.started.elapsed().as_millis()))
             } else {
                 None
             }
         };
-        if let Some(target) = found {
-            self.record_target_failure(target, key, "TCP RST");
+        if let Some((target, delay_ms)) = found {
+            self.record_target_failure(target, key, &format!("TCP RST (+{delay_ms}ms)"));
         }
     }
 
@@ -513,7 +540,8 @@ impl AutoLearn {
                 .collect();
             for k in keys {
                 if let Some(v) = st.pending.remove(&k) {
-                    stalled.push((v.target, k));
+                    let delay_ms = v.started.elapsed().as_millis();
+                    stalled.push((v.target, k, delay_ms));
                 }
             }
             st.active
@@ -524,8 +552,8 @@ impl AutoLearn {
                 !list.is_empty()
             });
         }
-        for (target, key) in stalled {
-            self.record_target_failure(target, key, "таймаут соединения");
+        for (target, key, delay_ms) in stalled {
+            self.record_target_failure(target, key, &format!("таймаут соединения (+{delay_ms}ms)"));
         }
     }
 
@@ -546,11 +574,50 @@ impl AutoLearn {
         }
     }
 
+    fn record_telemetry_event(
+        &self,
+        domain: &str,
+        transport: &str,
+        failure_reason: DpiFailureReason,
+        raw_reason: &str,
+    ) {
+        let Some(log) = &self.telemetry else {
+            return;
+        };
+        let key = format!("{}|{}", domain, failure_reason.as_str());
+        let now = Instant::now();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.telemetry_throttle.len() > 512 {
+                st.telemetry_throttle
+                    .retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(10));
+            }
+            if let Some(prev) = st.telemetry_throttle.get(&key) {
+                if now.saturating_duration_since(*prev) < Duration::from_secs(2) {
+                    return;
+                }
+            }
+            st.telemetry_throttle.insert(key, now);
+        }
+        let raw: String = raw_reason.chars().take(160).collect();
+        log.record(DpiTelemetryEvent::new(
+            domain,
+            transport,
+            self.strategy_label.clone(),
+            failure_reason,
+            raw,
+        ));
+    }
+
     fn record_failure(&self, domain: &str, remote_ip: Ipv4Addr, reason: &str) {
         let domain = learn_domain_name(domain);
         let domain = domain.as_str();
         if !self.is_eligible(domain) {
             return;
+        }
+        let (failure_reason, transport) = classify_dpi_failure(reason);
+        if failure_reason != DpiFailureReason::Unknown {
+            self.record_telemetry_event(domain, transport, failure_reason, reason);
         }
         let window = Duration::from_secs(self.cfg.fail_time_secs.max(10));
         let threshold = self.cfg.fail_threshold.max(1) as usize;
@@ -621,6 +688,21 @@ impl AutoLearn {
     }
 }
 
+fn classify_dpi_failure(reason: &str) -> (DpiFailureReason, &'static str) {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("quic") {
+        (DpiFailureReason::QuicDisconnect, "quic")
+    } else if lower.contains("rst") {
+        (DpiFailureReason::TcpRstFromCensor, "tcp")
+    } else if lower.contains("обрыв передачи") || lower.contains("16kb") {
+        (DpiFailureReason::ThrottlingAfter16kb, "tcp")
+    } else if lower.contains("retransmit") || lower.contains("таймаут") {
+        (DpiFailureReason::TimeoutAfterClientHello, "tcp")
+    } else {
+        (DpiFailureReason::Unknown, "tcp")
+    }
+}
+
 pub struct DpiEngine {
     divert: Arc<Divert>,
     stop: Arc<AtomicBool>,
@@ -634,6 +716,8 @@ struct WorkerCtx {
     list_store: Arc<ListStore>,
     ip_cache: Option<Arc<DnsIpCache>>,
     auto: Arc<AutoLearn>,
+    telemetry: Option<Arc<DpiTelemetryLog>>,
+    strategy_label: String,
     logs: Arc<LogBuffer>,
     seen: HashSet<String>,
     hello_frags: HashMap<FlowKey, HelloFrag>,
@@ -666,6 +750,11 @@ impl DpiEngine {
             snap.auto.len()
         ));
 
+        let strategy_label = if config.current_strategy_label.trim().is_empty() {
+            strategy.summary()
+        } else {
+            config.current_strategy_label.trim().to_string()
+        };
         let auto = Arc::new(AutoLearn::new(
             strategy.autohostlist.clone(),
             config.vps_ip,
@@ -673,6 +762,8 @@ impl DpiEngine {
             config.routes.clone(),
             config.ip_cache.clone(),
             config.on_raw_fail.clone(),
+            config.telemetry.clone(),
+            strategy_label.clone(),
             logs.clone(),
         ));
         let divert = Arc::new(Divert::open(&filter)?);
@@ -683,6 +774,8 @@ impl DpiEngine {
             list_store,
             ip_cache: config.ip_cache.clone(),
             auto: auto.clone(),
+            telemetry: config.telemetry.clone(),
+            strategy_label,
             logs: logs.clone(),
             seen: HashSet::new(),
             hello_frags: HashMap::new(),
@@ -894,12 +987,16 @@ fn handle_tcp(
             };
             if rule.use_fake {
                 let fake_seq = tcp.seq.wrapping_add_signed(rule.fake_seq_offset);
+                let fake_payload = rule
+                    .custom_fake_blob
+                    .as_deref()
+                    .unwrap_or(assets::TLS_CLIENT_HELLO);
                 for _ in 0..rule.fake_repeats.max(1) {
                     if let Some(mut fake) = build_tcp_packet(
                         data,
                         ip.header_len,
                         &tcp,
-                        assets::TLS_CLIENT_HELLO,
+                        fake_payload,
                         fake_seq,
                         TcpFooling::from_rule(rule),
                     ) {
@@ -952,12 +1049,16 @@ fn handle_tcp(
 
     if rule.use_fake {
         let fake_seq = tcp.seq.wrapping_add_signed(rule.fake_seq_offset);
+        let fake_payload = rule
+            .custom_fake_blob
+            .as_deref()
+            .unwrap_or(assets::TLS_CLIENT_HELLO);
         for _ in 0..rule.fake_repeats.max(1) {
             if let Some(mut fake) = build_tcp_packet(
                 data,
                 ip.header_len,
                 &tcp,
-                assets::TLS_CLIENT_HELLO,
+                fake_payload,
                 fake_seq,
                 TcpFooling::from_rule(rule),
             ) {
@@ -996,6 +1097,7 @@ fn log_sni_once(ctx: &mut WorkerCtx, dst_port: u16, sni: &str, frag: bool) -> Op
     let matched = select_tcp_rule(
         &ctx.strategy.tcp_rules,
         dst_port,
+        sni,
         snap.direct.matches(sni),
         snap.vpn.matches(sni),
         snap.auto.matches(sni),
@@ -1053,16 +1155,18 @@ fn try_reassemble_hello(
     None
 }
 
-fn select_tcp_rule(
-    rules: &[TcpRule],
+fn select_tcp_rule<'a>(
+    rules: &'a [TcpRule],
     dst_port: u16,
+    sni: &str,
     is_direct: bool,
     is_vpn: bool,
     is_auto: bool,
-) -> Option<&TcpRule> {
+) -> Option<&'a TcpRule> {
     if is_vpn {
         return None;
     }
+    let sni_lower = sni.to_ascii_lowercase();
     for rule in rules {
         if !rule.port_ranges.is_empty()
             && !rule
@@ -1076,6 +1180,16 @@ fn select_tcp_rule(
             continue;
         }
         if rule.exclude_vpn && is_vpn {
+            continue;
+        }
+        if !rule.exclude_domains.is_empty()
+            && rule.exclude_domains.iter().any(|d| sni_lower.contains(d))
+        {
+            continue;
+        }
+        if !rule.include_domains.is_empty()
+            && !rule.include_domains.iter().any(|d| sni_lower.contains(d))
+        {
             continue;
         }
         if rule.match_direct && is_direct {
@@ -1115,12 +1229,36 @@ fn handle_udp(
     }
 
     let udp_payload = &data[ip.header_len + 8..];
-    let matched = ctx.strategy.udp_rules.iter().find(|r| {
-        r.port_ranges
+    let mut matched_rule = None;
+    for rule in &ctx.strategy.udp_rules {
+        if !rule
+            .port_ranges
             .iter()
             .any(|&(a, b)| ip.dst_port >= a && ip.dst_port <= b)
-    });
-    let Some(rule) = matched else {
+        {
+            continue;
+        }
+        if !rule.exclude_domains.is_empty() {
+            if let Some(dom) = ctx.ip_cache.as_ref().and_then(|c| c.lookup(ip.dst_ip)) {
+                let dom_lower = dom.to_ascii_lowercase();
+                if rule.exclude_domains.iter().any(|d| dom_lower.contains(d)) {
+                    continue;
+                }
+            }
+        }
+        if !rule.include_domains.is_empty() {
+            let Some(dom) = ctx.ip_cache.as_ref().and_then(|c| c.lookup(ip.dst_ip)) else {
+                continue;
+            };
+            let dom_lower = dom.to_ascii_lowercase();
+            if !rule.include_domains.iter().any(|d| dom_lower.contains(d)) {
+                continue;
+            }
+        }
+        matched_rule = Some(rule);
+        break;
+    }
+    let Some(rule) = matched_rule else {
         return send_original(&ctx.divert, data, address);
     };
 
@@ -1166,16 +1304,35 @@ fn handle_udp(
         flow.out_packets = flow.out_packets.saturating_add(1);
         flow.last_seen = now;
         if flow.out_packets > u32::from(limit) {
+            if flow.out_packets == u32::from(limit).saturating_add(1) {
+                if let Some(log) = &ctx.telemetry {
+                    let domain = ctx
+                        .ip_cache
+                        .as_ref()
+                        .and_then(|c| c.lookup(ip.dst_ip))
+                        .unwrap_or_else(|| ip.dst_ip.to_string());
+                    let raw = format!("QUIC retries > {limit} (udp :{})", ip.dst_port);
+                    log.record(DpiTelemetryEvent::new(
+                        domain,
+                        "quic",
+                        ctx.strategy_label.clone(),
+                        DpiFailureReason::QuicDisconnect,
+                        raw,
+                    ));
+                }
+            }
             return send_original(&ctx.divert, data, address);
         }
         flow.last_inject = Some(now);
     }
 
-    let fake_payload = match rule.fake_blob {
-        UdpFakeBlob::QuicInitial => assets::QUIC_INITIAL,
-        UdpFakeBlob::DiscordDiscovery => assets::DISCORD_DISCOVERY,
-        UdpFakeBlob::Stun => assets::STUN,
-    };
+    let fake_payload = rule.custom_fake_blob.as_deref().unwrap_or({
+        match rule.fake_blob {
+            UdpFakeBlob::QuicInitial => assets::QUIC_INITIAL,
+            UdpFakeBlob::DiscordDiscovery => assets::DISCORD_DISCOVERY,
+            UdpFakeBlob::Stun => assets::STUN,
+        }
+    });
     for _ in 0..rule.repeats.max(1) {
         if let Some(mut fake) = build_udp_packet(data, ip, fake_payload) {
             if rule.badsum {
@@ -1447,18 +1604,8 @@ fn parse_tcp(data: &[u8], ip_header_len: usize) -> Option<TcpView<'_>> {
 }
 
 fn random_bytes() -> [u8; 16] {
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9e37_79b9_7f4a_7c15);
-    let mut state = seed ^ u64::from(std::process::id());
     let mut out = [0u8; 16];
-    for b in &mut out {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        *b = state as u8;
-    }
+    getrandom::getrandom(&mut out).expect("getrandom failed");
     out
 }
 
@@ -1513,6 +1660,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            String::new(),
             logs,
         );
         let remote = Ipv4Addr::new(203, 0, 113, 34);
@@ -1528,5 +1677,41 @@ mod tests {
         learn.record_failure("mail.ru", remote, "RST");
         learn.record_failure("mail.ru", remote, "RST");
         assert!(!store.snapshot().auto.matches("mail.ru"));
+    }
+
+    #[test]
+    fn auto_learn_records_compact_telemetry_event() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("vpn-domains.txt"), "yt.example\n").unwrap();
+        let store = Arc::new(ListStore::new(dir.path()).unwrap());
+        let logs = Arc::new(LogBuffer::default());
+        let telemetry = Arc::new(DpiTelemetryLog::new());
+        let learn = AutoLearn::new(
+            AutoLearnConfig {
+                enabled: true,
+                fail_threshold: 2,
+                fail_time_secs: 60,
+                stall_timeout_secs: 5,
+            },
+            Ipv4Addr::new(1, 1, 1, 1),
+            store,
+            None,
+            None,
+            None,
+            Some(telemetry.clone()),
+            "split:test".to_string(),
+            logs,
+        );
+        learn.record_failure(
+            "blocked.org",
+            Ipv4Addr::new(203, 0, 113, 34),
+            "TCP RST (+321ms)",
+        );
+        let events = telemetry.snapshot();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].failure_reason, DpiFailureReason::TcpRstFromCensor);
+        assert_eq!(events[0].domain, "blocked.org");
+        assert_eq!(events[0].strategy, "split:test");
+        assert!(events[0].raw_reason.contains("321"));
     }
 }

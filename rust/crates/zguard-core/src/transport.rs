@@ -5,9 +5,12 @@
 //! [`zguard_proto::WgObfs`] and, in ICMP mode, wrap the result into echo
 //! requests exactly like `udp2icmp:cgnat`.
 
+#![allow(unsafe_code)]
+
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use gotatun::packet::{Packet, PacketBufPool};
@@ -16,23 +19,54 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use zguard_proto::{decap_client, encap_client, IcmpMessage, WgObfs, ICMP_ECHO_REPLY};
+use zguard_proto::udp2icmp::{
+    decap_client_slice, encode_client_icmp_into, IcmpMessage, ICMP_ECHO_REPLY,
+};
+use zguard_proto::WgObfs;
 
 const MAX_UDP_DATAGRAM: usize = 65_535;
 const ICMP_CHANNEL_CAPACITY: usize = 2048;
 const ICMP_READ_TIMEOUT: Duration = Duration::from_millis(500);
+const ICMP_SOCKET_BUF_SIZE: usize = 2 * 1024 * 1024;
+const ICMP_SOCKET_BUF_FALLBACK: &[usize] = &[1024 * 1024, 512 * 1024, 256 * 1024];
 
 fn configure_socket_buffers(sock: &Socket) {
-    for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
         if sock.set_recv_buffer_size(size).is_ok() {
             break;
         }
     }
-    for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+    for size in [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
         if sock.set_send_buffer_size(size).is_ok() {
             break;
         }
     }
+}
+
+fn configure_icmp_socket_buffers(sock: &Socket) {
+    if sock.set_recv_buffer_size(ICMP_SOCKET_BUF_SIZE).is_err() {
+        for &size in ICMP_SOCKET_BUF_FALLBACK {
+            if sock.set_recv_buffer_size(size).is_ok() {
+                break;
+            }
+        }
+    }
+    if sock.set_send_buffer_size(ICMP_SOCKET_BUF_SIZE).is_err() {
+        for &size in ICMP_SOCKET_BUF_FALLBACK {
+            if sock.set_send_buffer_size(size).is_ok() {
+                break;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = sock.set_tos_v4(0x10);
+    }
+}
+
+fn trace_enabled() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("ZGUARD_TRACE").is_some())
 }
 
 /// Transport selected by the panel/profile.
@@ -49,6 +83,7 @@ pub enum TransportMode {
 pub struct ObfsConfig {
     pub mode: TransportMode,
     pub peer: SocketAddr,
+    pub obfs_data: bool,
 }
 
 /// Factory passed to `DeviceBuilder::with_udp`.
@@ -65,9 +100,18 @@ impl ObfsTransportFactory {
     ) -> anyhow::Result<Self> {
         let secret = secret.into();
         Ok(Self {
-            config: Arc::new(ObfsConfig { mode, peer }),
+            config: Arc::new(ObfsConfig {
+                mode,
+                peer,
+                obfs_data: false,
+            }),
             obfs: Arc::new(WgObfs::new(&secret)?),
         })
+    }
+
+    pub fn with_data_obfs(mut self, enabled: bool) -> Self {
+        Arc::get_mut(&mut self.config).unwrap().obfs_data = enabled;
+        self
     }
 
     pub fn mode(&self) -> TransportMode {
@@ -95,11 +139,15 @@ impl UdpTransportFactory for ObfsTransportFactory {
                     ObfsSend::Udp(UdpObfsSend {
                         socket: socket.clone(),
                         obfs: self.obfs.clone(),
+                        obfs_data: self.config.obfs_data,
+                        tx_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
                     }),
                     ObfsRecv::Udp(UdpObfsRecv {
                         socket,
                         obfs: self.obfs.clone(),
+                        obfs_data: self.config.obfs_data,
                         buf: vec![0u8; MAX_UDP_DATAGRAM],
+                        rx_buf: Vec::with_capacity(2048),
                     }),
                 ))
             }
@@ -119,11 +167,16 @@ impl UdpTransportFactory for ObfsTransportFactory {
                         obfs: self.obfs.clone(),
                         peer: self.config.peer,
                         local_port,
+                        obfs_data: self.config.obfs_data,
+                        tx_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
+                        icmp_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
                     }),
                     ObfsRecv::Icmp(IcmpObfsRecv {
                         rx,
                         obfs: self.obfs.clone(),
                         peer: self.config.peer,
+                        obfs_data: self.config.obfs_data,
+                        rx_buf: Vec::with_capacity(2048),
                     }),
                 ))
             }
@@ -171,24 +224,54 @@ impl UdpRecv for ObfsRecv {
 pub struct UdpObfsSend {
     socket: Arc<UdpSocket>,
     obfs: Arc<WgObfs>,
+    obfs_data: bool,
+    tx_buf: Arc<Mutex<Vec<u8>>>,
 }
 
 impl UdpSend for UdpObfsSend {
     type SendManyBuf = ();
 
     async fn send_to(&self, packet: Packet, destination: SocketAddr) -> io::Result<()> {
-        let wire = self
-            .obfs
-            .encode(packet.as_ref())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let mut owned_fallback: Option<Vec<u8>> = None;
+        let fast_res: Option<io::Result<usize>> = {
+            let mut tx_buf = self.tx_buf.lock().unwrap_or_else(|e| e.into_inner());
+            let len = self
+                .obfs
+                .encode_into(packet.as_ref(), self.obfs_data, &mut tx_buf);
+            let wire = &tx_buf[..len];
+
+            if trace_enabled() {
+                eprintln!(
+                    "[transport] udp send wg={} wire={} obfs_data={} -> {destination}",
+                    packet.as_ref().len(),
+                    wire.len(),
+                    self.obfs_data
+                );
+            }
+
+            match self.socket.try_send_to(wire, destination) {
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    owned_fallback = Some(wire.to_vec());
+                    None
+                }
+                other => Some(other),
+            }
+        };
+
+        let result = match fast_res {
+            Some(r) => r,
+            None => {
+                let wire = owned_fallback.as_deref().unwrap_or(&[]);
+                self.socket.send_to(wire, destination).await
+            }
+        };
+
         if trace_enabled() {
-            eprintln!(
-                "[transport] udp send wg={} wire={} -> {destination}",
-                packet.as_ref().len(),
-                wire.len()
-            );
+            if let Err(ref e) = result {
+                eprintln!("[transport] udp send error to {destination}: {e}");
+            }
         }
-        self.socket.send_to(wire.as_ref(), destination).await?;
+        result?;
         Ok(())
     }
 }
@@ -196,24 +279,40 @@ impl UdpSend for UdpObfsSend {
 pub struct UdpObfsRecv {
     socket: Arc<UdpSocket>,
     obfs: Arc<WgObfs>,
+    obfs_data: bool,
     buf: Vec<u8>,
+    rx_buf: Vec<u8>,
 }
 
 impl UdpRecv for UdpObfsRecv {
     type RecvManyBuf = ();
 
     async fn recv_from(&mut self, _pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
-        let (length, source) = self.socket.recv_from(&mut self.buf).await?;
+        let result = self.socket.recv_from(&mut self.buf).await;
+
+        if trace_enabled() {
+            if let Err(ref e) = result {
+                eprintln!("[transport] udp recv error: {e}");
+            }
+        }
+
+        let (length, source) = result?;
         let bytes = &self.buf[..length];
-        let decrypted = self.obfs.open(bytes);
-        let payload = decrypted.as_deref().unwrap_or(bytes);
+
+        let payload = match self.obfs.open_into(bytes, &mut self.rx_buf) {
+            Some(len) => &self.rx_buf[..len],
+            None => bytes,
+        };
+
         if trace_enabled() {
             eprintln!(
-                "[transport] udp recv wire={} payload={} from {source}",
+                "[transport] udp recv wire={} payload={} obfs_data={} from {source}",
                 length,
-                payload.len()
+                payload.len(),
+                self.obfs_data
             );
         }
+
         Ok((Packet::copy_from(payload), source))
     }
 }
@@ -225,29 +324,45 @@ pub struct IcmpObfsSend {
     obfs: Arc<WgObfs>,
     peer: SocketAddr,
     local_port: u16,
+    obfs_data: bool,
+    tx_buf: Arc<Mutex<Vec<u8>>>,
+    icmp_buf: Arc<Mutex<Vec<u8>>>,
 }
 
 impl UdpSend for IcmpObfsSend {
     type SendManyBuf = ();
 
     async fn send_to(&self, packet: Packet, _destination: SocketAddr) -> io::Result<()> {
-        let wire = self
-            .obfs
-            .encode(packet.as_ref())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let (result, wg_len, icmp_len) = {
+            let mut tx_buf = self.tx_buf.lock().unwrap_or_else(|e| e.into_inner());
+            let wg_len = self
+                .obfs
+                .encode_into(packet.as_ref(), self.obfs_data, &mut tx_buf);
+            let wg_payload = &tx_buf[..wg_len];
 
-        let message = encap_client(self.local_port, self.peer.port(), wire.as_ref(), true);
-        let bytes = message.to_bytes();
-        let address = socket2::SockAddr::from(self.peer);
-        let result = self.socket.send_to(&bytes, &address);
+            let mut icmp_buf = self.icmp_buf.lock().unwrap_or_else(|e| e.into_inner());
+            encode_client_icmp_into(
+                &mut icmp_buf,
+                self.local_port,
+                self.peer.port(),
+                wg_payload,
+                true,
+            );
+
+            let address = socket2::SockAddr::from(self.peer);
+            let result = self.socket.send_to(&icmp_buf, &address);
+            (result, wg_len, icmp_buf.len())
+        };
+
         if trace_enabled() {
             eprintln!(
-                "[transport] icmp send wg={} wire={} icmp={} id={} seq={} -> {}: {:?}",
+                "[transport] icmp send wg={} wg_wire={} icmp={} id={} seq={} obfs_data={} -> {}: {:?}",
                 packet.as_ref().len(),
-                wire.len(),
-                bytes.len(),
-                message.id,
-                message.seq,
+                wg_len,
+                icmp_len,
+                self.local_port ^ self.peer.port(),
+                self.peer.port(),
+                self.obfs_data,
                 self.peer,
                 result.as_ref().err()
             );
@@ -264,6 +379,8 @@ pub struct IcmpObfsRecv {
     rx: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     obfs: Arc<WgObfs>,
     peer: SocketAddr,
+    obfs_data: bool,
+    rx_buf: Vec<u8>,
 }
 
 impl UdpRecv for IcmpObfsRecv {
@@ -271,10 +388,12 @@ impl UdpRecv for IcmpObfsRecv {
 
     async fn recv_from(&mut self, _pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
         loop {
-            let (bytes, source) =
-                self.rx.recv().await.ok_or_else(|| {
+            let (bytes, source) = match self.rx.try_recv() {
+                Ok(item) => item,
+                Err(_) => self.rx.recv().await.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::BrokenPipe, "ICMP socket closed")
-                })?;
+                })?,
+            };
 
             if trace_enabled() {
                 eprintln!("[transport] icmp raw {} bytes from {}", bytes.len(), source);
@@ -282,48 +401,55 @@ impl UdpRecv for IcmpObfsRecv {
             if !source.ip().is_unspecified() && source.ip() != self.peer.ip() {
                 continue;
             }
-            let Some(message) = IcmpMessage::parse(&bytes) else {
+
+            let Some((icmp_type, code, id, seq, payload)) =
+                IcmpMessage::parse_icmp_echo_slice(&bytes)
+            else {
                 if trace_enabled() {
                     eprintln!("[transport] icmp parse failed");
                 }
                 continue;
             };
+
             if trace_enabled() {
                 eprintln!(
                     "[transport] icmp type={} code={} id={} seq={} payload={}",
-                    message.icmp_type,
-                    message.code,
-                    message.id,
-                    message.seq,
-                    message.payload.len()
+                    icmp_type,
+                    code,
+                    id,
+                    seq,
+                    payload.len()
                 );
             }
-            if message.icmp_type != ICMP_ECHO_REPLY {
+
+            if icmp_type != ICMP_ECHO_REPLY || code != 0 {
                 continue;
             }
-            let Some(udp) = decap_client(&message) else {
+
+            let Some((_src_port, _dst_port, udp_payload)) = decap_client_slice(id, seq, payload)
+            else {
                 continue;
             };
-            let payload = match self.obfs.open(&udp.payload) {
-                Some(decrypted) => decrypted,
-                None => udp.payload,
+
+            let _ = self.obfs_data;
+            let final_payload = match self.obfs.open_into(udp_payload, &mut self.rx_buf) {
+                Some(len) => Packet::copy_from(&self.rx_buf[..len]),
+                None => Packet::copy_from(udp_payload),
             };
-            return Ok((Packet::copy_from(payload.as_slice()), self.peer));
+
+            return Ok((final_payload, self.peer));
         }
     }
 }
 
 #[cfg(windows)]
 fn open_icmp_socket() -> io::Result<Socket> {
-    // Windows requires an administrator raw socket; the desktop app already
-    // runs with a `requireAdministrator` manifest.
     let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))?;
     configure_icmp_socket(socket)
 }
 
 #[cfg(unix)]
 fn open_icmp_socket() -> io::Result<Socket> {
-    // Linux/Android unprivileged ping socket (`SOCK_DGRAM` + `IPPROTO_ICMP`).
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))?;
     configure_icmp_socket(socket)
 }
@@ -337,33 +463,27 @@ fn open_icmp_socket() -> io::Result<Socket> {
 }
 
 fn configure_icmp_socket(socket: Socket) -> io::Result<Socket> {
-    configure_socket_buffers(&socket);
+    configure_icmp_socket_buffers(&socket);
     socket.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())?;
     socket.set_read_timeout(Some(ICMP_READ_TIMEOUT))?;
     Ok(socket)
-}
-
-fn trace_enabled() -> bool {
-    std::env::var_os("ZGUARD_TRACE").is_some()
 }
 
 fn spawn_icmp_reader(socket: Arc<Socket>, tx: mpsc::Sender<(Vec<u8>, SocketAddr)>) {
     std::thread::Builder::new()
         .name("zguard-icmp-rx".to_string())
         .spawn(move || {
-            let mut buf = vec![std::mem::MaybeUninit::<u8>::uninit(); 65_536];
+            let mut buf = [MaybeUninit::<u8>::uninit(); 65_536];
             loop {
                 match socket.recv_from(&mut buf) {
                     Ok((length, address)) => {
                         let Some(peer) = address.as_socket() else {
                             continue;
                         };
-                        // SAFETY: `recv_from` initialized exactly `length` leading
-                        // bytes of `buf`; the slice is copied immediately.
-                        #[allow(unsafe_code)]
                         let data = unsafe {
-                            std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), length).to_vec()
-                        };
+                            std::slice::from_raw_parts(buf.as_ptr() as *const u8, length)
+                        }
+                        .to_vec();
                         if tx.blocking_send((data, peer)).is_err() {
                             break;
                         }
@@ -467,5 +587,71 @@ mod tests {
         )
         .unwrap();
         assert_eq!(factory.mode(), TransportMode::IcmpCgnat);
+    }
+
+    #[test]
+    fn with_data_obfs_builder_works() {
+        let factory = ObfsTransportFactory::new(
+            TransportMode::UdpWgobfs,
+            "test-secret",
+            "127.0.0.1:51820".parse().unwrap(),
+        )
+        .unwrap()
+        .with_data_obfs(true);
+        assert!(factory.config.obfs_data);
+    }
+
+    #[tokio::test]
+    async fn icmp_pipeline_decodes_handshake_and_data_without_dropping_bursts() {
+        use zguard_proto::udp2icmp::encode_server_icmp_into;
+
+        let secret = "icmp-burst-secret";
+        let peer: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+        let obfs = Arc::new(WgObfs::new(secret).unwrap());
+
+        for obfs_data in [false, true] {
+            let (tx, rx) = mpsc::channel(32);
+            let mut recv = IcmpObfsRecv {
+                rx,
+                obfs: obfs.clone(),
+                peer,
+                obfs_data,
+                rx_buf: Vec::with_capacity(2048),
+            };
+
+            let resp = handshake(HandshakeKind::Response);
+            let mut wire = Vec::new();
+            let resp_len = obfs.encode_into(&resp, obfs_data, &mut wire);
+            let mut icmp_pkt = Vec::new();
+            encode_server_icmp_into(&mut icmp_pkt, peer.port(), 0x1234, &wire[..resp_len]);
+            tx.send((icmp_pkt, peer)).await.unwrap();
+
+            let mut expected_data = Vec::new();
+            for seq_num in 0..9u8 {
+                let mut wg_data = vec![0xAA; 64];
+                wg_data[0] = 4;
+                wg_data[1] = 0;
+                wg_data[2] = 0;
+                wg_data[3] = 0;
+                wg_data[8] = seq_num;
+                expected_data.push(wg_data.clone());
+
+                let mut masked_wire = Vec::new();
+                let dlen = obfs.encode_into(&wg_data, obfs_data, &mut masked_wire);
+                let mut icmp_data = Vec::new();
+                encode_server_icmp_into(&mut icmp_data, peer.port(), 0x1234, &masked_wire[..dlen]);
+                tx.send((icmp_data, peer)).await.unwrap();
+            }
+
+            let mut pool = PacketBufPool::new(4);
+            let (first, src) = recv.recv_from(&mut pool).await.unwrap();
+            assert_eq!(src, peer);
+            assert_eq!(first.as_ref(), resp.as_slice());
+
+            for exp in &expected_data {
+                let (pkt, _) = recv.recv_from(&mut pool).await.unwrap();
+                assert_eq!(pkt.as_ref(), exp.as_slice());
+            }
+        }
     }
 }

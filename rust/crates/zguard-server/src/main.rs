@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, RwLock};
 use zguard_core::LogBuffer;
 
 use store::{hash_pass, ServerTransportMode, Store};
@@ -26,6 +26,7 @@ struct Cli {
     init_only: bool,
     transport: Option<String>,
     port: Option<u16>,
+    alt_port: Option<u16>,
     print_links: bool,
     reset_pass: Option<String>,
     update: bool,
@@ -55,7 +56,7 @@ fn main() -> Result<()> {
         .unwrap_or(8080);
     let store = Store::load_or_init(&cli.data, web_port)?;
 
-    if cli.transport.is_some() || cli.port.is_some() {
+    if cli.transport.is_some() || cli.port.is_some() || cli.alt_port.is_some() {
         store.write(|cfg| {
             if let Some(tr) = &cli.transport {
                 let mode = ServerTransportMode::parse(tr)
@@ -65,6 +66,11 @@ fn main() -> Result<()> {
             if let Some(p) = cli.port {
                 if p > 0 {
                     cfg.server.port = p;
+                }
+            }
+            if let Some(p) = cli.alt_port {
+                if p > 0 {
+                    cfg.server.alt_port = p;
                 }
             }
             Ok(())
@@ -117,11 +123,23 @@ async fn run_server(cli: Cli, store: Arc<Store>) -> Result<()> {
     ));
 
     let cfg = store.snapshot();
-    let wg = Arc::new(WgEngine::start(&cfg, logs.clone()).await?);
+    let wg = Arc::new(WgEngine::start(&cfg, store.clone(), logs.clone()).await?);
 
     let (dns_stop_tx, dns_stop_rx) = watch::channel(false);
     let subnet = cfg.server.subnet.clone();
-    tokio::spawn(dns_server::spawn(subnet, logs.clone(), dns_stop_rx));
+    let dns_upstreams = Arc::new(RwLock::new(
+        cfg.server
+            .dns_upstreams
+            .iter()
+            .filter_map(|s| s.parse::<SocketAddr>().ok())
+            .collect::<Vec<_>>(),
+    ));
+    tokio::spawn(dns_server::spawn(
+        subnet,
+        logs.clone(),
+        dns_stop_rx,
+        dns_upstreams.clone(),
+    ));
 
     let addr: SocketAddr = cli
         .listen
@@ -144,6 +162,7 @@ async fn run_server(cli: Cli, store: Arc<Store>) -> Result<()> {
         store,
         wg: wg.clone(),
         logs,
+        dns_upstreams: dns_upstreams.clone(),
     });
 
     axum::serve(
@@ -174,6 +193,7 @@ fn parse_cli() -> Result<Cli> {
         init_only: false,
         transport: None,
         port: None,
+        alt_port: None,
         print_links: false,
         reset_pass: None,
         update: false,
@@ -212,6 +232,13 @@ fn parse_cli() -> Result<Cli> {
                         .parse()?,
                 );
             }
+            "--alt-port" => {
+                cli.alt_port = Some(
+                    it.next()
+                        .ok_or_else(|| anyhow!("--alt-port requires value"))?
+                        .parse()?,
+                );
+            }
             "--reset-password" => {
                 cli.reset_pass = Some(
                     it.next()
@@ -226,7 +253,7 @@ fn parse_cli() -> Result<Cli> {
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                println!("zguard-server [--listen IP:PORT] [--data PATH] [--init-only] [--print-links] [--transport hybrid|icmp_cgnat|udp_wgobfs] [--port N] [update [--source]] [check-update]");
+                println!("zguard-server [--listen IP:PORT] [--data PATH] [--init-only] [--print-links] [--transport hybrid|icmp_cgnat|udp_wgobfs] [--port N] [--alt-port N] [update [--source]] [check-update]");
                 std::process::exit(0);
             }
             other => bail!("unknown flag: {other}"),

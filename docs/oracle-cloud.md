@@ -140,6 +140,10 @@
   * Source CIDR: `0.0.0.0/0`
   * IP Protocol: `UDP`
   * Destination Port Range: `51820`
+* **Опционально: второй UDP-порт (Alt Port, по умолчанию `443`) для авто-фейловера клиентов при блокировке основного UDP-порта ТСПУ:**
+  * Source CIDR: `0.0.0.0/0`
+  * IP Protocol: `UDP`
+  * Destination Port Range: `443`
 * **Для транспорта Z-Guard поверх ICMP (`icmp_cgnat`):**
   * Source CIDR: `0.0.0.0/0`
   * IP Protocol: `ICMP`
@@ -170,9 +174,11 @@
 2. **Не очищайте таблицу `OUTPUT` и цепочку `InstanceServices`** (`169.254.0.0/16`) — через неё работают загрузочные iSCSI-диски Oracle. Трогаем только `INPUT`, `FORWARD` и `nat`.
 3. Вставляем разрешение нужного трафика **выше строки с `REJECT`** и убираем `REJECT` в `FORWARD` (туннельный интерфейс Z-Guard называется `zg0`):
    ```bash
-   # Вставляем правила в начало/выше REJECT в INPUT (ICMP + UDP 51820 для WireGuard/Z-Guard)
-   sudo iptables -I INPUT 2 -p icmp -j ACCEPT
-   sudo iptables -I INPUT 3 -p udp --dport 51820 -j ACCEPT
+    # Вставляем правила в начало/выше REJECT в INPUT (ICMP + UDP 51820 для WireGuard/Z-Guard)
+    sudo iptables -I INPUT 2 -p icmp -j ACCEPT
+    sudo iptables -I INPUT 3 -p udp --dport 51820 -j ACCEPT
+    # Опционально: второй UDP-порт (Alt Port, по умолчанию 443) для авто-фейловера
+    sudo iptables -I INPUT 4 -p udp --dport 443 -j ACCEPT
 
    # Разрешаем транзит трафика (FORWARD) для туннельного интерфейса zg0
    sudo iptables -I FORWARD 1 -i zg0 -j ACCEPT

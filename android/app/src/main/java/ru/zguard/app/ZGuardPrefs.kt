@@ -13,6 +13,55 @@ data class SavedProfile(
     val listsUrl: String
 )
 
+data class AIConfig(
+    val enabled: Boolean = false,
+    val useCloudSync: Boolean = true,
+    val provider: String = "openrouter",
+    val apiKey: String = "",
+    val baseUrl: String = "https://openrouter.ai/api/v1",
+    val model: String = "anthropic/claude-3.5-sonnet",
+    val systemPromptTails: String = DEFAULT_TAILS_PROMPT,
+    val systemPromptDpi: String = DEFAULT_DPI_PROMPT,
+    val systemPromptRoutes: String = DEFAULT_ROUTES_PROMPT,
+    val systemPromptDoctor: String = DEFAULT_DOCTOR_PROMPT
+) {
+    companion object {
+        const val DEFAULT_TAILS_PROMPT = "Ты эксперт по обходу DPI в России. Дана ссылка zguard:// с endpoint и настройками. Верни JSON: {\"domains\": [\"domain.com\", ...], \"action\": \"vpn|direct\"} для хвостов (поддоменов CDN/API), которые нужно пустить через VPN или напрямую. Только чистые домены без CDN. Не более 50 доменов."
+        const val DEFAULT_DPI_PROMPT = "Ты эксперт по DPI-обходу. Даны логи DPI-блокировок и SNI. Верни JSON: {\"strategy\": \"fragment|tamper|fake|obfs\", \"params\": {...}} для обхода. Учитывай: ICMP CGNAT / UDP wgobfs транспорт, Fake-IP режим."
+        const val DEFAULT_ROUTES_PROMPT = "Ты эксперт по маршрутизации трафика. Даны списки доменов (VPN, Direct, Smart DNS) и подсети. Верни JSON: {\"vpn_domains\": [...], \"direct_domains\": [...], \"smart_domains\": [...], \"subnets\": [...]} оптимальные правила для РФ: банки/гос/игры — напрямую, блокировки — через VPN."
+        const val DEFAULT_DOCTOR_PROMPT = "Ты сетевой диагност. Даны: телефон (OS, carrier, signal), туннель (state, ping, rx/tx, transport), логи (последние 200 строк), списки (counts). Верни JSON: {\"root_cause\": \"...\", \"severity\": \"low|medium|high|critical\", \"actions\": [\"...\", ...], \"explanation\": \"...\"} — кратко, по делу, без воды."
+
+        fun fromJson(json: JSONObject?): AIConfig {
+            if (json == null) return AIConfig()
+            return AIConfig(
+                enabled = json.optBoolean("enabled", false),
+                useCloudSync = json.optBoolean("useCloudSync", true),
+                provider = json.optString("provider", "openrouter"),
+                apiKey = json.optString("apiKey", ""),
+                baseUrl = json.optString("baseUrl", "https://openrouter.ai/api/v1"),
+                model = json.optString("model", "anthropic/claude-3.5-sonnet"),
+                systemPromptTails = json.optString("systemPromptTails", DEFAULT_TAILS_PROMPT),
+                systemPromptDpi = json.optString("systemPromptDpi", DEFAULT_DPI_PROMPT),
+                systemPromptRoutes = json.optString("systemPromptRoutes", DEFAULT_ROUTES_PROMPT),
+                systemPromptDoctor = json.optString("systemPromptDoctor", DEFAULT_DOCTOR_PROMPT)
+            )
+        }
+    }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("enabled", enabled)
+        put("useCloudSync", useCloudSync)
+        put("provider", provider)
+        put("apiKey", apiKey)
+        put("baseUrl", baseUrl)
+        put("model", model)
+        put("systemPromptTails", systemPromptTails)
+        put("systemPromptDpi", systemPromptDpi)
+        put("systemPromptRoutes", systemPromptRoutes)
+        put("systemPromptDoctor", systemPromptDoctor)
+    }
+}
+
 class ZGuardPrefs(ctx: Context) {
     private val sp = ctx.getSharedPreferences("zguard_prefs", Context.MODE_PRIVATE)
 
@@ -77,6 +126,21 @@ class ZGuardPrefs(ctx: Context) {
     var appPackages: MutableSet<String>
         get() = sp.getStringSet("excluded", emptySet())?.toMutableSet() ?: mutableSetOf()
         set(v) = sp.edit().putStringSet("excluded", v).apply()
+
+    var aiConfigJson: String
+        get() = sp.getString("ai_config_json", "").orEmpty()
+        set(v) = sp.edit().putString("ai_config_json", v).apply()
+
+    fun getAIConfig(): AIConfig {
+        val raw = aiConfigJson
+        if (raw.isBlank()) return AIConfig()
+        val obj = try { JSONObject(raw) } catch (_: Exception) { null }
+        return AIConfig.fromJson(obj)
+    }
+
+    fun saveAIConfig(config: AIConfig) {
+        aiConfigJson = config.toJson().toString()
+    }
 
     fun getSavedProfiles(): List<SavedProfile> {
         val raw = sp.getString("profiles_json", "[]").orEmpty()

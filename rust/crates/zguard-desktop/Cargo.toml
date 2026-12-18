@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "tokio", "svg"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "crisp", "tokio", "svg"] }
 reqwest.workspace = true
 resvg = "0.45"
 serde.workspace = true

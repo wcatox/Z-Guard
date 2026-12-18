@@ -166,7 +166,15 @@ impl NlSocket {
         if ret < 0 {
             return Err(io::Error::last_os_error()).context("recvfrom netlink");
         }
-        Ok(ret as usize)
+        let ret_usize = ret as usize;
+        if ret_usize > buf.len() {
+            return Err(anyhow!(
+                "recvfrom returned {} bytes, buffer size {}",
+                ret_usize,
+                buf.len()
+            ));
+        }
+        Ok(ret_usize)
     }
 }
 
@@ -182,12 +190,17 @@ fn parse_nlattr(data: &[u8]) -> Vec<(u16, &[u8])> {
     while offset + NLA_HDRLEN <= data.len() {
         let nla_len = u16::from_ne_bytes([data[offset], data[offset + 1]]);
         let nla_type = u16::from_ne_bytes([data[offset + 2], data[offset + 3]]);
-        if nla_len as usize > data.len() - offset || nla_len < NLA_HDRLEN as u16 {
+        if nla_len < NLA_HDRLEN as u16 {
             break;
         }
-        let payload = &data[offset + NLA_HDRLEN..offset + nla_len as usize];
+        let nla_len_usize = nla_len as usize;
+        let aligned = nla_align(nla_len_usize);
+        if offset + aligned > data.len() {
+            break;
+        }
+        let payload = &data[offset + NLA_HDRLEN..offset + nla_len_usize];
         attrs.push((nla_type, payload));
-        offset += nla_align(nla_len as usize);
+        offset += aligned;
     }
     attrs
 }
@@ -497,7 +510,7 @@ impl KernelWgDevice {
                                         continue;
                                     }
                                     if src.ip().is_loopback() {
-                                        wg_port_tx.store(src.port(), Ordering::Release);
+                                        wg_port_tx.compare_exchange(0, src.port(), Ordering::Release, Ordering::Relaxed).ok();
                                     }
                                     let pkt = Packet::copy_from(&buf[..n]);
                                     if let Err(e) = obfs_send.send_to(pkt, vps_endpoint).await {
@@ -687,5 +700,66 @@ mod tests {
         assert!(attrs
             .iter()
             .any(|(t, p)| *t == WGDEVICE_A_LISTEN_PORT && *p == 0u16.to_ne_bytes()));
+    }
+
+    #[test]
+    fn test_parse_nlattr_malformed_truncated() {
+        let data = vec![0x08, 0x00, 0x01, 0x00, 0x01, 0x02];
+        let attrs = parse_nlattr(&data);
+        assert!(attrs.is_empty());
+    }
+
+    #[test]
+    fn test_parse_nlattr_malformed_len_too_small() {
+        let data = vec![0x03, 0x00, 0x01, 0x00, 0x01, 0x02];
+        let attrs = parse_nlattr(&data);
+        assert!(attrs.is_empty());
+    }
+
+    #[test]
+    fn test_parse_nlattr_malformed_len_exceeds_buffer() {
+        let data = vec![0x20, 0x00, 0x01, 0x00, 0x01, 0x02];
+        let attrs = parse_nlattr(&data);
+        assert!(attrs.is_empty());
+    }
+
+    #[test]
+    fn test_parse_nlattr_malformed_multiple_truncated() {
+        let data = vec![
+            0x08, 0x00, 0x01, 0x00, 0x01, 0x02, 0x03, 0x04, 0x08, 0x00, 0x02, 0x00,
+        ];
+        let attrs = parse_nlattr(&data);
+        assert_eq!(attrs.len(), 1);
+        assert_eq!(attrs[0].0, 1);
+        assert_eq!(attrs[0].1, &[1, 2, 3, 4][..]);
+    }
+
+    #[test]
+    fn test_parse_nlattr_valid_multiple() {
+        let data = vec![
+            0x08, 0x00, 0x01, 0x00, 0x01, 0x02, 0x03, 0x04, 0x08, 0x00, 0x02, 0x00, 0x05, 0x06,
+            0x07, 0x08,
+        ];
+        let attrs = parse_nlattr(&data);
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[0].0, 1);
+        assert_eq!(attrs[0].1, &[1, 2, 3, 4][..]);
+        assert_eq!(attrs[1].0, 2);
+        assert_eq!(attrs[1].1, &[5, 6, 7, 8][..]);
+    }
+
+    #[test]
+    fn test_parse_nlattr_nested_in_parent() {
+        let mut buf = Vec::new();
+        let start = write_nla_nested_start(&mut buf, 7 | NLA_F_NESTED);
+        write_nla(&mut buf, 1, &[1, 2]);
+        write_nla_nested_end(&mut buf, start);
+        let parent_attrs = parse_nlattr(&buf);
+        assert_eq!(parent_attrs.len(), 1);
+        assert_eq!(parent_attrs[0].0, 7 | NLA_F_NESTED);
+        let child_attrs = parse_nlattr(parent_attrs[0].1);
+        assert_eq!(child_attrs.len(), 1);
+        assert_eq!(child_attrs[0].0, 1);
+        assert_eq!(child_attrs[0].1, &[1, 2][..]);
     }
 }

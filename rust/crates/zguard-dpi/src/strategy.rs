@@ -1,8 +1,16 @@
 //! Parser and presets for user-editable DPI bypass configs (Lua + zapret2 / winws2 CLI).
+//! Also supports classic zapret v1 .bat / CLI configs.
 
 use serde::{Deserialize, Serialize};
 
 pub const DPI_CONFIG_FILE: &str = "dpi-config.lua";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DpiConfigFormat {
+    Zapret2Lua,
+    Zapret1Cli,
+    Zapret2Cli,
+}
 
 pub const DEFAULT_DPI_CONFIG_LUA: &str = r#"-- Z-Guard DPI Config (zapret2 / Lua)
 -- Совместим с флагами zapret2 / winws2 и конфигами сообщества.
@@ -82,6 +90,40 @@ pub const PRESET_RAW_CLI: &str = r#"# Чистый формат аргумент
 --filter-tcp=443 --filter-l7=tls --hostlist-exclude=direct-dpi.txt --hostlist-exclude=vpn-domains.txt --hostlist-auto=autohostlist.txt --hostlist-auto-fail-threshold=3 --hostlist-auto-fail-time=60 --out-range=-d10 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld
 "#;
 
+pub const PRESET_ZAPRET1_CLASSIC: &str = r#"@echo off
+chcp 65001 >nul
+setlocal
+pushd "%~dp0"
+cd /d "%~dp0"
+
+set BIN=%~dp0bin\
+set LISTS=%~dp0lists\
+
+start "" "%BIN%winws.exe" ^
+--wf-tcp=443,2053,2083,2087,2096,8443 ^
+--wf-udp=443,19294-19344,50000-65535 ^
+--hostlist=%LISTS%direct-dpi.txt ^
+--hostlist-exclude=%LISTS%vpn-domains.txt ^
+--hostlist-auto=%LISTS%autohostlist.txt ^
+--hostlist-auto-fail-threshold=3 ^
+--hostlist-auto-fail-time=60 ^
+--filter-tcp=443 ^
+--filter-l7=tls ^
+--dpi-desync=fake,multisplit ^
+--dpi-desync-fooling=md5sig,badsum,badseq ^
+--dpi-desync-split-pos=1,midsld,sniext ^
+--dpi-desync-repeats=6 ^
+--dpi-desync-fake-tls=0x16030100a00100009c0303 ^
+--filter-udp=443 ^
+--filter-l7=quic ^
+--dpi-desync=fake ^
+--dpi-desync-fake-quic=0x0000000000000000 ^
+--filter-udp=19294-19344,50000-65535 ^
+--filter-l7=discord,stun ^
+--dpi-desync=fake ^
+--dpi-desync-repeats=6
+"#;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitPos {
     Byte(usize),
@@ -135,6 +177,8 @@ pub struct TcpRule {
     pub match_auto: bool,
     pub exclude_direct: bool,
     pub exclude_vpn: bool,
+    pub include_domains: Vec<String>,
+    pub exclude_domains: Vec<String>,
     pub use_fake: bool,
     pub fake_repeats: u8,
     pub fake_ttl: Option<u8>,
@@ -144,6 +188,8 @@ pub struct TcpRule {
     pub fake_ts_offset: Option<i32>,
     pub split_order: Option<SplitOrder>,
     pub split_positions: Vec<SplitPos>,
+    pub split_pos: SplitPos,
+    pub custom_fake_blob: Option<Vec<u8>>,
 }
 
 impl Default for TcpRule {
@@ -154,6 +200,8 @@ impl Default for TcpRule {
             match_auto: false,
             exclude_direct: false,
             exclude_vpn: false,
+            include_domains: Vec::new(),
+            exclude_domains: Vec::new(),
             use_fake: false,
             fake_repeats: 1,
             fake_ttl: None,
@@ -163,6 +211,8 @@ impl Default for TcpRule {
             fake_ts_offset: None,
             split_order: Some(SplitOrder::Disorder),
             split_positions: vec![SplitPos::Midsld],
+            split_pos: SplitPos::Midsld,
+            custom_fake_blob: None,
         }
     }
 }
@@ -175,11 +225,15 @@ pub struct UdpRule {
     pub payload_kind: UdpFakeKind,
     pub fake_blob: UdpFakeBlob,
     pub badsum: bool,
+    pub include_domains: Vec<String>,
+    pub exclude_domains: Vec<String>,
+    pub custom_fake_blob: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DpiStrategy {
     pub raw_zapret2: String,
+    pub format: DpiConfigFormat,
     pub autohostlist: AutoLearnConfig,
     pub tcp_rules: Vec<TcpRule>,
     pub udp_rules: Vec<UdpRule>,
@@ -200,10 +254,15 @@ impl DpiStrategy {
         }
 
         let mut autohostlist = AutoLearnConfig::default();
-        let raw_zapret2 = if looks_like_lua(trimmed) {
-            extract_lua_fields(trimmed, &mut autohostlist)?
+        let (format, raw_zapret2) = if looks_like_lua(trimmed) {
+            (
+                DpiConfigFormat::Zapret2Lua,
+                extract_lua_fields(trimmed, &mut autohostlist)?,
+            )
+        } else if is_zapret1_bat(trimmed) {
+            (DpiConfigFormat::Zapret1Cli, strip_bat_comments(trimmed)?)
         } else {
-            strip_cli_comments(trimmed)
+            (DpiConfigFormat::Zapret2Cli, strip_cli_comments(trimmed))
         };
 
         let tokens = tokenize_args(&raw_zapret2)?;
@@ -245,6 +304,7 @@ impl DpiStrategy {
 
         Ok(Self {
             raw_zapret2,
+            format,
             autohostlist,
             tcp_rules,
             udp_rules,
@@ -263,10 +323,16 @@ impl DpiStrategy {
         } else {
             "автосписок выкл".to_string()
         };
+        let fmt = match self.format {
+            DpiConfigFormat::Zapret2Lua => "zapret2 / Lua",
+            DpiConfigFormat::Zapret1Cli => "zapret v1 (.bat/CLI)",
+            DpiConfigFormat::Zapret2Cli => "zapret2 (raw CLI)",
+        };
         format!(
-            "TCP: {} правил · UDP: {} правил · {auto}",
+            "TCP: {} правил · UDP: {} правил · {} · {auto}",
             self.tcp_rules.len(),
-            self.udp_rules.len()
+            self.udp_rules.len(),
+            fmt
         )
     }
 }
@@ -420,6 +486,83 @@ fn strip_cli_comments(text: &str) -> String {
         .join(" ")
 }
 
+fn is_zapret1_bat(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("winws.exe")
+        || lower.contains("nfqws")
+        || lower.contains("--wf-tcp")
+        || lower.contains("--wf-udp")
+        || lower.contains("@echo")
+        || lower.contains("chcp")
+        || lower.contains("setlocal")
+        || lower.contains("start \"\"")
+        || lower.contains("%bin%")
+        || lower.contains("%lists%")
+}
+
+fn strip_bat_comments(text: &str) -> Result<String, String> {
+    let mut joined = String::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("@echo")
+            || lower.starts_with("chcp")
+            || lower.starts_with("setlocal")
+            || lower.starts_with("pushd")
+            || lower.starts_with("cd ")
+            || lower.starts_with("if ")
+            || lower.starts_with("goto")
+            || lower.starts_with("taskkill")
+            || lower.starts_with("net stop")
+            || lower.starts_with("rem ")
+            || lower.starts_with("::")
+        {
+            continue;
+        }
+
+        let mut cleaned = trimmed;
+
+        if cleaned.ends_with('^') || cleaned.ends_with('\\') {
+            cleaned = cleaned
+                .trim_end_matches('^')
+                .trim_end_matches('\\')
+                .trim_end();
+        }
+
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(cleaned);
+    }
+
+    let mut out = String::new();
+    for token in joined.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if lower == "start"
+            || lower == "winws.exe"
+            || lower == "winws"
+            || lower == "nfqws"
+            || lower == "nfqws2"
+            || lower.ends_with("winws.exe")
+            || lower.ends_with("winws")
+            || lower.ends_with("nfqws")
+            || lower.ends_with("nfqws2")
+        {
+            continue;
+        }
+        out.push_str(token);
+        out.push(' ');
+    }
+
+    Ok(out.trim().to_string())
+}
+
 fn tokenize_args(text: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -473,6 +616,8 @@ fn parse_rule_group(
     let mut udp_blob: Option<UdpFakeBlob> = None;
     let mut udp_badsum = false;
     let mut has_hostlist = false;
+    let mut wf_tcp_ports: Option<Vec<(u16, u16)>> = None;
+    let mut wf_udp_ports: Option<Vec<(u16, u16)>> = None;
 
     for arg in args {
         let (key, val) = match arg.split_once('=') {
@@ -489,6 +634,16 @@ fn parse_rule_group(
             "--filter-udp" => {
                 if let Some(v) = val {
                     udp_ranges.extend(parse_port_ranges(v)?);
+                }
+            }
+            "--wf-tcp" => {
+                if let Some(v) = val {
+                    wf_tcp_ports = Some(parse_port_ranges(v)?);
+                }
+            }
+            "--wf-udp" => {
+                if let Some(v) = val {
+                    wf_udp_ports = Some(parse_port_ranges(v)?);
                 }
             }
             "--hostlist" => {
@@ -513,6 +668,26 @@ fn parse_rule_group(
                     }
                     if lower.contains("vpn") {
                         tcp.exclude_vpn = true;
+                    }
+                }
+            }
+            "--hostlist-domains" => {
+                if let Some(v) = val {
+                    for d in v.split(',') {
+                        let d = d.trim().to_ascii_lowercase();
+                        if !d.is_empty() {
+                            tcp.include_domains.push(d);
+                        }
+                    }
+                }
+            }
+            "--hostlist-exclude-domains" => {
+                if let Some(v) = val {
+                    for d in v.split(',') {
+                        let d = d.trim().to_ascii_lowercase();
+                        if !d.is_empty() {
+                            tcp.exclude_domains.push(d);
+                        }
                     }
                 }
             }
@@ -544,6 +719,7 @@ fn parse_rule_group(
                         &mut udp_repeats,
                         &mut udp_blob,
                         &mut udp_badsum,
+                        warnings,
                     );
                 }
             }
@@ -561,18 +737,28 @@ fn parse_rule_group(
             "--dpi-desync-fooling" => {
                 if let Some(v) = val {
                     let lower = v.to_ascii_lowercase();
-                    if lower.contains("md5sig") || lower.contains("md5") {
-                        tcp.fake_md5 = true;
-                    }
-                    if lower.contains("badsum") {
-                        tcp.fake_badsum = true;
-                        udp_badsum = true;
-                    }
-                    if lower.contains("badseq") {
-                        tcp.fake_seq_offset = -10_000;
-                    }
-                    if lower.split(',').any(|p| p.trim() == "ts") {
-                        tcp.fake_ts_offset = Some(-600_000);
+                    for part in lower.split(',') {
+                        let p = part.trim();
+                        match p {
+                            "md5sig" | "md5" => tcp.fake_md5 = true,
+                            "badsum" => {
+                                tcp.fake_badsum = true;
+                                udp_badsum = true;
+                            }
+                            "badseq" => tcp.fake_seq_offset = -10_000,
+                            "ts" => tcp.fake_ts_offset = Some(-600_000),
+                            "datanoack" => {
+                                warnings.push(
+                                    "fooling=datanoack: best-effort TCP badack/seq trick".into(),
+                                );
+                            }
+                            "hopbyhop" | "ipfrag2" => {
+                                warnings.push(format!(
+                                    "fooling={p}: kernel-only option, ignored on userspace DPI"
+                                ));
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -581,9 +767,40 @@ fn parse_rule_group(
                     tcp.fake_ttl = Some(n.max(1));
                 }
             }
+            "--dpi-desync-fake-ttl" => {
+                if let Some(n) = val.and_then(|v| v.parse::<u8>().ok()) {
+                    tcp.fake_ttl = Some(n.max(1));
+                }
+            }
+            "--dpi-desync-autottl" => {
+                if let Some(v) = val {
+                    let parts: Vec<&str> = v.split(',').map(|s| s.trim()).collect();
+                    if parts.len() >= 2 {
+                        if let (Ok(delta), Ok(max_ttl)) =
+                            (parts[0].parse::<i8>(), parts[1].parse::<u8>())
+                        {
+                            tcp.fake_ttl = Some(max_ttl);
+                            warnings.push(format!(
+                                "autottl: delta={delta}, max_ttl={max_ttl} (using max_ttl)"
+                            ));
+                        }
+                    } else if let Ok(ttl) = v.parse::<u8>() {
+                        tcp.fake_ttl = Some(ttl.max(1));
+                    } else {
+                        tcp.fake_ttl = Some(4);
+                        warnings.push("autottl: using default low fake TTL=4".into());
+                    }
+                } else {
+                    tcp.fake_ttl = Some(4);
+                    warnings.push("autottl: using default low fake TTL=4".into());
+                }
+            }
             "--dpi-desync-split-pos" => {
                 if let Some(v) = val {
                     tcp.split_positions = parse_split_positions(v);
+                    if !tcp.split_positions.is_empty() {
+                        tcp.split_pos = tcp.split_positions[0];
+                    }
                 }
             }
             "--out-range" => {
@@ -610,12 +827,74 @@ fn parse_rule_group(
                     }
                 }
             }
-            "--in-range" | "--wf-tcp" | "--wf-udp" => {}
+            "--dpi-desync-fake-tls" => {
+                if let Some(v) = val {
+                    if let Some(blob) = parse_fake_blob(v, warnings) {
+                        tcp.custom_fake_blob = Some(blob);
+                        tcp.use_fake = true;
+                    }
+                }
+            }
+            "--dpi-desync-fake-quic" => {
+                if let Some(v) = val {
+                    if let Some(_blob) = parse_fake_blob(v, warnings) {
+                        udp_blob = Some(UdpFakeBlob::QuicInitial);
+                        udp_kind = UdpFakeKind::QuicInitial;
+                    }
+                }
+            }
+            "--dpi-desync-fake-http" => {
+                if let Some(v) = val {
+                    if let Some(blob) = parse_fake_blob(v, warnings) {
+                        tcp.custom_fake_blob = Some(blob);
+                        tcp.use_fake = true;
+                    }
+                }
+            }
+            "--dpi-desync-cutoff" => {
+                if let Some(_v) = val {
+                    warnings
+                        .push("dpi-desync-cutoff: ignored (no-op in this implementation)".into());
+                }
+            }
+            "--dpi-desync-split-seqovl" => {
+                if let Some(_v) = val {
+                    warnings.push(
+                        "dpi-desync-split-seqovl: ignored (no-op in this implementation)".into(),
+                    );
+                }
+            }
+            "--dpi-desync-split-http-req" => {
+                if let Some(_v) = val {
+                    warnings.push(
+                        "dpi-desync-split-http-req: ignored (no-op in this implementation)".into(),
+                    );
+                }
+            }
+            "--dpi-desync-split-tls" => {
+                if let Some(_v) = val {
+                    warnings.push(
+                        "dpi-desync-split-tls: ignored (no-op in this implementation)".into(),
+                    );
+                }
+            }
+            "--in-range" => {}
             other => {
                 if other.starts_with("--") {
                     warnings.push(format!("Игнорируется флаг {other}"));
                 }
             }
+        }
+    }
+
+    if tcp.port_ranges.is_empty() {
+        if let Some(wf) = wf_tcp_ports {
+            tcp.port_ranges = wf;
+        }
+    }
+    if udp_ranges.is_empty() {
+        if let Some(wf) = wf_udp_ports {
+            udp_ranges = wf;
         }
     }
 
@@ -626,6 +905,9 @@ fn parse_rule_group(
         }
         if tcp.split_order.is_some() && tcp.split_positions.is_empty() {
             tcp.split_positions.push(SplitPos::Midsld);
+        }
+        if !tcp.split_positions.is_empty() {
+            tcp.split_pos = tcp.split_positions[0];
         }
         if tcp.use_fake || tcp.split_order.is_some() {
             tcp_rules.push(tcp);
@@ -649,10 +931,38 @@ fn parse_rule_group(
             payload_kind: udp_kind,
             fake_blob,
             badsum: udp_badsum,
+            include_domains: Vec::new(),
+            exclude_domains: Vec::new(),
+            custom_fake_blob: None,
         });
     }
 
     Ok(())
+}
+
+fn parse_fake_blob(spec: &str, warnings: &mut Vec<String>) -> Option<Vec<u8>> {
+    let spec = spec.trim();
+    if spec.starts_with("0x") || spec.starts_with("0X") {
+        let hex = &spec[2..];
+        if !hex.len().is_multiple_of(2) {
+            warnings.push(format!("fake blob hex length must be even: {spec}"));
+            return None;
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        for chunk in hex.as_bytes().chunks(2) {
+            let byte_str = std::str::from_utf8(chunk).ok()?;
+            let byte = u8::from_str_radix(byte_str, 16).ok()?;
+            out.push(byte);
+        }
+        return Some(out);
+    }
+    if spec.ends_with(".bin") {
+        warnings.push(format!(
+            "fake blob .bin file '{spec}' not embedded; using default embedded blob"
+        ));
+        return None;
+    }
+    None
 }
 
 fn apply_lua_desync(
@@ -661,6 +971,7 @@ fn apply_lua_desync(
     udp_repeats: &mut u8,
     udp_blob: &mut Option<UdpFakeBlob>,
     udp_badsum: &mut bool,
+    warnings: &mut Vec<String>,
 ) {
     let mut parts = spec.split(':');
     let Some(action) = parts.next() else {
@@ -684,13 +995,24 @@ fn apply_lua_desync(
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
         match k.trim().to_ascii_lowercase().as_str() {
             "blob" => {
-                let vl = v.to_ascii_lowercase();
-                if vl.contains("quic") {
-                    *udp_blob = Some(UdpFakeBlob::QuicInitial);
-                } else if vl.contains("stun") {
-                    *udp_blob = Some(UdpFakeBlob::Stun);
-                } else if vl.contains("discord") {
-                    *udp_blob = Some(UdpFakeBlob::DiscordDiscovery);
+                let vl = v.trim();
+                if vl.starts_with("0x") || vl.starts_with("0X") {
+                    if let Some(blob) = parse_fake_blob(vl, warnings) {
+                        if action_lower.contains("fake") {
+                            tcp.custom_fake_blob = Some(blob);
+                        }
+                    }
+                } else if vl.ends_with(".bin") {
+                    warnings.push(format!("lua-desync blob .bin file '{vl}' not embedded; using default embedded blob"));
+                } else {
+                    let vl_lower = vl.to_ascii_lowercase();
+                    if vl_lower.contains("quic") {
+                        *udp_blob = Some(UdpFakeBlob::QuicInitial);
+                    } else if vl_lower.contains("stun") {
+                        *udp_blob = Some(UdpFakeBlob::Stun);
+                    } else if vl_lower.contains("discord") {
+                        *udp_blob = Some(UdpFakeBlob::DiscordDiscovery);
+                    }
                 }
             }
             "tcp_md5" | "md5sig" => tcp.fake_md5 = true,
@@ -736,8 +1058,6 @@ fn apply_lua_desync(
         && tcp.fake_seq_offset == 0
         && tcp.fake_ts_offset.is_none()
     {
-        // Если не задан ни один другой способ отсечения фейка (md5, badseq, ts, ttl),
-        // используем неверную контрольную сумму.
         tcp.fake_badsum = true;
     }
 }
@@ -854,5 +1174,158 @@ mod tests {
     #[test]
     fn rejects_empty_config() {
         assert!(DpiStrategy::parse("   \n# comment only").is_err());
+    }
+
+    #[test]
+    fn parses_zapret1_classic_preset() {
+        let parsed =
+            DpiStrategy::parse(PRESET_ZAPRET1_CLASSIC).expect("zapret1 classic preset must parse");
+        assert_eq!(parsed.format, DpiConfigFormat::Zapret1Cli);
+        assert!(!parsed.tcp_rules.is_empty());
+        assert!(!parsed.udp_rules.is_empty());
+        assert!(parsed.autohostlist.enabled);
+        let tcp_rule = &parsed.tcp_rules[0];
+        assert!(tcp_rule.use_fake);
+        assert!(tcp_rule.fake_md5);
+        assert!(tcp_rule.fake_badsum);
+        assert_eq!(tcp_rule.fake_seq_offset, -10_000);
+        assert!(tcp_rule.split_positions.len() >= 2);
+        assert!(tcp_rule
+            .split_positions
+            .iter()
+            .any(|p| matches!(p, SplitPos::Midsld)));
+        assert!(tcp_rule
+            .split_positions
+            .iter()
+            .any(|p| matches!(p, SplitPos::Sni)));
+        assert_eq!(tcp_rule.split_pos, tcp_rule.split_positions[0]);
+    }
+
+    #[test]
+    fn parses_zapret1_wf_tcp_wf_udp_fallback() {
+        let raw = "@echo off\nchcp 65001\nstart \"\" winws.exe --wf-tcp=443,8443 --wf-udp=443,50000-65535 --filter-tcp=443 --filter-l7=tls --dpi-desync=fake --dpi-desync-fooling=badsum";
+        let parsed = DpiStrategy::parse(raw).expect("zapret1 with wf-tcp/wf-udp");
+        assert_eq!(parsed.format, DpiConfigFormat::Zapret1Cli);
+        let tcp_rule = &parsed.tcp_rules[0];
+        assert!(tcp_rule
+            .port_ranges
+            .iter()
+            .any(|&(a, b)| a == 443 && b == 443));
+        let udp_rule = &parsed.udp_rules[0];
+        assert!(udp_rule
+            .port_ranges
+            .iter()
+            .any(|&(a, b)| a == 443 && b == 443));
+        assert!(udp_rule
+            .port_ranges
+            .iter()
+            .any(|&(a, b)| a == 50000 && b == 65535));
+    }
+
+    #[test]
+    fn parses_zapret1_hostlist_domains_exclude_domains() {
+        let raw = "@echo off\n--filter-tcp=443 --filter-l7=tls --hostlist-domains=example.com,test.org --hostlist-exclude-domains=cdn.example.com --dpi-desync=fake,split --dpi-desync-split-pos=1,midsld";
+        let parsed = DpiStrategy::parse(raw).expect("zapret1 hostlist-domains");
+        assert_eq!(parsed.format, DpiConfigFormat::Zapret1Cli);
+        let tcp_rule = &parsed.tcp_rules[0];
+        assert!(tcp_rule
+            .include_domains
+            .contains(&"example.com".to_string()));
+        assert!(tcp_rule.include_domains.contains(&"test.org".to_string()));
+        assert!(tcp_rule
+            .exclude_domains
+            .contains(&"cdn.example.com".to_string()));
+        assert_eq!(tcp_rule.split_positions.len(), 2);
+    }
+
+    #[test]
+    fn parses_zapret1_autottl_and_fake_ttl() {
+        let raw1 = "--filter-tcp=443 --filter-l7=tls --dpi-desync=fake --dpi-desync-autottl=2,5";
+        let parsed1 = DpiStrategy::parse(raw1).expect("zapret1 autottl with delta,max");
+        assert_eq!(parsed1.tcp_rules[0].fake_ttl, Some(5));
+
+        let raw2 = "--filter-tcp=443 --filter-l7=tls --dpi-desync=fake --dpi-desync-fake-ttl=3";
+        let parsed2 = DpiStrategy::parse(raw2).expect("zapret1 fake-ttl");
+        assert_eq!(parsed2.tcp_rules[0].fake_ttl, Some(3));
+    }
+
+    #[test]
+    fn parses_zapret1_fake_tls_hex_blob() {
+        let raw = "--filter-tcp=443 --filter-l7=tls --dpi-desync=fake --dpi-desync-fake-tls=0x16030100a00100009c0303";
+        let parsed = DpiStrategy::parse(raw).expect("zapret1 fake-tls hex blob");
+        assert!(parsed.tcp_rules[0].custom_fake_blob.is_some());
+        let blob = parsed.tcp_rules[0].custom_fake_blob.as_ref().unwrap();
+        assert_eq!(blob[0], 0x16);
+        assert_eq!(blob[1], 0x03);
+    }
+
+    #[test]
+    fn parses_zapret1_fake_tls_bin_file_fallback() {
+        let raw = "--filter-tcp=443 --filter-l7=tls --dpi-desync=fake --dpi-desync-fake-tls=tls_clienthello_www_google_com.bin";
+        let parsed = DpiStrategy::parse(raw).expect("zapret1 fake-tls bin file");
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|w| w.contains(".bin file") && w.contains("not embedded")));
+        assert!(parsed.tcp_rules[0].use_fake);
+    }
+
+    #[test]
+    fn parses_zapret1_fooling_md5sig_badsum_badseq_ts() {
+        let raw = "--filter-tcp=443 --filter-l7=tls --dpi-desync=fake --dpi-desync-fooling=md5sig,badsum,badseq,ts,datanoack,hopbyhop,ipfrag2";
+        let parsed = DpiStrategy::parse(raw).expect("zapret1 fooling");
+        let tcp_rule = &parsed.tcp_rules[0];
+        assert!(tcp_rule.fake_md5);
+        assert!(tcp_rule.fake_badsum);
+        assert_eq!(tcp_rule.fake_seq_offset, -10_000);
+        assert_eq!(tcp_rule.fake_ts_offset, Some(-600_000));
+        assert!(parsed.warnings.iter().any(|w| w.contains("datanoack")));
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|w| w.contains("hopbyhop") && w.contains("kernel-only")));
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|w| w.contains("ipfrag2") && w.contains("kernel-only")));
+    }
+
+    #[test]
+    fn parses_zapret1_split_positions_multisplit() {
+        let raw = "--filter-tcp=443 --filter-l7=tls --dpi-desync=multisplit --dpi-desync-split-pos=1,midsld,sniext,endhost";
+        let parsed = DpiStrategy::parse(raw).expect("zapret1 multisplit");
+        let tcp_rule = &parsed.tcp_rules[0];
+        assert_eq!(tcp_rule.split_order, Some(SplitOrder::Split));
+        assert_eq!(tcp_rule.split_positions.len(), 4);
+        assert!(matches!(tcp_rule.split_positions[0], SplitPos::Byte(1)));
+        assert!(matches!(tcp_rule.split_positions[1], SplitPos::Midsld));
+        assert!(matches!(tcp_rule.split_positions[2], SplitPos::Sni));
+        assert!(matches!(tcp_rule.split_positions[3], SplitPos::SniEnd));
+    }
+
+    #[test]
+    fn detects_format_correctly() {
+        let lua_cfg = "zguard = { zapret2 = [[--filter-tcp=443 --lua-desync=fake]] }";
+        let parsed_lua = DpiStrategy::parse(lua_cfg).expect("lua config");
+        assert_eq!(parsed_lua.format, DpiConfigFormat::Zapret2Lua);
+
+        let cli_cfg = "--filter-tcp=443 --filter-l7=tls --lua-desync=fake:blob=fake_default_tls";
+        let parsed_cli = DpiStrategy::parse(cli_cfg).expect("zapret2 cli");
+        assert_eq!(parsed_cli.format, DpiConfigFormat::Zapret2Cli);
+
+        let bat_cfg = "@echo off\nwinws.exe --filter-tcp=443 --dpi-desync=fake";
+        let parsed_bat = DpiStrategy::parse(bat_cfg).expect("zapret1 bat");
+        assert_eq!(parsed_bat.format, DpiConfigFormat::Zapret1Cli);
+    }
+
+    #[test]
+    fn summary_shows_format() {
+        let lua_cfg = "zguard = { zapret2 = [[--filter-tcp=443 --lua-desync=fake]] }";
+        let parsed_lua = DpiStrategy::parse(lua_cfg).expect("lua config");
+        assert!(parsed_lua.summary().contains("zapret2 / Lua"));
+
+        let bat_cfg = "@echo off\nwinws.exe --filter-tcp=443 --dpi-desync=fake";
+        let parsed_bat = DpiStrategy::parse(bat_cfg).expect("zapret1 bat");
+        assert!(parsed_bat.summary().contains("zapret v1"));
     }
 }

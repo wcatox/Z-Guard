@@ -177,11 +177,7 @@ pub fn modal_panel(_: &Theme) -> container::Style {
             width: 1.0,
             radius: 14.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.50),
-            offset: iced::Vector::new(0.0, 8.0),
-            blur_radius: 24.0,
-        },
+        shadow: Shadow::default(),
         snap: true,
         ..container::Style::default()
     }
@@ -195,11 +191,7 @@ pub fn menu_panel(_: &Theme) -> container::Style {
             width: 1.0,
             radius: 10.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-            offset: iced::Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-        },
+        shadow: Shadow::default(),
         snap: true,
         ..container::Style::default()
     }
@@ -276,11 +268,7 @@ pub fn toast_box(alpha: f32) -> impl Fn(&Theme) -> container::Style {
                 radius: 10.0.into(),
             },
             text_color: Some(with_alpha(t1(), a)),
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.45 * a),
-                offset: iced::Vector::new(0.0, 4.0),
-                blur_radius: 14.0,
-            },
+            shadow: Shadow::default(),
             snap: true,
         }
     }
@@ -575,11 +563,7 @@ pub fn dark_menu(_: &Theme) -> iced::overlay::menu::Style {
         text_color: t1(),
         selected_text_color: t1(),
         selected_background: Background::Color(active_bg()),
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-            offset: iced::Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-        },
+        shadow: Shadow::default(),
     }
 }
 

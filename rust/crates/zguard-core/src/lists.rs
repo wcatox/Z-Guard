@@ -21,8 +21,8 @@ pub const DPI_CONFIG_FILE: &str = "dpi-config.lua";
 pub const AUTO_MAX_ENTRIES: usize = 5000;
 const IP_CACHE_MAX: usize = 4096;
 const IP_CACHE_TTL: Duration = Duration::from_secs(7200);
-const AUTO_WRITE_DEBOUNCE: Duration = Duration::from_millis(1500);
-const AUTO_FLUSH_THRESHOLD: usize = 32;
+const AUTO_WRITE_DEBOUNCE: Duration = Duration::from_millis(500);
+const AUTO_FLUSH_THRESHOLD: usize = 8;
 
 const LOCAL_SUFFIXES: &[&str] = &[
     ".local",
@@ -452,8 +452,18 @@ impl ListStore {
             content.push('\n');
         }
         let tmp = path.with_extension("tmp");
-        fs::write(&tmp, content.as_bytes())?;
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(content.as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+        }
         fs::rename(&tmp, &path)?;
+        // Sync parent directory to ensure rename is durable on some filesystems
+        if let Ok(dir) = std::fs::File::open(self.dir.as_os_str()) {
+            let _ = dir.sync_all();
+        }
         self.reload();
         Ok(())
     }

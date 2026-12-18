@@ -42,7 +42,7 @@ flowchart LR
 ## Быстрая установка сервера
 
 ```bash
-sudo bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/install.sh)
+curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/install.sh -o /tmp/zguard-install.sh && sudo bash /tmp/zguard-install.sh && rm -f /tmp/zguard-install.sh
 ```
 
 После установки:

@@ -7,6 +7,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod ai;
 pub mod dns;
 pub mod lists;
 pub mod log;
@@ -16,6 +17,12 @@ pub mod sync;
 pub mod transport;
 pub mod tun;
 
+pub use ai::{
+    diagnose_network, filter_safe_tail_domains, list_ai_models, resolve_tail,
+    suggest_dpi_candidates, suggest_routing, test_ai_connection, DpiCandidate, DpiFailureReason,
+    DpiTelemetryEvent, DpiTelemetryLog, NetworkDiagSnapshot, NetworkDiagnosis, RoutingSuggestion,
+    TailResolution,
+};
 pub use dns::{DnsConfig, DnsProxy};
 pub use lists::{
     default_smart_domains_text, ensure_files, DnsIpCache, DomainLists, DomainSet, ListStore,
@@ -24,8 +31,10 @@ pub use lists::{
 pub use log::LogBuffer;
 pub use metrics::{DnsMetrics, DnsMetricsSnapshot};
 pub use net::{is_unsafe_ip, parse_cidr, NoopRouteSink, RouteSink};
+pub use sync::{load_ai_config, save_ai_config, AI_CONFIG_FILE};
 pub use transport::{ObfsTransportFactory, TransportMode};
 pub use tun::{channel as tun_channel, ChannelTunRx, ChannelTunTx, HostChannel};
+pub use zguard_proto::{AiConfig, AiPrompts, AiProvider};
 
 /// Split-tunnel mode selected in the client UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

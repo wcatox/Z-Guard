@@ -7,6 +7,7 @@
 //! 3. Smart DNS `all` mode → Smart DNS for everything else;
 //! 4. direct DNS, with `77.88.8.8` as the last resort.
 
+use std::hash::{Hash, Hasher};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
@@ -33,6 +34,158 @@ const MAX_UDP_REQUEST: usize = 4096;
 const MAX_TCP_REQUEST: usize = 65535;
 const MAX_CONCURRENT: usize = 256;
 const SMART_ERROR_INTERVAL_SECS: u64 = 15;
+const DNS_CACHE_MAX_ENTRIES: usize = 1024;
+const DNS_CACHE_MIN_TTL_SECS: u64 = 15;
+const DNS_CACHE_MAX_TTL_SECS: u64 = 120;
+const DNS_HEDGE_TIMEOUT_MS: u64 = 180;
+
+/// Cache key for DNS responses: (lowercase qname, qtype, mode_key, list_generation)
+#[derive(Debug, Clone, Eq)]
+struct DnsCacheKey {
+    qname_lower: String,
+    qtype: u16,
+    mode_key: u8,
+    list_gen: u64,
+}
+
+impl PartialEq for DnsCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.qname_lower == other.qname_lower
+            && self.qtype == other.qtype
+            && self.mode_key == other.mode_key
+            && self.list_gen == other.list_gen
+    }
+}
+
+impl Hash for DnsCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.qname_lower.hash(state);
+        self.qtype.hash(state);
+        self.mode_key.hash(state);
+        self.list_gen.hash(state);
+    }
+}
+
+/// Cached DNS response entry.
+#[derive(Debug, Clone)]
+struct DnsCacheEntry {
+    response: Vec<u8>,
+    expires_at: Instant,
+}
+
+struct DnsResponseCache {
+    map: Mutex<lru::LruCache<DnsCacheKey, DnsCacheEntry>>,
+}
+
+impl DnsResponseCache {
+    fn new() -> Self {
+        Self {
+            map: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(DNS_CACHE_MAX_ENTRIES).unwrap(),
+            )),
+        }
+    }
+
+    fn get(&self, key: &DnsCacheKey, metrics: &DnsMetrics) -> Option<Vec<u8>> {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(key) {
+            if entry.expires_at > Instant::now() {
+                DnsMetrics::inc(&metrics.cache_hits);
+                let response = entry.response.clone();
+                return Some(response);
+            } else {
+                map.pop(key);
+            }
+        }
+        DnsMetrics::inc(&metrics.cache_misses);
+        None
+    }
+
+    fn insert(&self, key: DnsCacheKey, response: Vec<u8>, ttl_secs: u32) {
+        let ttl_secs = ttl_secs.clamp(DNS_CACHE_MIN_TTL_SECS as u32, DNS_CACHE_MAX_TTL_SECS as u32);
+        let expires_at = Instant::now() + Duration::from_secs(ttl_secs as u64);
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.put(
+            key,
+            DnsCacheEntry {
+                response,
+                expires_at,
+            },
+        );
+    }
+
+    fn extract_ttl(response: &[u8]) -> u32 {
+        if response.len() < 12 {
+            return DNS_CACHE_MIN_TTL_SECS as u32;
+        }
+        let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
+        let mut offset = 12;
+        for _ in 0..qdcount {
+            while offset < response.len() && response[offset] != 0 {
+                offset += 1 + response[offset] as usize;
+            }
+            offset += 1;
+            offset += 4; // qtype + qclass
+        }
+        if offset + 10 > response.len() {
+            return DNS_CACHE_MIN_TTL_SECS as u32;
+        }
+        let ancount = u16::from_be_bytes([response[6], response[7]]);
+        if ancount == 0 {
+            return DNS_CACHE_MIN_TTL_SECS as u32;
+        }
+        let mut min_ttl = u32::MAX;
+        for _ in 0..ancount {
+            if offset + 10 > response.len() {
+                break;
+            }
+            offset += 2; // name pointer
+            let rtype = u16::from_be_bytes([response[offset], response[offset + 1]]);
+            offset += 8; // type + class + ttl (4 bytes)
+            let ttl = u32::from_be_bytes([
+                response[offset - 4],
+                response[offset - 3],
+                response[offset - 2],
+                response[offset - 1],
+            ]);
+            if rtype == 1 || rtype == 28 {
+                min_ttl = min_ttl.min(ttl);
+            }
+            let rdlen = u16::from_be_bytes([response[offset], response[offset + 1]]) as usize;
+            offset += 2 + rdlen;
+        }
+        if min_ttl == u32::MAX {
+            DNS_CACHE_MIN_TTL_SECS as u32
+        } else {
+            min_ttl
+        }
+    }
+}
+
+/// Mode key for cache: 0=direct, 1=vpn, 2=smart, 3=full
+fn mode_key(config: &DnsConfig, lists: &crate::lists::DomainLists, question_name: &str) -> u8 {
+    if config.routing_mode == RoutingMode::Full {
+        return 3;
+    }
+    if config
+        .smart_dns
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .is_some()
+    {
+        if lists.is_smart(question_name) {
+            return 2;
+        }
+        if config.smart_dns_mode == SmartMode::All {
+            return 2;
+        }
+    }
+    if lists.is_vpn(question_name, config.routing_mode) {
+        return 1;
+    }
+    0
+}
 
 /// Runtime DNS configuration.
 #[derive(Debug, Clone)]
@@ -83,6 +236,7 @@ pub struct DnsProxy {
     metrics: Arc<DnsMetrics>,
     last_smart_error: Mutex<Option<Instant>>,
     semaphore: Arc<Semaphore>,
+    dns_cache: Arc<DnsResponseCache>,
 }
 
 impl std::fmt::Debug for DnsProxy {
@@ -112,6 +266,7 @@ impl DnsProxy {
             metrics,
             last_smart_error: Mutex::new(None),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+            dns_cache: Arc::new(DnsResponseCache::new()),
         })
     }
 
@@ -158,9 +313,31 @@ impl DnsProxy {
         DnsMetrics::inc(&self.metrics.queries);
         let config = self.config();
         let lists = self.lists.snapshot();
+        let list_gen = self.lists.sync_generation()
+            ^ self
+                .lists
+                .auto_generation()
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let question = wire::parse_question(request);
 
+        let cache_key = question.as_ref().map(|q| DnsCacheKey {
+            qname_lower: q.name.to_ascii_lowercase(),
+            qtype: q.qtype,
+            mode_key: mode_key(&config, &lists, &q.name),
+            list_gen,
+        });
+
         if let Some(question) = &question {
+            let key = cache_key.as_ref().unwrap();
+            // Check cache first
+            if let Some(mut cached_response) = self.dns_cache.get(key, &self.metrics) {
+                // Rewrite TX ID to match the incoming request
+                if cached_response.len() >= 2 && request.len() >= 2 {
+                    cached_response[0..2].copy_from_slice(&request[0..2]);
+                }
+                return Some(cached_response);
+            }
+
             // 1. Full routing mode: suppress AAAA/HTTPS and resolve every domain
             //    through the tunnel (vpn_dns -> tun_dns), bypassing third-party
             //    Smart DNS and preventing IPv6 bypass of the IPv4-only tunnel.
@@ -169,22 +346,21 @@ impl DnsProxy {
                     DnsMetrics::inc(&self.metrics.suppressed);
                     return wire::build_empty_no_error(request, question.q_end);
                 }
-                match query_raw(config.vpn_dns, request, is_tcp).await {
-                    Ok(response) => {
+                let response = self
+                    .query_with_hedge(config.vpn_dns, request, is_tcp, config.tun_dns)
+                    .await;
+                match response {
+                    Ok(response) if response.len() >= 12 => {
                         DnsMetrics::inc(&self.metrics.vpn_queries);
                         self.record_ip_cache(&question.name, &response);
+                        let ttl = DnsResponseCache::extract_ttl(&response);
+                        self.dns_cache.insert(key.clone(), response.clone(), ttl);
                         return Some(response);
                     }
+                    Ok(_) => {
+                        // Short response, treat as failure
+                    }
                     Err(vpn_err) => {
-                        if let Some(tun_dns) = config.tun_dns {
-                            if tun_dns != config.vpn_dns {
-                                if let Ok(response) = query_raw(tun_dns, request, is_tcp).await {
-                                    DnsMetrics::inc(&self.metrics.vpn_queries);
-                                    self.record_ip_cache(&question.name, &response);
-                                    return Some(response);
-                                }
-                            }
-                        }
                         self.logs.log(format!(
                             "[DNS] VPN upstream {} failed for {}: {vpn_err:#}",
                             config.vpn_dns, question.name
@@ -209,14 +385,16 @@ impl DnsProxy {
                         DnsMetrics::inc(&self.metrics.suppressed);
                         return wire::build_empty_no_error(request, question.q_end);
                     }
-                    match self
+                    let response = self
                         .smart
                         .forward_smart(target, request, is_tcp, &config.bootstrap_dns)
-                        .await
-                    {
+                        .await;
+                    match response {
                         Ok(response) if response.len() >= 12 => {
                             DnsMetrics::inc(&self.metrics.smart_queries);
                             self.record_ip_cache(&question.name, &response);
+                            let ttl = DnsResponseCache::extract_ttl(&response);
+                            self.dns_cache.insert(key.clone(), response.clone(), ttl);
                             return Some(response);
                         }
                         Ok(_) => {}
@@ -236,24 +414,19 @@ impl DnsProxy {
                     DnsMetrics::inc(&self.metrics.suppressed);
                     return wire::build_empty_no_error(request, question.q_end);
                 }
-                match query_raw(config.vpn_dns, request, is_tcp).await {
+                let response = self
+                    .query_with_hedge(config.vpn_dns, request, is_tcp, config.tun_dns)
+                    .await;
+                match response {
                     Ok(response) => {
                         DnsMetrics::inc(&self.metrics.vpn_queries);
                         self.record_ip_cache(&question.name, &response);
                         self.add_routes(&config, &question.name, &response);
+                        let ttl = DnsResponseCache::extract_ttl(&response);
+                        self.dns_cache.insert(key.clone(), response.clone(), ttl);
                         return Some(response);
                     }
                     Err(vpn_err) => {
-                        if let Some(tun_dns) = config.tun_dns {
-                            if tun_dns != config.vpn_dns {
-                                if let Ok(response) = query_raw(tun_dns, request, is_tcp).await {
-                                    DnsMetrics::inc(&self.metrics.vpn_queries);
-                                    self.record_ip_cache(&question.name, &response);
-                                    self.add_routes(&config, &question.name, &response);
-                                    return Some(response);
-                                }
-                            }
-                        }
                         self.logs.log(format!(
                             "[DNS] VPN upstream {} failed for {}: {vpn_err:#}",
                             config.vpn_dns, question.name
@@ -271,14 +444,16 @@ impl DnsProxy {
                         DnsMetrics::inc(&self.metrics.suppressed);
                         return wire::build_empty_no_error(request, question.q_end);
                     }
-                    match self
+                    let response = self
                         .smart
                         .forward_smart(target, request, is_tcp, &config.bootstrap_dns)
-                        .await
-                    {
+                        .await;
+                    match response {
                         Ok(response) if response.len() >= 12 => {
                             DnsMetrics::inc(&self.metrics.smart_queries);
                             self.record_ip_cache(&question.name, &response);
+                            let ttl = DnsResponseCache::extract_ttl(&response);
+                            self.dns_cache.insert(key.clone(), response.clone(), ttl);
                             return Some(response);
                         }
                         Ok(_) => {}
@@ -290,8 +465,12 @@ impl DnsProxy {
             }
         }
 
-        // 5. Direct DNS, then the same last-resort resolver as the Go client.
-        match query_raw(config.direct_dns, request, is_tcp).await {
+        // 5. Direct DNS with hedged fallback to bootstrap resolvers.
+        let direct_upstreams: Vec<SocketAddr> = std::iter::once(config.direct_dns)
+            .chain(config.bootstrap_dns.iter().cloned())
+            .collect();
+        let response = self.query_hedged(&direct_upstreams, request, is_tcp).await;
+        match response {
             Ok(mut response) => {
                 DnsMetrics::inc(&self.metrics.direct_queries);
                 if let Some(question) = &question {
@@ -302,36 +481,86 @@ impl DnsProxy {
                         wire::clamp_ttl(&mut response, 15);
                     }
                 }
+                let ttl = DnsResponseCache::extract_ttl(&response);
+                if let Some(key) = &cache_key {
+                    self.dns_cache.insert(key.clone(), response.clone(), ttl);
+                }
                 Some(response)
             }
             Err(error) => {
-                self.logs.log(format!(
-                    "[DNS] direct upstream {} failed: {error:#}",
-                    config.direct_dns
-                ));
-                let fallback: SocketAddr = "77.88.8.8:53".parse().expect("static socket addr");
-                match query_raw(fallback, request, is_tcp).await {
-                    Ok(mut response) => {
-                        DnsMetrics::inc(&self.metrics.direct_queries);
-                        if let Some(question) = &question {
-                            self.record_ip_cache(&question.name, &response);
-                            if config.routing_mode == RoutingMode::Split
-                                && !lists.direct.matches(&question.name)
-                            {
-                                wire::clamp_ttl(&mut response, 15);
-                            }
-                        }
-                        Some(response)
-                    }
-                    Err(error) => {
-                        self.logs
-                            .log(format!("[DNS] fallback {fallback} failed: {error:#}"));
-                        DnsMetrics::inc(&self.metrics.failures);
-                        None
-                    }
-                }
+                self.logs
+                    .log(format!("[DNS] all direct upstreams failed: {error:#}"));
+                DnsMetrics::inc(&self.metrics.failures);
+                None
             }
         }
+    }
+
+    /// Query primary DNS with hedge to fallback after DNS_HEDGE_TIMEOUT_MS.
+    async fn query_with_hedge(
+        &self,
+        primary: SocketAddr,
+        request: &[u8],
+        is_tcp: bool,
+        fallback: Option<SocketAddr>,
+    ) -> Result<Vec<u8>> {
+        let primary_fut = query_raw(primary, request, is_tcp);
+        let hedge_timeout = Duration::from_millis(DNS_HEDGE_TIMEOUT_MS);
+
+        if let Some(fallback) = fallback {
+            let fallback_fut = async move {
+                tokio::time::sleep(hedge_timeout).await;
+                query_raw(fallback, request, is_tcp).await
+            };
+            tokio::select! {
+                biased;
+                result = primary_fut => result,
+                result = fallback_fut => result,
+            }
+        } else {
+            primary_fut.await
+        }
+    }
+
+    /// Query multiple upstreams in parallel with hedging - returns first successful response.
+    async fn query_hedged(
+        &self,
+        upstreams: &[SocketAddr],
+        request: &[u8],
+        is_tcp: bool,
+    ) -> Result<Vec<u8>> {
+        if upstreams.is_empty() {
+            anyhow::bail!("no upstreams");
+        }
+        if upstreams.len() == 1 {
+            return query_raw(upstreams[0], request, is_tcp).await;
+        }
+
+        let mut set = tokio::task::JoinSet::new();
+        for (i, &upstream) in upstreams.iter().enumerate() {
+            let req = request.to_vec();
+            let delay = Duration::from_millis((i as u64) * DNS_HEDGE_TIMEOUT_MS);
+            set.spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                (i, query_raw(upstream, &req, is_tcp).await)
+            });
+        }
+
+        while let Some(joined) = set.join_next().await {
+            if let Ok((i, Ok(response))) = joined {
+                if i > 0 {
+                    self.logs.log(format!(
+                        "[DNS] hedged fallback to upstream #{} succeeded",
+                        i + 1
+                    ));
+                }
+                return Ok(response);
+            }
+        }
+
+        anyhow::bail!("all hedged upstreams failed")
     }
 
     fn record_ip_cache(&self, name: &str, response: &[u8]) {

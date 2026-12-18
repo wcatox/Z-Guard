@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Z-Guard Unified Rust Server Installer & Migrator (Ubuntu 22.04/24.04 & Debian 12+)
-# Usage: bash <(curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/install.sh)
+# Usage: curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/install.sh -o /tmp/zguard-install.sh && sudo bash /tmp/zguard-install.sh && rm -f /tmp/zguard-install.sh
 
 REPO="${ZGUARD_REPO:-wcatox/Z-Guard}"
 
@@ -40,6 +40,13 @@ esac
 read -rp "Порт WireGuard [51820]: " WG_PORT </dev/tty || WG_PORT="51820"
 WG_PORT="${WG_PORT:-51820}"
 
+read -rp "Альтернативный UDP порт (0 — пропустить) [443]: " ALT_PORT </dev/tty || ALT_PORT="443"
+ALT_PORT="${ALT_PORT:-443}"
+if ! [[ "$ALT_PORT" =~ ^[0-9]+$ ]] || [ "$ALT_PORT" -gt 65535 ]; then
+    echo "[WARN] Некорректный порт: $ALT_PORT, пропускаем"
+    ALT_PORT=0
+fi
+
 echo "Доступ к веб-панели:"
 echo "  1) Только внутри туннеля 10.66.66.1:8080 (рекомендуется)"
 echo "  2) Открыть наружу 0.0.0.0:8080"
@@ -68,6 +75,9 @@ ensure_ipt_rule() {
 }
 
 ensure_ipt_rule INPUT -p udp --dport "$WG_PORT" -m comment --comment zguard -j ACCEPT
+if [ "$ALT_PORT" -gt 0 ]; then
+    ensure_ipt_rule INPUT -p udp --dport "$ALT_PORT" -m comment --comment zguard -j ACCEPT
+fi
 ensure_ipt_rule INPUT -p icmp --icmp-type echo-request -m comment --comment zguard -j ACCEPT
 ensure_ipt_rule INPUT -p icmp --icmp-type echo-reply -m comment --comment zguard -j ACCEPT
 ensure_ipt_rule FORWARD -i zg0 -j ACCEPT
@@ -87,6 +97,7 @@ net.core.rmem_max=26214400
 net.core.wmem_max=26214400
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
+net.ipv4.tcp_mtu_probing=1
 EOF
 sysctl --system >/dev/null 2>&1 || true
 # icmp_echo_ignore_all теперь управляется zguard-server в рантайме
@@ -138,6 +149,7 @@ else
     SWAP_KB="$(awk '/SwapTotal:/ {print $2}' /proc/meminfo)"
     if [ "${MEM_KB:-0}" -lt 1600000 ] && [ "${SWAP_KB:-0}" -lt 1000000 ] && [ ! -f /swapfile ]; then
         echo "[INFO] Добавляем 2 GiB swapfile для сборки Rust..."
+        umask 077
         fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
         grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
     fi
@@ -173,13 +185,18 @@ ExecStart=/opt/zguard/zguard-server --listen ${PANEL_LISTEN} --data /opt/zguard/
 Restart=always
 RestartSec=2
 LimitNOFILE=65535
+ExecStopPost=-/sbin/sysctl -w net.ipv4.icmp_echo_ignore_all=0
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
 echo "[5/5] Инициализируем конфиг и запускаем узел..."
-/opt/zguard/zguard-server --data /opt/zguard/panel.json --transport "${TRANSPORT}" --port "${WG_PORT}" --init-only
+INIT_ARGS="--data /opt/zguard/panel.json --transport \"${TRANSPORT}\" --port \"${WG_PORT}\""
+if [ "$ALT_PORT" -gt 0 ]; then
+    INIT_ARGS="${INIT_ARGS} --alt-port \"${ALT_PORT}\""
+fi
+eval "/opt/zguard/zguard-server ${INIT_ARGS} --init-only"
 systemctl daemon-reload
 systemctl enable --now zguard-server.service
 

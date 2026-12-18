@@ -130,6 +130,17 @@ pub async fn start_tunnel(
     routing: RoutingMode,
     logs: Arc<LogBuffer>,
 ) -> Result<WindowsTunnel> {
+    start_tunnel_with_port(profile, mode, routing, logs, None).await
+}
+
+/// Start tunnel with explicit port override (for failover: primary -> alt_port -> ICMP).
+pub async fn start_tunnel_with_port(
+    profile: &Profile,
+    mode: TransportMode,
+    routing: RoutingMode,
+    logs: Arc<LogBuffer>,
+    port_override: Option<u16>,
+) -> Result<WindowsTunnel> {
     if !is_elevated()? {
         bail!("Wintun requires administrator privileges");
     }
@@ -169,7 +180,8 @@ pub async fn start_tunnel(
         lan_gateway,
         logs.clone(),
     ));
-    let peer_ip = resolve_ipv4(&profile.endpoint, profile.port).await?;
+    let port = port_override.unwrap_or(profile.port);
+    let peer_ip = resolve_ipv4(&profile.endpoint, port).await?;
 
     routes.add_lan(peer_ip, 32, "vps-endpoint");
     routes.add_tun(Ipv4Addr::new(10, 66, 66, 0), 24, "zguard-subnet");
@@ -185,14 +197,14 @@ pub async fn start_tunnel(
     let client_secret = StaticSecret::from(decode_key(&profile.wg.client_priv)?);
     let server_pub = PublicKey::from(decode_key(&profile.wg.server_pub)?);
     let mut peer = Peer::new(server_pub)
-        .with_endpoint(SocketAddr::new(peer_ip.into(), profile.port))
+        .with_endpoint(SocketAddr::new(peer_ip.into(), port))
         .with_allowed_ip("0.0.0.0/0".parse().context("parse AllowedIPs")?);
     peer.keepalive = Some(profile.wg.keepalive.max(1));
 
     let factory = ObfsTransportFactory::new(
         mode,
         profile.secret.clone(),
-        SocketAddr::new(peer_ip.into(), profile.port),
+        SocketAddr::new(peer_ip.into(), port),
     )?;
 
     let device = match DeviceBuilder::new()
@@ -232,7 +244,14 @@ pub async fn start_tunnel(
     Ok(tunnel)
 }
 
+fn validate_dns_ip(dns: &str) -> Result<()> {
+    dns.parse::<std::net::IpAddr>()
+        .map_err(|_| anyhow!("invalid DNS IP address: {dns}"))?;
+    Ok(())
+}
+
 pub fn set_dns(interface: &str, dns: &str) -> Result<()> {
+    validate_dns_ip(dns)?;
     run(
         "netsh",
         &[
@@ -545,7 +564,16 @@ fn decode_key(value: &str) -> Result<[u8; 32]> {
 fn wintun_path() -> Result<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("ZGUARD_WINTUN_DLL") {
-        candidates.push(PathBuf::from(path));
+        let path = PathBuf::from(path);
+        let meta =
+            std::fs::symlink_metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+        if !meta.file_type().is_file() {
+            bail!(
+                "ZGUARD_WINTUN_DLL is not a regular file: {}",
+                path.display()
+            );
+        }
+        candidates.push(path);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -558,6 +586,12 @@ fn wintun_path() -> Result<PathBuf> {
         .into_iter()
         .find(|p| p.exists())
         .ok_or_else(|| anyhow!("wintun.dll not found (set ZGUARD_WINTUN_DLL)"))?;
+
+    let meta =
+        std::fs::symlink_metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("wintun.dll is not a regular file: {}", path.display());
+    }
 
     let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     let digest: String = Sha256::digest(&bytes)
@@ -631,4 +665,30 @@ fn run(program: &str, args: &[String]) -> Result<String> {
         );
     }
     Ok(stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_dns_ip_accepts_valid_ipv4() {
+        assert!(validate_dns_ip("1.1.1.1").is_ok());
+        assert!(validate_dns_ip("8.8.8.8").is_ok());
+        assert!(validate_dns_ip("10.66.66.1").is_ok());
+    }
+
+    #[test]
+    fn validate_dns_ip_accepts_valid_ipv6() {
+        assert!(validate_dns_ip("::1").is_ok());
+        assert!(validate_dns_ip("2001:4860:4860::8888").is_ok());
+    }
+
+    #[test]
+    fn validate_dns_ip_rejects_invalid() {
+        assert!(validate_dns_ip("not-an-ip").is_err());
+        assert!(validate_dns_ip("256.256.256.256").is_err());
+        assert!(validate_dns_ip("").is_err());
+        assert!(validate_dns_ip("1.1.1").is_err());
+    }
 }

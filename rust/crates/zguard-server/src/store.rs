@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,7 +12,8 @@ use gotatun::x25519::{PublicKey, StaticSecret};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use zguard_proto::{CloudBundle, Profile, RoutingConfig, WgConfig};
+use zeroize::Zeroize;
+use zguard_proto::{AiConfig, CloudBundle, Profile, RoutingConfig, WgConfig};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -52,12 +52,24 @@ impl ServerTransportMode {
     }
 }
 
+fn default_dns_upstreams() -> Vec<String> {
+    vec![
+        "1.1.1.1:53".to_string(),
+        "8.8.8.8:53".to_string(),
+        "9.9.9.9:53".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerCfg {
     #[serde(default)]
     pub public_ip: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    #[serde(default)]
+    pub alt_port: u16,
+    #[serde(default)]
+    pub obfs_data: bool,
     #[serde(default = "default_wan")]
     pub wan_iface: String,
     #[serde(default = "default_transport")]
@@ -74,6 +86,8 @@ pub struct ServerCfg {
     pub mtu: u16,
     #[serde(default = "default_keepalive")]
     pub keepalive: u16,
+    #[serde(default = "default_dns_upstreams")]
+    pub dns_upstreams: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +101,16 @@ pub struct Client {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub transport: String,
+    #[serde(default)]
+    pub total_rx: u64,
+    #[serde(default)]
+    pub total_tx: u64,
+    #[serde(default)]
+    pub traffic_limit_gb: u64,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -117,8 +141,17 @@ impl From<DomainLists> for CloudBundle {
             subnets: v.subnets,
             apps: v.apps,
             dpi_config: v.dpi_config,
+            ai_config: None,
         }
     }
+}
+
+pub fn build_cloud_bundle(cfg: &PanelConfig) -> CloudBundle {
+    let mut bundle: CloudBundle = cfg.lists.clone().into();
+    if cfg.ai_config.sync_with_panel {
+        bundle.ai_config = Some(cfg.ai_config.clone());
+    }
+    bundle
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +165,8 @@ pub struct PanelConfig {
     pub clients: Vec<Client>,
     #[serde(default)]
     pub lists: DomainLists,
+    #[serde(default)]
+    pub ai_config: AiConfig,
 }
 
 fn default_port() -> u16 {
@@ -182,6 +217,9 @@ impl Store {
             if cfg.server.keepalive == 0 {
                 cfg.server.keepalive = 15;
             }
+            if cfg.server.dns_upstreams.is_empty() {
+                cfg.server.dns_upstreams = default_dns_upstreams();
+            }
             if ServerTransportMode::parse(&cfg.server.transport).is_none() {
                 cfg.server.transport = "hybrid".into();
             }
@@ -228,6 +266,11 @@ impl Store {
                 enabled: true,
                 created_at: iso_now(),
                 transport: "icmp_cgnat".into(),
+                total_rx: 0,
+                total_tx: 0,
+                traffic_limit_gb: 0,
+                expires_at: 0,
+                note: String::new(),
             });
         } else {
             let (priv_k, pub_k) = gen_wg_keypair();
@@ -240,6 +283,11 @@ impl Store {
                 enabled: true,
                 created_at: iso_now(),
                 transport: "icmp_cgnat".into(),
+                total_rx: 0,
+                total_tx: 0,
+                traffic_limit_gb: 0,
+                expires_at: 0,
+                note: String::new(),
             });
         }
 
@@ -251,6 +299,8 @@ impl Store {
             server: ServerCfg {
                 public_ip: detect_public_ip(),
                 port: 51820,
+                alt_port: 0,
+                obfs_data: false,
                 wan_iface: detect_wan_iface(),
                 transport: "hybrid".into(),
                 secret,
@@ -259,6 +309,7 @@ impl Store {
                 subnet: subnet.clone(),
                 mtu: 1360,
                 keepalive: 15,
+                dns_upstreams: default_dns_upstreams(),
             },
             clients,
             lists: DomainLists {
@@ -270,6 +321,7 @@ impl Store {
                 apps: Vec::new(),
                 dpi_config: zguard_dpi::DEFAULT_DPI_CONFIG_LUA.to_string(),
             },
+            ai_config: AiConfig::default(),
         };
 
         let store = Arc::new(Self {
@@ -378,6 +430,9 @@ impl Store {
                 vpn_dns: "1.1.1.1".into(),
                 lists_url: self.sub_url(cfg),
             },
+            alt_port: cfg.server.alt_port,
+            obfs_data: cfg.server.obfs_data,
+            failover: true,
         };
         profile.encode_link().unwrap_or_default()
     }
@@ -415,9 +470,7 @@ pub fn gen_wg_keypair() -> (String, String) {
     let mut raw = [0u8; 32];
     OsRng.fill_bytes(&mut raw);
     let secret = StaticSecret::from(raw);
-    raw.fill(0);
-    std::hint::black_box(&raw);
-    compiler_fence(Ordering::SeqCst);
+    raw.zeroize();
     let public = PublicKey::from(&secret);
     (
         STANDARD.encode(secret.to_bytes()),
@@ -825,5 +878,95 @@ mod tests {
             snap2.admin_user, "newadmin",
             "new snapshot must reflect write"
         );
+    }
+
+    #[test]
+    fn test_client_defaults_and_quota_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.json");
+        let store = Store::load_or_init(&path, 8080).unwrap();
+
+        let cfg = store.snapshot();
+        let client = cfg.clients.first().expect("at least one client");
+        assert_eq!(client.total_rx, 0);
+        assert_eq!(client.total_tx, 0);
+        assert_eq!(client.traffic_limit_gb, 0);
+        assert_eq!(client.expires_at, 0);
+        assert!(client.note.is_empty());
+    }
+
+    #[test]
+    fn test_backward_compat_json_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panel.json");
+        let legacy_json = r#"{
+            "admin_user": "admin",
+            "admin_pass_hash": "salt:hash",
+            "session_secret": "session",
+            "sub_token": "token",
+            "server": {
+                "public_ip": "1.2.3.4",
+                "port": 51820,
+                "wan_iface": "eth0",
+                "transport": "hybrid",
+                "secret": "secret",
+                "server_priv": "priv",
+                "server_pub": "pub",
+                "subnet": "10.66.66",
+                "mtu": 1360,
+                "keepalive": 15
+            },
+            "clients": [
+                {
+                    "id": "abc123",
+                    "name": "Legacy",
+                    "ip": "10.66.66.2",
+                    "priv_key": "priv",
+                    "pub_key": "pub",
+                    "enabled": true,
+                    "created_at": "1234567890",
+                    "transport": "icmp_cgnat"
+                }
+            ],
+            "lists": {}
+        }"#;
+        std::fs::write(&path, legacy_json).unwrap();
+
+        let store = Store::load_or_init(&path, 8080).unwrap();
+        let cfg = store.snapshot();
+
+        assert_eq!(cfg.server.alt_port, 0);
+        assert!(!cfg.server.obfs_data);
+        assert_eq!(cfg.server.dns_upstreams.len(), 3);
+
+        let client = cfg.clients.first().expect("client loaded");
+        assert_eq!(client.total_rx, 0);
+        assert_eq!(client.total_tx, 0);
+        assert_eq!(client.traffic_limit_gb, 0);
+        assert_eq!(client.expires_at, 0);
+        assert!(client.note.is_empty());
+    }
+
+    #[test]
+    fn test_encode_link_includes_alt_port_obfs_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.json");
+        let store = Store::load_or_init(&path, 8080).unwrap();
+
+        store
+            .write(|cfg| {
+                cfg.server.alt_port = 443;
+                cfg.server.obfs_data = true;
+                Ok(())
+            })
+            .unwrap();
+
+        let cfg = store.snapshot();
+        let client = cfg.clients.first().expect("client");
+        let link = store.encode_link(&cfg, client, None);
+        let profile = zguard_proto::Profile::decode_link(&link).unwrap();
+
+        assert_eq!(profile.alt_port, 443);
+        assert!(profile.obfs_data);
     }
 }

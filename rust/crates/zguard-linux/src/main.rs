@@ -155,11 +155,10 @@ mod client {
     async fn run(args: Args) -> Result<()> {
         let logs = Arc::new(LogBuffer::new(500));
         let profile = load_profile(&args)?;
-        let mode = select_transport(&args, &profile)?;
-        if matches!(mode, TransportMode::IcmpCgnat) {
-            enable_ping_group_range();
-        }
+        let requested_mode = select_transport(&args, &profile)?;
+        let is_udp_mode = matches!(requested_mode, TransportMode::UdpWgobfs);
         let routing = select_routing(&args, &profile)?;
+
         let lists = Arc::new(ListStore::new(args.lists_dir.clone()).context("list store")?);
 
         let client_ip = profile
@@ -175,96 +174,35 @@ mod client {
             .parse::<Ipv4Addr>()
             .unwrap_or(Ipv4Addr::new(10, 66, 66, 1));
         let subnet = Ipv4Addr::from(u32::from(client_ip) & 0xffff_ff00);
-        let peer_ip = resolve_ipv4(&profile.endpoint, profile.port).await?;
-        let endpoint = SocketAddr::from((peer_ip, profile.port));
 
-        let client_priv = decode_key(&profile.wg.client_priv)?;
-        let server_pub = decode_key(&profile.wg.server_pub)?;
-        let server_pub_key = PublicKey::from(server_pub);
-
-        let mut routes = Arc::new(LinuxRouteSink::new(args.ifname.clone(), logs.clone()));
-        let mut engine_label = "userspace";
-        let mut kernel_device = None;
-
-        if matches!(args.engine, EngineMode::Auto | EngineMode::Kernel) {
-            match KernelWgDevice::start(KernelWgConfig {
-                ifname: &args.ifname,
-                client_ip,
-                mtu: profile.wg.mtu,
-                priv_key: client_priv,
-                server_pub,
-                keepalive: profile.wg.keepalive.max(1),
-                mode,
-                secret: profile.secret.clone(),
-                vps_endpoint: endpoint,
-            })
-            .await
-            {
-                Ok(kdev) => {
-                    let setup_res =
-                        install_routes_and_nat(&args, &routes, routing, peer_ip, server_ip, subnet);
-                    let hs_res = match setup_res {
-                        Ok(()) => kdev.wait_handshake(server_ip).await,
-                        Err(e) => Err(e),
-                    };
-                    match hs_res {
-                        Ok(()) => {
-                            engine_label = "kernel";
-                            kernel_device = Some(kdev);
-                        }
-                        Err(err) => {
-                            kdev.stop().await;
-                            cleanup(&args, &routes, routing, peer_ip);
-                            if args.engine == EngineMode::Kernel {
-                                return Err(err);
-                            }
-                            let msg = format!(
-                                "info: kernel wireguard handshake/setup failed ({err:#}), falling back to userspace gotatun"
-                            );
-                            println!("{msg}");
-                            diag_log(&msg);
-                            routes =
-                                Arc::new(LinuxRouteSink::new(args.ifname.clone(), logs.clone()));
-                        }
-                    }
-                }
-                Err(err) => {
-                    if args.engine == EngineMode::Kernel {
-                        return Err(err);
-                    }
-                    let msg = format!(
-                        "info: kernel wireguard unavailable ({err:#}), falling back to userspace gotatun"
-                    );
-                    println!("{msg}");
-                    diag_log(&msg);
-                }
-            }
-        }
-
-        let device = if let Some(kdev) = kernel_device {
-            ActiveDevice::Kernel(kdev)
+        let (device, routes, connected_endpoint, connected_mode, engine_label) = if is_udp_mode {
+            Self::try_connect_with_failover(&args, &profile, routing, logs.clone()).await?
         } else {
-            let (tun_tx, tun_rx) =
-                tun::open_tun(&args.ifname, &format!("{client_ip}/24"), profile.wg.mtu)?;
-            let udev = build_device(&profile, mode, endpoint, tun_tx, tun_rx).await?;
-            if let Err(error) =
-                install_routes_and_nat(&args, &routes, routing, peer_ip, server_ip, subnet)
-            {
-                udev.stop().await;
-                cleanup(&args, &routes, routing, peer_ip);
-                return Err(error);
-            }
-            if let Err(error) = handshake(&udev, &server_pub_key).await {
-                udev.stop().await;
-                cleanup(&args, &routes, routing, peer_ip);
-                return Err(error);
-            }
-            ActiveDevice::Userspace(udev)
+            let mode = requested_mode;
+            enable_ping_group_range();
+            let peer_ip = resolve_ipv4(&profile.endpoint, profile.port).await?;
+            let endpoint = SocketAddr::from((peer_ip, profile.port));
+            let (device, routes, engine_label) = Self::build_and_handshake(
+                &args,
+                &profile,
+                mode,
+                endpoint,
+                routing,
+                &client_ip,
+                &server_ip,
+                &subnet,
+                peer_ip,
+                logs.clone(),
+            )
+            .await?;
+            (device, routes, endpoint, mode, engine_label)
         };
 
+        let peer_ip = connected_endpoint.ip();
         let dyn_routes: Arc<dyn RouteSink> = routes.clone();
+
         let banner = format!(
-            "{}: {client_ip} -> {endpoint} via {mode:?} ({engine_label}), {routing:?} on {}",
+            "{}: {client_ip} -> {connected_endpoint} via {connected_mode:?} ({engine_label}), {routing:?} on {}",
             profile.name, args.ifname
         );
         println!("{banner}");
@@ -338,8 +276,310 @@ mod client {
             let _ = timeout(Duration::from_secs(2), task).await;
         }
         device.stop().await;
-        cleanup(&args, &routes, routing, peer_ip);
+        cleanup(&args, routes.as_ref(), routing, peer_ip);
         Ok(())
+    }
+
+    async fn try_connect_with_failover(
+        args: &Args,
+        profile: &Profile,
+        routing: RoutingMode,
+        logs: Arc<LogBuffer>,
+    ) -> Result<(
+        ActiveDevice,
+        Arc<LinuxRouteSink>,
+        SocketAddr,
+        TransportMode,
+        String,
+    )> {
+        let primary_port = profile.port;
+        let alt_port = profile.alt_port;
+        let failover = profile.failover;
+        let endpoint_host = profile.endpoint.clone();
+
+        struct Attempt {
+            port: u16,
+            mode: TransportMode,
+            label: &'static str,
+        }
+
+        let attempts = {
+            let mut attempts = Vec::new();
+            attempts.push(Attempt {
+                port: primary_port,
+                mode: TransportMode::UdpWgobfs,
+                label: "primary UDP",
+            });
+            if alt_port > 0 && alt_port != primary_port {
+                attempts.push(Attempt {
+                    port: alt_port,
+                    mode: TransportMode::UdpWgobfs,
+                    label: "alt_port UDP",
+                });
+            }
+            if failover {
+                attempts.push(Attempt {
+                    port: 0,
+                    mode: TransportMode::IcmpCgnat,
+                    label: "ICMP/CGNAT fallback",
+                });
+            }
+            attempts
+        };
+
+        let mut last_error = None;
+        for attempt in &attempts {
+            let attempt_log = match attempt.mode {
+                TransportMode::IcmpCgnat => {
+                    "[ENGINE] UDP attempts failed -> trying ICMP/CGNAT fallback".to_string()
+                }
+                TransportMode::UdpWgobfs => {
+                    format!("[ENGINE] trying {} port {}", attempt.label, attempt.port)
+                }
+            };
+            logs.log(attempt_log.clone());
+            println!("{attempt_log}");
+
+            let timeout_dur = match attempt.mode {
+                TransportMode::IcmpCgnat => Duration::from_secs(5),
+                TransportMode::UdpWgobfs => Duration::from_millis(4_500),
+            };
+
+            if attempt.mode == TransportMode::IcmpCgnat {
+                enable_ping_group_range();
+            }
+
+            let connect_fut = async {
+                let peer_ip = resolve_ipv4(
+                    &endpoint_host,
+                    match attempt.mode {
+                        TransportMode::IcmpCgnat => 0,
+                        TransportMode::UdpWgobfs => attempt.port,
+                    },
+                )
+                .await?;
+                let endpoint = SocketAddr::from((
+                    peer_ip,
+                    match attempt.mode {
+                        TransportMode::IcmpCgnat => 0,
+                        TransportMode::UdpWgobfs => attempt.port,
+                    },
+                ));
+                let device = Self::build_and_handshake(
+                    args,
+                    profile,
+                    attempt.mode,
+                    endpoint,
+                    routing,
+                    &profile
+                        .wg
+                        .address
+                        .split('/')
+                        .next()
+                        .and_then(|v| v.parse::<Ipv4Addr>().ok())
+                        .unwrap_or(Ipv4Addr::new(10, 66, 66, 2)),
+                    &profile
+                        .wg
+                        .server_ip
+                        .parse::<Ipv4Addr>()
+                        .ok()
+                        .unwrap_or(Ipv4Addr::new(10, 66, 66, 1)),
+                    &Ipv4Addr::from(
+                        u32::from(
+                            profile
+                                .wg
+                                .address
+                                .split('/')
+                                .next()
+                                .and_then(|v| v.parse::<Ipv4Addr>().ok())
+                                .unwrap_or(Ipv4Addr::new(10, 66, 66, 2)),
+                        ) & 0xffff_ff00,
+                    ),
+                    peer_ip,
+                    logs.clone(),
+                )
+                .await?;
+                Ok((device, endpoint))
+            };
+
+            match timeout(timeout_dur, connect_fut).await {
+                Ok(Ok((device, routes, engine_label, endpoint))) => {
+                    let success_msg = match attempt.mode {
+                        TransportMode::IcmpCgnat => {
+                            "[ENGINE] connected via ICMP/CGNAT fallback".to_string()
+                        }
+                        TransportMode::UdpWgobfs => {
+                            format!(
+                                "[ENGINE] connected via {} port {}",
+                                attempt.label, attempt.port
+                            )
+                        }
+                    };
+                    logs.log(success_msg.clone());
+                    println!("{success_msg}");
+                    return Ok((device, routes, endpoint, attempt.mode, engine_label));
+                }
+                Ok(Err(error)) => {
+                    logs.log(format!("[ENGINE] {} failed: {error:#}", attempt.label));
+                    last_error = Some(error);
+                }
+                Err(_) => {
+                    logs.log(format!(
+                        "[ENGINE] {} timed out after {:?}",
+                        attempt.label, timeout_dur
+                    ));
+                    last_error = Some(anyhow::anyhow!("handshake timeout after {:?}", timeout_dur));
+                }
+            }
+        }
+
+        let tried = attempts
+            .iter()
+            .map(|attempt| match attempt.mode {
+                TransportMode::IcmpCgnat => attempt.label.to_string(),
+                TransportMode::UdpWgobfs => format!("{} port {}", attempt.label, attempt.port),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let diagnostic = if failover {
+            format!(
+                "Не удалось подключиться через UDP/ICMP failover. Попробовано: {tried}. Проверьте UDP-порты на VPS, поддержку UDP+ICMP/CGNAT на сервере, секрет и firewall."
+            )
+        } else {
+            format!(
+                "Не удалось подключиться через UDP. Попробовано: {tried}. Проверьте UDP-порт {primary_port} на VPS, режим сервера UDP, секрет и firewall."
+            )
+        };
+        let error = last_error.unwrap_or_else(|| anyhow::anyhow!("all transport attempts failed"));
+        Err(error.context(diagnostic))
+    }
+
+    async fn build_and_handshake(
+        args: &Args,
+        profile: &Profile,
+        mode: TransportMode,
+        endpoint: SocketAddr,
+        routing: RoutingMode,
+        client_ip: &Ipv4Addr,
+        server_ip: &Ipv4Addr,
+        subnet: &Ipv4Addr,
+        peer_ip: Ipv4Addr,
+        logs: Arc<LogBuffer>,
+    ) -> Result<(ActiveDevice, Arc<LinuxRouteSink>, String)> {
+        let client_priv = decode_key(&profile.wg.client_priv)?;
+        let server_pub = decode_key(&profile.wg.server_pub)?;
+        let server_pub_key = PublicKey::from(server_pub);
+
+        let mut routes = Arc::new(LinuxRouteSink::new(args.ifname.clone(), logs.clone()));
+        let mut engine_label = "userspace";
+        let mut kernel_device = None;
+
+        if matches!(args.engine, EngineMode::Auto | EngineMode::Kernel) {
+            match KernelWgDevice::start(KernelWgConfig {
+                ifname: &args.ifname,
+                client_ip: *client_ip,
+                mtu: profile.wg.mtu,
+                priv_key: client_priv,
+                server_pub,
+                keepalive: profile.wg.keepalive.max(1),
+                mode,
+                secret: profile.secret.clone(),
+                vps_endpoint: endpoint,
+            })
+            .await
+            {
+                Ok(kdev) => {
+                    let setup_res = install_routes_and_nat(
+                        args, &routes, routing, peer_ip, *server_ip, *subnet,
+                    );
+                    let hs_res = match setup_res {
+                        Ok(()) => kdev.wait_handshake(*server_ip).await,
+                        Err(e) => Err(e),
+                    };
+                    match hs_res {
+                        Ok(()) => {
+                            engine_label = "kernel";
+                            kernel_device = Some(kdev);
+                        }
+                        Err(err) => {
+                            kdev.stop().await;
+                            cleanup(args, &routes, routing, peer_ip);
+                            if args.engine == EngineMode::Kernel {
+                                return Err(err);
+                            }
+                            let msg = format!(
+                                "info: kernel wireguard handshake/setup failed ({err:#}), falling back to userspace gotatun"
+                            );
+                            println!("{msg}");
+                            diag_log(&msg);
+                            routes =
+                                Arc::new(LinuxRouteSink::new(args.ifname.clone(), logs.clone()));
+                        }
+                    }
+                }
+                Err(err) => {
+                    if args.engine == EngineMode::Kernel {
+                        return Err(err);
+                    }
+                    let msg = format!(
+                        "info: kernel wireguard unavailable ({err:#}), falling back to userspace gotatun"
+                    );
+                    println!("{msg}");
+                    diag_log(&msg);
+                }
+            }
+        }
+
+        let device = if let Some(kdev) = kernel_device {
+            ActiveDevice::Kernel(kdev)
+        } else {
+            let (tun_tx, tun_rx) =
+                tun::open_tun(&args.ifname, &format!("{client_ip}/24"), profile.wg.mtu)?;
+            let udev = build_device(&profile, mode, endpoint, tun_tx, tun_rx).await?;
+            if let Err(error) =
+                install_routes_and_nat(args, &routes, routing, peer_ip, *server_ip, *subnet)
+            {
+                udev.stop().await;
+                cleanup(args, &routes, routing, peer_ip);
+                return Err(error);
+            }
+            if let Err(error) = handshake(&udev, &server_pub_key).await {
+                udev.stop().await;
+                cleanup(args, &routes, routing, peer_ip);
+                return Err(error);
+            }
+            ActiveDevice::Userspace(udev)
+        };
+
+        Ok((device, routes, engine_label))
+    }
+
+    async fn build_device_with_obfs(
+        profile: &Profile,
+        mode: TransportMode,
+        endpoint: SocketAddr,
+        tun_tx: tun::ClientTunTx,
+        tun_rx: tun::ClientTunRx,
+        obfs_data: bool,
+    ) -> Result<ClientDevice> {
+        let client_secret = StaticSecret::from(decode_key(&profile.wg.client_priv)?);
+        let server_pub = PublicKey::from(decode_key(&profile.wg.server_pub)?);
+        let mut peer = Peer::new(server_pub)
+            .with_endpoint(endpoint)
+            .with_allowed_ip("0.0.0.0/0".parse().context("parse AllowedIPs")?);
+        peer.keepalive = Some(profile.wg.keepalive.max(1));
+
+        let factory = ObfsTransportFactory::new(mode, profile.secret.clone(), endpoint)?
+            .with_data_obfs(obfs_data);
+
+        DeviceBuilder::new()
+            .with_udp(factory)
+            .with_private_key(client_secret)
+            .with_peer(peer)
+            .with_ip_pair(tun_tx, tun_rx)
+            .build()
+            .await
+            .context("build WireGuard device")
     }
 
     fn load_profile(args: &Args) -> Result<Profile> {
@@ -523,7 +763,7 @@ mod client {
         }
     }
 
-    fn cleanup(args: &Args, routes: &LinuxRouteSink, routing: RoutingMode, endpoint_ip: Ipv4Addr) {
+    fn cleanup(args: &Args, routes: &dyn RouteSink, routing: RoutingMode, endpoint_ip: Ipv4Addr) {
         routes.cleanup();
         if routing == RoutingMode::Full {
             routes::remove_full_routes(&args.ifname);

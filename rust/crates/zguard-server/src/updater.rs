@@ -37,7 +37,11 @@ fn trusted_pubkey() -> Option<[u8; 32]> {
 }
 
 fn allow_unsigned_update() -> bool {
-    std::env::var("ZGUARD_ALLOW_UNSIGNED_UPDATE").as_deref() == Ok("1")
+    let allowed = std::env::var("ZGUARD_ALLOW_UNSIGNED_UPDATE").as_deref() == Ok("1");
+    if allowed {
+        eprintln!("[SECURITY WARNING] ZGUARD_ALLOW_UNSIGNED_UPDATE=1: allowing unsigned updates without Ed25519 verification!");
+    }
+    allowed
 }
 
 fn download_to(url: &str, dest: &str) -> bool {
@@ -140,10 +144,13 @@ fn verify_downloaded_release(repo: &str, arch: &str, bin_path: &str) -> Result<(
         sums_file.read_to_end(&mut sums)?;
         if let Some(key) = pubkey {
             let have_sig = download_to(&format!("{base}/SHA256SUMS.txt.sig"), &sig_path);
-            if !have_sig && !allow_unsigned_update() {
-                bail!("SHA256SUMS.txt.sig отсутствует в релизе, а ZGUARD_ALLOW_UNSIGNED_UPDATE!=1");
-            }
-            if have_sig {
+            if !have_sig {
+                if !allow_unsigned_update() {
+                    bail!("SHA256SUMS.txt.sig отсутствует в релизе, а ZGUARD_ALLOW_UNSIGNED_UPDATE!=1");
+                } else {
+                    eprintln!("[SECURITY WARNING] SHA256SUMS.txt.sig отсутствует — проверка Ed25519 пропущена (ZGUARD_ALLOW_UNSIGNED_UPDATE=1)");
+                }
+            } else {
                 verify_release_signature(&key, &sums, &sig_path)?;
                 println!("[UPDATE] Ed25519 подпись SHA256SUMS.txt проверена доверенным ключом");
             }

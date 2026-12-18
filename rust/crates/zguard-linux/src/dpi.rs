@@ -146,6 +146,7 @@ mod imp {
         pending: HashMap<FlowKey, PendingFlow>,
         excluded: HashSet<FlowKey>,
         failures: HashMap<String, Vec<Instant>>,
+        domain_ips: HashMap<String, Vec<Ipv4Addr>>,
     }
 
     impl AutoLearn {
@@ -160,6 +161,18 @@ mod imp {
                 pending: HashMap::new(),
                 excluded: HashSet::new(),
                 failures: HashMap::new(),
+                domain_ips: HashMap::new(),
+            }
+        }
+
+        fn track_domain_ip(&mut self, domain: &str, ip: Ipv4Addr) {
+            let domain = normalize_domain(domain);
+            let ips = self.domain_ips.entry(domain).or_default();
+            if !ips.contains(&ip) {
+                ips.push(ip);
+                if ips.len() > 64 {
+                    ips.remove(0);
+                }
             }
         }
 
@@ -184,6 +197,7 @@ mod imp {
                 if !self.is_eligible(d) {
                     return;
                 }
+                self.track_domain_ip(d, key.dst_ip);
             }
             self.excluded.remove(&key);
             if let Some(prev) = self.pending.get(&key) {
@@ -218,6 +232,7 @@ mod imp {
                 self.excluded.insert(key);
                 return;
             }
+            self.track_domain_ip(&domain, key.dst_ip);
             self.excluded.remove(&key);
             if let Some(prev) = self.pending.get_mut(&key) {
                 if prev.hello_seq == Some(seq) {
@@ -288,11 +303,48 @@ mod imp {
                     if added {
                         self.logs
                             .log(format!("[DPI-AUTO] + {domain} ({ip}, {reason})"));
-                    }
-                }
-                if let Some(ref routes) = self.routes {
-                    if !is_unsafe_ip(self.vps_ip, ip) {
-                        routes.add_route(ip, 32, "autohostlist");
+                        // Add routes for ALL known IPs of this domain
+                        if let Some(ref routes) = self.routes {
+                            if let Some(ips) = self.domain_ips.get(domain) {
+                                for &dip in ips {
+                                    if !is_unsafe_ip(self.vps_ip, dip) {
+                                        routes.add_route(dip, 32, &format!("auto:{domain}"));
+                                    }
+                                }
+                            } else if !is_unsafe_ip(self.vps_ip, ip) {
+                                routes.add_route(ip, 32, &format!("auto:{domain}"));
+                            }
+                        }
+
+                        fn sweep_stalls(&mut self) {
+                            if !self.cfg.enabled {
+                                return;
+                            }
+                            let stall_dur = Duration::from_secs(self.cfg.stall_timeout_secs.max(2));
+                            let mut stalled = Vec::new();
+                            let mut st = self
+                                .pending
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    if v.started.elapsed() >= stall_dur {
+                                        Some((*k, v.domain.clone()))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect::<Vec<_>>();
+                            for (key, domain_opt) in st.drain(..) {
+                                if let Some(domain) = domain_opt {
+                                    if self.pending.remove(&key).is_some() {
+                                        self.record_failure(
+                                            &domain,
+                                            key.dst_ip,
+                                            "TLS/QUIC stall timeout",
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -304,6 +356,7 @@ mod imp {
         handle: Option<JoinHandle<()>>,
         queue_num: u16,
         ifname: String,
+        strategy: DpiStrategy,
     }
 
     impl Drop for LinuxDpiGuard {
@@ -312,13 +365,13 @@ mod imp {
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
-            teardown_dpi_queue(self.queue_num, &self.ifname);
+            teardown_dpi_queue(self.queue_num, &self.ifname, &self.strategy);
         }
     }
 
     pub fn start(cfg: LinuxDpiConfig) -> Result<LinuxDpiGuard> {
         let strategy = load_strategy(&cfg.lists_dir);
-        setup_dpi_queue(cfg.queue_num, &cfg.ifname)?;
+        setup_dpi_queue(cfg.queue_num, &cfg.ifname, &strategy)?;
         let nl_fd = open_nfqueue_socket(cfg.queue_num)?;
         let raw_fd = open_raw_send_socket()?;
 
@@ -338,6 +391,7 @@ mod imp {
             handle: Some(handle),
             queue_num,
             ifname,
+            strategy,
         })
     }
 
@@ -353,15 +407,50 @@ mod imp {
 
     /// Install the NFQUEUE capture rule using whichever firewall backend the
     /// host provides (`nft`, else a clean `iptables` fallback).
-    pub fn setup_dpi_queue(queue_num: u16, ifname: &str) -> Result<()> {
+    pub fn setup_dpi_queue(queue_num: u16, ifname: &str, strategy: &DpiStrategy) -> Result<()> {
         match crate::routes::firewall_backend() {
-            crate::routes::FirewallBackend::Nft => setup_dpi_nft(queue_num, ifname),
-            crate::routes::FirewallBackend::Iptables => setup_dpi_iptables(queue_num, ifname),
+            crate::routes::FirewallBackend::Nft => setup_dpi_nft(queue_num, ifname, strategy),
+            crate::routes::FirewallBackend::Iptables => {
+                setup_dpi_iptables(queue_num, ifname, strategy)
+            }
         }
     }
 
-    const DPI_TCP_DPORTS: &str = "443,2053,2083,2087,2096,8443";
-    const DPI_UDP_DPORTS: &str = "443,19294:19344,50000:65535";
+    fn build_tcp_ports(strategy: &DpiStrategy) -> String {
+        let mut ports = Vec::new();
+        for rule in &strategy.tcp_rules {
+            for &(start, end) in &rule.port_ranges {
+                if start == end {
+                    ports.push(start.to_string());
+                } else {
+                    ports.push(format!("{}-{}", start, end));
+                }
+            }
+        }
+        if ports.is_empty() {
+            "443".to_string()
+        } else {
+            ports.join(",")
+        }
+    }
+
+    fn build_udp_ports(strategy: &DpiStrategy) -> String {
+        let mut ports = Vec::new();
+        for rule in &strategy.udp_rules {
+            for &(start, end) in &rule.port_ranges {
+                if start == end {
+                    ports.push(start.to_string());
+                } else {
+                    ports.push(format!("{}-{}", start, end));
+                }
+            }
+        }
+        if ports.is_empty() {
+            "443,19294-19344,50000-65535".to_string()
+        } else {
+            ports.join(",")
+        }
+    }
 
     /// One `-t mangle POSTROUTING` rule (add or delete), mirroring the `nft`
     /// rules: skip the tunnel/loopback egress, skip re-injected (marked)
@@ -461,9 +550,11 @@ mod imp {
         ]
     }
 
-    pub fn setup_dpi_iptables(queue_num: u16, ifname: &str) -> Result<()> {
-        teardown_dpi_iptables(queue_num, ifname);
-        for (proto, dports) in [("tcp", DPI_TCP_DPORTS), ("udp", DPI_UDP_DPORTS)] {
+    pub fn setup_dpi_iptables(queue_num: u16, ifname: &str, strategy: &DpiStrategy) -> Result<()> {
+        teardown_dpi_iptables(queue_num, ifname, strategy);
+        let tcp_ports = build_tcp_ports(strategy);
+        let udp_ports = build_udp_ports(strategy);
+        for (proto, dports) in [("tcp", tcp_ports.as_str()), ("udp", udp_ports.as_str())] {
             // Prefer a connbytes-limited rule (mirrors `ct bytes < 16384`);
             // fall back to an unrestricted one when xt_connbytes is absent.
             let with_cb = iptables_dpi_rule("-A", proto, dports, queue_num, ifname, true);
@@ -472,7 +563,7 @@ mod imp {
             }
             let plain = iptables_dpi_rule("-A", proto, dports, queue_num, ifname, false);
             if let Err(error) = run_iptables(&plain) {
-                teardown_dpi_iptables(queue_num, ifname);
+                teardown_dpi_iptables(queue_num, ifname, strategy);
                 return Err(error).with_context(|| format!(
                     "iptables NFQUEUE DPI unavailable for {proto} (kernel xt_NFQUEUE/xt_multiport or the iptables package missing?)"
                 ));
@@ -480,19 +571,21 @@ mod imp {
         }
         let rst = iptables_rst_input_rule("-A", queue_num, ifname);
         if let Err(error) = run_iptables(&rst) {
-            teardown_dpi_iptables(queue_num, ifname);
+            teardown_dpi_iptables(queue_num, ifname, strategy);
             return Err(error).context("iptables NFQUEUE DPI unavailable for incoming TCP RST");
         }
         Ok(())
     }
 
-    pub fn setup_dpi_nft(queue_num: u16, ifname: &str) -> Result<()> {
+    pub fn setup_dpi_nft(queue_num: u16, ifname: &str, strategy: &DpiStrategy) -> Result<()> {
         teardown_dpi_nft();
+        let tcp_ports = build_tcp_ports(strategy);
+        let udp_ports = build_udp_ports(strategy);
         let script = format!(
             "add table inet {DPI_TABLE}\n\
              add chain inet {DPI_TABLE} postrouting {{ type filter hook postrouting priority -10 ; policy accept ; }}\n\
-             add rule inet {DPI_TABLE} postrouting oifname != \"{ifname}\" oifname != \"lo\" meta mark & 0x{INJECT_MARK:x} == 0 tcp dport {{ 443, 2053, 2083, 2087, 2096, 8443 }} ct bytes < 16384 queue num {queue_num} bypass\n\
-             add rule inet {DPI_TABLE} postrouting oifname != \"{ifname}\" oifname != \"lo\" meta mark & 0x{INJECT_MARK:x} == 0 udp dport {{ 443, 19294-19344, 50000-65535 }} ct bytes < 16384 queue num {queue_num} bypass\n\
+             add rule inet {DPI_TABLE} postrouting oifname != \"{ifname}\" oifname != \"lo\" meta mark & 0x{INJECT_MARK:x} == 0 tcp dport {{ {tcp_ports} }} ct bytes < 16384 queue num {queue_num} bypass\n\
+             add rule inet {DPI_TABLE} postrouting oifname != \"{ifname}\" oifname != \"lo\" meta mark & 0x{INJECT_MARK:x} == 0 udp dport {{ {udp_ports} }} ct bytes < 16384 queue num {queue_num} bypass\n\
              add chain inet {DPI_TABLE} prerouting {{ type filter hook prerouting priority -10 ; policy accept ; }}\n\
              add rule inet {DPI_TABLE} prerouting iifname != \"{ifname}\" iifname != \"lo\" tcp flags & rst != 0 queue num {queue_num} bypass\n"
         );
@@ -525,13 +618,15 @@ mod imp {
 
     /// Remove the capture rule for both backends; each silently no-ops when the
     /// backend is not the one that installed it.
-    pub fn teardown_dpi_queue(queue_num: u16, ifname: &str) {
+    pub fn teardown_dpi_queue(queue_num: u16, ifname: &str, strategy: &DpiStrategy) {
         teardown_dpi_nft();
-        teardown_dpi_iptables(queue_num, ifname);
+        teardown_dpi_iptables(queue_num, ifname, strategy);
     }
 
-    fn teardown_dpi_iptables(queue_num: u16, ifname: &str) {
-        for (proto, dports) in [("tcp", DPI_TCP_DPORTS), ("udp", DPI_UDP_DPORTS)] {
+    fn teardown_dpi_iptables(queue_num: u16, ifname: &str, strategy: &DpiStrategy) {
+        let tcp_ports = build_tcp_ports(strategy);
+        let udp_ports = build_udp_ports(strategy);
+        for (proto, dports) in [("tcp", tcp_ports.as_str()), ("udp", udp_ports.as_str())] {
             // The rule may have been installed with or without the optional
             // connbytes match, so try deleting both exact specs.
             for connbytes in [true, false] {
@@ -725,8 +820,13 @@ mod imp {
     ) {
         let mut auto = AutoLearn::new(&cfg, &strategy);
         let mut buf = vec![0u8; 8192];
+        let mut last_sweep = Instant::now();
 
         while !stop.load(Ordering::Relaxed) {
+            if last_sweep.elapsed() >= Duration::from_secs(1) {
+                auto.sweep_stalls();
+                last_sweep = Instant::now();
+            }
             let n = unsafe { libc::recv(nl_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
             if n <= 0 {
                 continue;
@@ -883,6 +983,23 @@ mod imp {
                 if !port_matches(&rule.port_ranges, dst_port) {
                     continue;
                 }
+                if !rule.exclude_domains.is_empty() {
+                    if let Some(dom) = cfg.ip_cache.as_ref().and_then(|c| c.lookup(dst_ip)) {
+                        let dom_lower = dom.to_ascii_lowercase();
+                        if rule.exclude_domains.iter().any(|d| dom_lower.contains(d)) {
+                            continue;
+                        }
+                    }
+                }
+                if !rule.include_domains.is_empty() {
+                    let Some(dom) = cfg.ip_cache.as_ref().and_then(|c| c.lookup(dst_ip)) else {
+                        continue;
+                    };
+                    let dom_lower = dom.to_ascii_lowercase();
+                    if !rule.include_domains.iter().any(|d| dom_lower.contains(d)) {
+                        continue;
+                    }
+                }
                 if !udp_payload_matches(rule.payload_kind, payload) {
                     continue;
                 }
@@ -908,11 +1025,13 @@ mod imp {
         }
 
         if rule.use_fake {
-            let fake_payload = if TLS_CLIENT_HELLO.len() > payload.len() {
-                &TLS_CLIENT_HELLO[..payload.len()]
-            } else {
-                TLS_CLIENT_HELLO
-            };
+            let fake_payload = rule.custom_fake_blob.as_deref().unwrap_or_else(|| {
+                if TLS_CLIENT_HELLO.len() > payload.len() {
+                    &TLS_CLIENT_HELLO[..payload.len()]
+                } else {
+                    TLS_CLIENT_HELLO
+                }
+            });
             for _ in 0..rule.fake_repeats.max(1) {
                 let mut fake = Vec::with_capacity(hdr_len + fake_payload.len());
                 fake.extend_from_slice(&pkt[..hdr_len]);
@@ -939,31 +1058,46 @@ mod imp {
             }
         }
 
-        let mut split_at = payload.len() / 2;
+        let mut boundaries = vec![0usize];
         for pos in &rule.split_positions {
             let candidate = match pos {
                 SplitPos::Midsld => hello.midsld,
-                SplitPos::Sni => hello.sni_offset,
-                SplitPos::SniEnd => (hello.sni_offset + hello.sni.len()).min(payload.len()),
+                SplitPos::Sni => hello.sni_offset.saturating_add(1),
+                SplitPos::SniEnd => hello.sni_offset.saturating_add(hello.sni.len()),
                 SplitPos::Byte(n) => *n,
             };
             if candidate > 0 && candidate < payload.len() {
-                split_at = candidate;
-                break;
+                boundaries.push(candidate);
+            }
+        }
+        boundaries.push(payload.len());
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        if boundaries.len() <= 2 {
+            return true;
+        }
+
+        let is_disorder = matches!(rule.split_order, Some(SplitOrder::Disorder));
+        let mut segments = Vec::new();
+        for window in boundaries.windows(2) {
+            if window[1] > window[0] {
+                let seg = build_tcp_segment(
+                    pkt,
+                    ihl,
+                    data_off,
+                    window[0] as u32,
+                    &payload[window[0]..window[1]],
+                );
+                segments.push(seg);
             }
         }
 
-        let seg1 = build_tcp_segment(pkt, ihl, data_off, 0, &payload[..split_at]);
-        let seg2 = build_tcp_segment(pkt, ihl, data_off, split_at as u32, &payload[split_at..]);
-        match rule.split_order {
-            Some(SplitOrder::Disorder) => {
-                inject_ipv4(raw_fd, &seg2);
-                inject_ipv4(raw_fd, &seg1);
-            }
-            _ => {
-                inject_ipv4(raw_fd, &seg1);
-                inject_ipv4(raw_fd, &seg2);
-            }
+        if is_disorder {
+            segments.reverse();
+        }
+        for seg in segments {
+            inject_ipv4(raw_fd, &seg);
         }
         true
     }
@@ -989,11 +1123,14 @@ mod imp {
     }
 
     fn send_udp_fakes(raw_fd: libc::c_int, pkt: &[u8], ihl: usize, rule: &UdpRule) {
-        let blob = match rule.fake_blob {
-            UdpFakeBlob::QuicInitial => QUIC_INITIAL,
-            UdpFakeBlob::DiscordDiscovery => DISCORD_DISCOVERY,
-            UdpFakeBlob::Stun => STUN,
-        };
+        let blob = rule
+            .custom_fake_blob
+            .as_deref()
+            .unwrap_or_else(|| match rule.fake_blob {
+                UdpFakeBlob::QuicInitial => QUIC_INITIAL,
+                UdpFakeBlob::DiscordDiscovery => DISCORD_DISCOVERY,
+                UdpFakeBlob::Stun => STUN,
+            });
         for _ in 0..rule.repeats.max(1) {
             let mut fake = Vec::with_capacity(ihl + 8 + blob.len());
             fake.extend_from_slice(&pkt[..ihl + 8]);

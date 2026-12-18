@@ -157,6 +157,8 @@ mod imp {
         tun_if: &str,
         wan_if: &str,
         subnet: &str,
+        primary_port: u16,
+        alt_port: u16,
         logs: &LogBuffer,
     ) -> Result<()> {
         let sysctls = [
@@ -182,7 +184,7 @@ mod imp {
             let _ = Command::new("nft").args(&args).output();
         }
 
-        let script = format!(
+        let mut script = format!(
             "add table ip zguard_nat\n\
              add chain ip zguard_nat postrouting {{ type nat hook postrouting priority 100 ; }}\n\
              add rule ip zguard_nat postrouting ip saddr {subnet}.0/24 oifname \"{wan_if}\" masquerade\n\
@@ -192,6 +194,21 @@ mod imp {
              add rule ip zguard_nat forward iifname \"{tun_if}\" accept\n\
              add rule ip zguard_nat forward oifname \"{tun_if}\" accept\n"
         );
+
+        // INPUT chain for panel port changes and ICMP
+        script.push_str(&format!(
+            "add chain ip zguard_nat input {{ type filter hook input priority -10 ; policy accept ; }}\n\
+             add rule ip zguard_nat input udp dport {primary_port} accept\n"
+        ));
+        if alt_port > 0 && alt_port != primary_port {
+            script.push_str(&format!(
+                "add rule ip zguard_nat input udp dport {alt_port} accept\n"
+            ));
+        }
+        script.push_str(
+            "add rule ip zguard_nat input icmp type { echo-request, echo-reply } accept\n",
+        );
+
         let mut child = Command::new("nft")
             .arg("-f")
             .arg("-")
@@ -212,7 +229,12 @@ mod imp {
             );
         }
         logs.log(format!(
-            "[NET] {tun_if} ({subnet}.1/24) -> NAT {wan_if}, MSS clamp, icmp_echo_ignore_all=1"
+            "[NET] {tun_if} ({subnet}.1/24) -> NAT {wan_if}, MSS clamp, INPUT allow UDP {primary_port}{alt} ICMP",
+            alt = if alt_port > 0 && alt_port != primary_port {
+                format!(", alt {alt_port}")
+            } else {
+                String::new()
+            }
         ));
         Ok(())
     }
@@ -281,6 +303,8 @@ mod imp {
         _tun_if: &str,
         _wan_if: &str,
         _subnet: &str,
+        _primary_port: u16,
+        _alt_port: u16,
         _logs: &LogBuffer,
     ) -> Result<()> {
         Ok(())

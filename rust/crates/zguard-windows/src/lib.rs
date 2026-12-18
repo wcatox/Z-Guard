@@ -10,4 +10,6 @@ pub use processes::{
     list_running_processes, process_for_tcp_flow, remote_ips_for_apps, RunningProcess,
 };
 pub use routes::WindowsRoutes;
-pub use tun::{flush_dns, restore_dns, set_dns, start_tunnel, WindowsTunnel};
+pub use tun::{
+    flush_dns, restore_dns, set_dns, start_tunnel, start_tunnel_with_port, WindowsTunnel,
+};

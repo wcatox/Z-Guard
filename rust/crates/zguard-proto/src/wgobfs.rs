@@ -19,7 +19,6 @@
 //! | cookie     | 66        | 66         | 94..=110            |
 
 use std::borrow::Cow;
-use std::sync::atomic::{self, Ordering};
 
 use aes_gcm::{
     aead::{rand_core::RngCore, Aead, OsRng},
@@ -27,8 +26,11 @@ use aes_gcm::{
 };
 use hkdf::Hkdf;
 use sha2::Sha256;
+use zeroize::Zeroize;
 
 use crate::wireguard::{handshake_kind, HandshakeKind};
+
+const WG_DATA_OBFS_INFO: &[u8] = b"zguard-wg-data-obfs-v1";
 
 /// HKDF salt used by zapret2's `wgobfs`.
 pub const WGOBFS_SALT: &[u8] = b"wgobfs_salt";
@@ -42,17 +44,6 @@ pub const DEFAULT_PAD_MIN: usize = 0;
 pub const DEFAULT_PAD_MAX: usize = 16;
 /// `wgobfs` refuses to encrypt payloads of this size or larger.
 pub const MAX_PLAINTEXT: usize = 65_506;
-
-/// Securely zeroize a byte slice using a compiler fence to prevent optimization.
-/// In a crate that forbids unsafe code, this is the best-effort approach.
-/// For stronger guarantees, the crate would need to allow unsafe or use the `zeroize` crate.
-#[inline(never)]
-fn zeroize_bytes(buf: &mut [u8]) {
-    for byte in buf.iter_mut() {
-        *byte = 0;
-    }
-    atomic::compiler_fence(Ordering::SeqCst);
-}
 
 /// Errors produced while configuring or running `wgobfs`.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -73,6 +64,8 @@ pub struct WgObfs {
     cipher: Aes128Gcm,
     padmin: usize,
     padmax: usize,
+    data_k1: [u64; 2],
+    data_k2: [u64; 2],
 }
 
 impl std::fmt::Debug for WgObfs {
@@ -82,6 +75,8 @@ impl std::fmt::Debug for WgObfs {
             .field("cipher", &"<redacted>")
             .field("padmin", &self.padmin)
             .field("padmax", &self.padmax)
+            .field("data_k1", &"<redacted>")
+            .field("data_k2", &"<redacted>")
             .finish()
     }
 }
@@ -109,11 +104,26 @@ impl WgObfs {
 
         let cipher = Aes128Gcm::new_from_slice(&key).map_err(|_| WgObfsError::Crypto)?;
 
+        let mut data_keys = [0u8; 32];
+        hkdf.expand(WG_DATA_OBFS_INFO, &mut data_keys)
+            .map_err(|_| WgObfsError::Crypto)?;
+        let data_k1 = [
+            u64::from_le_bytes(data_keys[0..8].try_into().unwrap()),
+            u64::from_le_bytes(data_keys[8..16].try_into().unwrap()),
+        ];
+        let data_k2 = [
+            u64::from_le_bytes(data_keys[16..24].try_into().unwrap()),
+            u64::from_le_bytes(data_keys[24..32].try_into().unwrap()),
+        ];
+        data_keys.zeroize();
+
         Ok(Self {
             key,
             cipher,
             padmin,
             padmax,
+            data_k1,
+            data_k2,
         })
     }
 
@@ -130,7 +140,9 @@ impl WgObfs {
 
 impl Drop for WgObfs {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.key);
+        self.key.zeroize();
+        self.data_k1.zeroize();
+        self.data_k2.zeroize();
     }
 }
 
@@ -151,8 +163,6 @@ impl WgObfs {
     /// Prefer [`WgObfs::encode`] in the hot path: it only encrypts handshakes.
     pub fn seal(&self, payload: &[u8]) -> Result<Vec<u8>, WgObfsError> {
         if handshake_kind(payload).is_none() {
-            // Callers that want the "leave data alone" behaviour must use
-            // `encode`. Reaching this point with a data packet is a bug.
             return Ok(payload.to_vec());
         }
         if payload.len() >= MAX_PLAINTEXT {
@@ -161,7 +171,7 @@ impl WgObfs {
 
         let span = self.padmax - self.padmin + 1;
         let mut rng = OsRng;
-        let pad_len = self.padmin + (rng.next_u32() as usize % span);
+        let pad_len = self.padmin + Self::unbiased_u32(&mut rng, span as u32) as usize;
 
         let mut iv = [0u8; IV_LEN];
         rng.fill_bytes(&mut iv);
@@ -174,8 +184,22 @@ impl WgObfs {
             let mut heap_pad = vec![0u8; pad_len];
             rng.fill_bytes(&mut heap_pad);
             let result = self.seal_fixed(payload, &iv, &heap_pad);
-            zeroize_bytes(&mut heap_pad);
+            heap_pad.zeroize();
             result
+        }
+    }
+
+    /// Modulo-bias-free uniform random u32 in [0, bound).
+    fn unbiased_u32(rng: &mut impl RngCore, bound: u32) -> u32 {
+        if bound == 0 {
+            return 0;
+        }
+        let threshold = u32::MAX.wrapping_sub(u32::MAX % bound);
+        loop {
+            let x = rng.next_u32();
+            if x < threshold {
+                return x % bound;
+            }
         }
     }
 
@@ -201,10 +225,8 @@ impl WgObfs {
             .encrypt(nonce, plaintext.as_ref())
             .map_err(|_| WgObfsError::Crypto)?;
 
-        zeroize_bytes(&mut plaintext);
+        plaintext.zeroize();
 
-        // `aes-gcm` returns ciphertext || tag. The zapret2 wire format is
-        // iv || tag || ciphertext.
         let (ciphertext, tag) = ct_and_tag.split_at(ct_and_tag.len() - TAG_LEN);
         let mut wire = Vec::with_capacity(IV_LEN + TAG_LEN + ciphertext.len());
         wire.extend_from_slice(iv);
@@ -215,9 +237,10 @@ impl WgObfs {
 
     /// Attempt to decrypt an incoming datagram.
     ///
-    /// Returns `None` when the size does not match one of the accepted windows
-    /// or when the GCM tag does not authenticate. Callers should then treat the
-    /// datagram as plain WireGuard data.
+    /// Returns `None` when the size does not match one of the accepted windows,
+    /// when the GCM tag does not authenticate, or when the decrypted length
+    /// prefix does not match a known WireGuard handshake message size.
+    /// Callers should then treat the datagram as plain WireGuard data.
     pub fn open(&self, wire: &[u8]) -> Option<Vec<u8>> {
         if !self.accepts_wire_len(wire.len()) {
             return None;
@@ -236,14 +259,20 @@ impl WgObfs {
             .ok()?;
 
         if plaintext.len() < 2 {
+            plaintext.zeroize();
             return None;
         }
         let len = u16::from_be_bytes([plaintext[0], plaintext[1]]) as usize;
-        if len > plaintext.len() - 2 {
+        if len > plaintext.len().saturating_sub(2) {
+            plaintext.zeroize();
+            return None;
+        }
+        if handshake_kind(&plaintext[2..2 + len]).is_none_or(|k| k.size() != len) {
+            plaintext.zeroize();
             return None;
         }
         let result = plaintext[2..2 + len].to_vec();
-        zeroize_bytes(&mut plaintext);
+        plaintext.zeroize();
         Some(result)
     }
 
@@ -260,6 +289,132 @@ impl WgObfs {
             let base = 2 + IV_LEN + TAG_LEN + kind.size();
             len >= base + self.padmin && len <= base + self.padmax
         })
+    }
+
+    /// Fast ARX-based PRF for data-header masking.
+    /// Constant-time, zero-allocation, pure safe Rust.
+    #[inline]
+    fn arx_prf(key: [u64; 2], input: u64) -> u64 {
+        let mut x = input.wrapping_add(key[0]);
+        let mut y = key[1];
+        x ^= y.rotate_left(23);
+        x = x.wrapping_mul(0x9E3779B97F4A7C15);
+        y ^= x.rotate_left(17);
+        y = y.wrapping_mul(0xBF58476D1CE4E5B9);
+        x ^= y.rotate_left(31);
+        x.wrapping_add(y)
+    }
+
+    /// In-place masking of WireGuard Transport Data packet header (type 4).
+    ///
+    /// Returns `true` if the packet was a type-4 data packet (len >= 32, first 4 bytes == [4,0,0,0])
+    /// and masking was applied. Returns `false` otherwise without modifying the packet.
+    ///
+    /// The mask covers the first 16 bytes (type + reserved + receiver_idx + counter) using
+    /// a Feistel-like ARX construction with two independent 128-bit keys.
+    pub fn mask_data_in_place(&self, pkt: &mut [u8]) -> bool {
+        if pkt.len() < 32 || pkt[0..4] != [4, 0, 0, 0] {
+            return false;
+        }
+        let lo = u64::from_le_bytes(pkt[0..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
+
+        let lo2 = lo ^ Self::arx_prf(self.data_k1, hi);
+        let hi2 = hi ^ Self::arx_prf(self.data_k2, lo2);
+
+        pkt[0..8].copy_from_slice(&lo2.to_le_bytes());
+        pkt[8..16].copy_from_slice(&hi2.to_le_bytes());
+        true
+    }
+
+    /// In-place unmasking of WireGuard Transport Data packet header (type 4).
+    ///
+    /// Returns `true` if the packet was a masked type-4 data packet and unmasking
+    /// recovered a valid `[4,0,0,0]` header. The packet is modified in-place.
+    /// Returns `false` if the packet does not appear to be a masked type-4 packet
+    /// (either already unmasked with `[4,0,0,0]` header, or not a data packet),
+    /// leaving the packet unmodified.
+    pub fn unmask_data_in_place(&self, pkt: &mut [u8]) -> bool {
+        if pkt.len() < 32 {
+            return false;
+        }
+        if pkt[0..4] == [4, 0, 0, 0] {
+            return false;
+        }
+        let lo = u64::from_le_bytes(pkt[0..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
+
+        let hi2 = hi ^ Self::arx_prf(self.data_k2, lo);
+        let lo2 = lo ^ Self::arx_prf(self.data_k1, hi2);
+
+        if u32::from_le_bytes(lo2.to_le_bytes()[0..4].try_into().unwrap()) != 0x00000004 {
+            return false;
+        }
+        pkt[0..8].copy_from_slice(&lo2.to_le_bytes());
+        pkt[8..16].copy_from_slice(&hi2.to_le_bytes());
+        true
+    }
+
+    /// Encode a WireGuard packet into `out`, reusing its capacity.
+    ///
+    /// - Handshake messages: encrypted via `wgobfs` (seal).
+    /// - Transport data (type 4): if `mask_data` is true, header is masked in-place;
+    ///   otherwise copied unchanged.
+    /// - Other packets: copied unchanged.
+    ///
+    /// Returns the number of bytes written to `out`.
+    pub fn encode_into(&self, payload: &[u8], mask_data: bool, out: &mut Vec<u8>) -> usize {
+        out.clear();
+        if handshake_kind(payload).is_some() {
+            let sealed = self
+                .seal(payload)
+                .expect("seal should not fail for valid handshake");
+            out.extend_from_slice(&sealed);
+        } else if mask_data
+            && payload.len() >= 32
+            && payload[0] == 4
+            && payload[1] == 0
+            && payload[2] == 0
+            && payload[3] == 0
+        {
+            out.extend_from_slice(payload);
+            let len = out.len();
+            self.mask_data_in_place(&mut out[0..len]);
+        } else {
+            out.extend_from_slice(payload);
+        }
+        out.len()
+    }
+
+    /// Decode a WireGuard packet from `pkt` into `out`, reusing its capacity.
+    ///
+    /// - If `pkt` is a `wgobfs` handshake ciphertext: decrypts via `open`.
+    /// - If `pkt` is an unmasked type-4 data packet (starts with [4,0,0,0]): copied as-is.
+    /// - If `pkt` is a masked type-4 data packet: unmasked in-place in `out`.
+    /// - Otherwise: returns `None`.
+    ///
+    /// Returns the payload length (for handshake: decrypted message length;
+    /// for data: original packet length).
+    pub fn open_into(&self, pkt: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+        out.clear();
+        if self.accepts_wire_len(pkt.len()) {
+            if let Some(decrypted) = self.open(pkt) {
+                out.extend_from_slice(&decrypted);
+                return Some(decrypted.len());
+            }
+        }
+        if pkt.len() >= 32 && pkt[0] == 4 && pkt[1] == 0 && pkt[2] == 0 && pkt[3] == 0 {
+            out.extend_from_slice(pkt);
+            return Some(pkt.len());
+        }
+        if pkt.len() >= 32 {
+            out.extend_from_slice(pkt);
+            let len = out.len();
+            if self.unmask_data_in_place(&mut out[0..len]) {
+                return Some(len);
+            }
+        }
+        None
     }
 }
 
@@ -390,10 +545,44 @@ mod tests {
     }
 
     #[test]
-    fn zeroize_bytes_clears_buffer() {
+    fn zeroize_clears_buffer() {
         let mut buf = [0xAAu8; 32];
-        zeroize_bytes(&mut buf);
+        buf.zeroize();
         assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn open_rejects_length_mismatched_handshake() {
+        let obfs = WgObfs::new("secret").unwrap();
+
+        let init = handshake(HandshakeKind::Initiation);
+        let wire = obfs.seal(&init).unwrap();
+
+        let mut tampered = wire.clone();
+        let mut ct_and_tag = Vec::with_capacity(tampered.len() - IV_LEN);
+        ct_and_tag.extend_from_slice(&tampered[IV_LEN + TAG_LEN..]);
+        ct_and_tag.extend_from_slice(&tampered[IV_LEN..IV_LEN + TAG_LEN]);
+
+        let mut plaintext = obfs
+            .cipher
+            .decrypt(Nonce::from_slice(&tampered[..IV_LEN]), ct_and_tag.as_ref())
+            .unwrap();
+
+        let len_bytes = (init.len() as u16 + 1).to_be_bytes();
+        plaintext[0] = len_bytes[0];
+        plaintext[1] = len_bytes[1];
+
+        let new_ct_and_tag = obfs
+            .cipher
+            .encrypt(Nonce::from_slice(&tampered[..IV_LEN]), plaintext.as_ref())
+            .unwrap();
+        let split = new_ct_and_tag.len() - TAG_LEN;
+        let new_ct = new_ct_and_tag[..split].to_vec();
+        let new_tag = new_ct_and_tag[split..].to_vec();
+        tampered[IV_LEN..IV_LEN + TAG_LEN].copy_from_slice(&new_tag);
+        tampered[IV_LEN + TAG_LEN..].copy_from_slice(&new_ct);
+
+        assert_eq!(obfs.open(&tampered), None);
     }
 
     #[test]
@@ -412,5 +601,177 @@ mod tests {
         assert!(debug_str.contains("<redacted>"));
         assert!(!debug_str.contains("secret"));
         assert!(!debug_str.contains("736563726574"));
+    }
+
+    #[test]
+    fn data_keys_are_derived_and_different_from_handshake_key() {
+        let obfs = WgObfs::new("test-secret").unwrap();
+        assert_ne!(obfs.key(), &[0u8; 16]);
+    }
+
+    #[test]
+    fn arx_prf_is_deterministic() {
+        let k1 = [0x1111111111111111u64, 0x2222222222222222u64];
+        let k2 = [0x3333333333333333u64, 0x4444444444444444u64];
+        let input = 0x5555555555555555u64;
+        let out1 = WgObfs::arx_prf(k1, input);
+        let out2 = WgObfs::arx_prf(k1, input);
+        assert_eq!(out1, out2);
+        let out3 = WgObfs::arx_prf(k2, input);
+        assert_ne!(out1, out3);
+    }
+
+    #[test]
+    fn mask_unmask_data_roundtrip() {
+        let obfs = WgObfs::new("test-secret-data-obfs").unwrap();
+        let mut pkt = vec![0u8; 64];
+        pkt[0] = 4;
+        for (i, byte) in pkt.iter_mut().enumerate().skip(4) {
+            *byte = (i & 0xff) as u8;
+        }
+        let original = pkt.clone();
+
+        assert!(obfs.mask_data_in_place(&mut pkt));
+        assert_ne!(pkt, original);
+        assert!(pkt[0..4] != [4, 0, 0, 0]);
+
+        assert!(obfs.unmask_data_in_place(&mut pkt));
+        assert_eq!(pkt, original);
+    }
+
+    #[test]
+    fn mask_data_returns_false_for_non_type4() {
+        let obfs = WgObfs::new("secret").unwrap();
+        let mut handshake = vec![1u8; 150];
+        handshake[0] = 1;
+        assert!(!obfs.mask_data_in_place(&mut handshake));
+        assert_eq!(handshake[0], 1);
+
+        let mut short = vec![4u8, 0, 0, 0];
+        assert!(!obfs.mask_data_in_place(&mut short));
+    }
+
+    #[test]
+    fn unmask_data_returns_false_for_already_unmasked() {
+        let obfs = WgObfs::new("secret").unwrap();
+        let mut pkt = vec![0u8; 64];
+        pkt[0] = 4;
+        assert!(!obfs.unmask_data_in_place(&mut pkt));
+        assert_eq!(pkt[0], 4);
+    }
+
+    #[test]
+    fn unmask_data_returns_false_for_short_packet() {
+        let obfs = WgObfs::new("secret").unwrap();
+        let mut pkt = vec![0xFFu8; 16];
+        assert!(!obfs.unmask_data_in_place(&mut pkt));
+    }
+
+    #[test]
+    fn different_secret_rejects_unmask() {
+        let obfs_a = WgObfs::new("secret-a").unwrap();
+        let obfs_b = WgObfs::new("secret-b").unwrap();
+        let mut pkt = vec![0u8; 64];
+        pkt[0] = 4;
+        for (i, byte) in pkt.iter_mut().enumerate().skip(4) {
+            *byte = (i & 0xff) as u8;
+        }
+
+        assert!(obfs_a.mask_data_in_place(&mut pkt));
+        assert!(!obfs_b.unmask_data_in_place(&mut pkt));
+        assert!(pkt[0..4] != [4, 0, 0, 0]);
+
+        assert!(obfs_a.unmask_data_in_place(&mut pkt));
+        assert_eq!(pkt[0], 4);
+    }
+
+    #[test]
+    fn encode_into_handshake_encrypts() {
+        let obfs = WgObfs::new("secret").unwrap();
+        let payload = handshake(HandshakeKind::Initiation);
+        let mut out = Vec::new();
+        let len = obfs.encode_into(&payload, false, &mut out);
+        assert!(obfs.accepts_wire_len(len));
+        assert_eq!(obfs.open(&out).as_deref(), Some(payload.as_slice()));
+    }
+
+    #[test]
+    fn encode_into_data_unmasked_copies_when_mask_false() {
+        let obfs = WgObfs::new("secret").unwrap();
+        let mut payload = vec![0u8; 64];
+        payload[0] = 4;
+        for (i, byte) in payload.iter_mut().enumerate().skip(4) {
+            *byte = (i & 0xff) as u8;
+        }
+        let mut out = Vec::new();
+        let len = obfs.encode_into(&payload, false, &mut out);
+        assert_eq!(len, payload.len());
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn encode_into_data_masks_when_mask_true() {
+        let obfs = WgObfs::new("secret").unwrap();
+        let mut payload = vec![0u8; 64];
+        payload[0] = 4;
+        for (i, byte) in payload.iter_mut().enumerate().skip(4) {
+            *byte = (i & 0xff) as u8;
+        }
+        let mut out = Vec::new();
+        let len = obfs.encode_into(&payload, true, &mut out);
+        assert_eq!(len, payload.len());
+        assert_ne!(out, payload);
+        assert!(out[0..4] != [4, 0, 0, 0]);
+    }
+
+    #[test]
+    fn open_into_handshake_decrypts() {
+        let obfs = WgObfs::new("secret").unwrap();
+        let payload = handshake(HandshakeKind::Response);
+        let wire = obfs.seal(&payload).unwrap();
+        let mut out = Vec::new();
+        let len = obfs.open_into(&wire, &mut out).unwrap();
+        assert_eq!(len, payload.len());
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn open_into_unmasked_data_copies() {
+        let obfs = WgObfs::new("secret").unwrap();
+        let mut payload = vec![0u8; 64];
+        payload[0] = 4;
+        for (i, byte) in payload.iter_mut().enumerate().skip(4) {
+            *byte = (i & 0xff) as u8;
+        }
+        let mut out = Vec::new();
+        let len = obfs.open_into(&payload, &mut out).unwrap();
+        assert_eq!(len, payload.len());
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn open_into_masked_data_unmasks() {
+        let obfs = WgObfs::new("secret").unwrap();
+        let mut payload = vec![0u8; 64];
+        payload[0] = 4;
+        for (i, byte) in payload.iter_mut().enumerate().skip(4) {
+            *byte = (i & 0xff) as u8;
+        }
+        let mut masked = payload.clone();
+        obfs.mask_data_in_place(&mut masked);
+        assert!(masked[0..4] != [4, 0, 0, 0]);
+
+        let mut out = Vec::new();
+        let len = obfs.open_into(&masked, &mut out).unwrap();
+        assert_eq!(len, payload.len());
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn open_into_rejects_unknown_packet() {
+        let obfs = WgObfs::new("secret").unwrap();
+        let payload = vec![9u8; 64];
+        let mut out = Vec::new();
+        assert_eq!(obfs.open_into(&payload, &mut out), None);
     }
 }

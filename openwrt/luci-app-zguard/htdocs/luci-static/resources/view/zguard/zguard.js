@@ -279,7 +279,7 @@ return view.extend({
 
 		var map, section, o;
 
-		map = new form.Map('zguard', _('Z-Guard v2.0.1'),
+		map = new form.Map('zguard', _('Z-Guard v2.5.0 (Z-Guardian)'),
 			_('Routes selected domains or all traffic through the obfuscated Z-Guard tunnel.'));
 
 		section = map.section(form.NamedSection, 'main', 'zguard', _('Tunnel & Routing'));
@@ -395,7 +395,7 @@ return view.extend({
 		dpiSec.addremove = false;
 
 		o = dpiSec.option(form.TextValue, '_dpi_config', _('DPI config (dpi-config.lua)'),
-			_('zapret-style Lua strategy: TCP split/fake rules and UDP fake blobs applied to direct-dpi.txt and the autohostlist.'));
+			_('Supports BOTH zapret v1 legacy CLI (.bat/winws/nfqws flags: --wf-tcp, --dpi-desync, --dpi-desync-fooling, --hostlist-domains, etc.) AND zapret2/Lua (zapret2 = [[...]], --lua-desync=...). Paste either format directly.'));
 		o.depends('dpi', '1');
 		o.rows = 16;
 		o.cfgvalue = function() { return dpiConfig; };
