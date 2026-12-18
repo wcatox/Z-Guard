@@ -51,7 +51,7 @@ fn configure_socket_buffers(sock: &Socket) {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = sock.set_tos(0x10);
+        let _ = sock.set_tos_v4(0x10);
     }
 }
 const PING_REPLY_MIN_INTERVAL: Duration = Duration::from_millis(200);
