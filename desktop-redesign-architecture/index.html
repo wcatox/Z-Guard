@@ -1,0 +1,1461 @@
+
+<!doctype html>
+<html lang="ru" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+        <link rel="canonical" href="https://wcatox.github.io/Z-Guard/desktop-redesign-architecture/">
+      
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Архитектура редизайна Z-Guard.exe (zguard-desktop, iced 0.14) - Z-Guard Docs</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="grey" data-md-color-accent="teal">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#z-guardexe-zguard-desktop-iced-014" class="md-skip">
+          Перейти к содержанию
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Верхний колонтитул">
+    <a href=".." title="Z-Guard Docs" class="md-header__button md-logo" aria-label="Z-Guard Docs" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Z-Guard Docs
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Архитектура редизайна Z-Guard.exe (zguard-desktop, iced 0.14)
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Поиск" placeholder="Поиск" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Поиск">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Очистить" aria-label="Очистить" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Инициализация поиска
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/wcatox/Z-Guard" title="Перейти к репозиторию" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    wcatox/Z-Guard
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Навигация" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="Z-Guard Docs" class="md-nav__button md-logo" aria-label="Z-Guard Docs" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Z-Guard Docs
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/wcatox/Z-Guard" title="Перейти к репозиторию" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    wcatox/Z-Guard
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Главная
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../oracle-cloud/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Сервер на Oracle Cloud
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Содержание">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Содержание
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Границы изменений и инварианты
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="1. Границы изменений и инварианты">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#rust-iced-014-rust-router-coding-guidelines-m15-anti-pattern" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rust / iced 0.14 инженерные инварианты (rust-router + coding-guidelines + m15-anti-pattern)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-unslop-5" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Направление unslop и бюджет акцента (~5%)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Направление unslop и бюджет акцента (~5%)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#direction-5" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Direction (5 строк)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Архитектура зависимостей модулей и дерево виджетов
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#-10e07a-00e676" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Строгий контракт бренд-цвета #10E07A / #00E676
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-pathline" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Аудит текущего слопа (path:line)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-themers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Спецификация theme.rs
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Спецификация theme.rs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1. Таблица цветовых токенов
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2. Контракты функций стилей
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-iconsrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Спецификация icons.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-apprs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Спецификация app.rs
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="6. Спецификация app.rs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#61-4-px" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.1. Сетка отступов (4 px), радиусы и шкала шрифтов
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#62-iced-014" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.2. Спецификация экранов и ловушки iced 0.14
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-unslop-9-cavecrew" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Порядок реализации (unslop 9 проходов + cavecrew)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#8" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Верификация (после реализации кода)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="8. Верификация (после реализации кода)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#81-grep-powershell" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8.1. Статический grep-чек перед компиляцией (PowerShell)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#82-cz-guardrust" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8.2. Автоматические гейты (C:\z-guard\rust)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#9-handoff-opencode-nemotron-120b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9. Handoff-карта для исполнения в OpenCode (Nemotron 120B)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="9. Handoff-карта для исполнения в OpenCode (Nemotron 120B)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#91-iced-014" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9.1. Ограничения синтаксиса iced 0.14 (не нарушать)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#92-call-sites-apprs-35" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9.2. Полная карта call-sites в app.rs (35 точек замены)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#93-opencode-cargo-check" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9.3. Порядок шагов в OpenCode (с cargo check между шагами)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#94-opencode-nemotron-120b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9.4. Готовый стартовый промпт для OpenCode (Nemotron 120B)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="z-guardexe-zguard-desktop-iced-014">Архитектура редизайна <code>Z-Guard.exe</code> (<code>zguard-desktop</code>, <code>iced 0.14</code>)</h1>
+<blockquote>
+<p><strong>Статус:</strong> утверждённая архитектурная спецификация (реализация в <code>.rs</code> вынесена в следующий шаг).
+<strong>Активированные скиллы:</strong> <code>caveman</code>, <code>caveman-explore</code>, <code>caveman-compress</code>, <code>cavecrew</code>, <code>caveman-help</code>, <code>unslop</code>, <code>rust-router</code>, <code>coding-guidelines</code>, <code>m15-anti-pattern</code>.
+<strong>Исходные требования:</strong> <a href="https://github.com/wcatox/Z-Guard/blob/main/AGENTS.md"><code>AGENTS.md</code></a>, план <code>implementation_plan.md</code>.</p>
+</blockquote>
+<hr />
+<h2 id="1">1. Границы изменений и инварианты</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Зона</th>
+<th style="text-align: left;">Файлы</th>
+<th style="text-align: left;">Статус</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Изменяемый UI-слой</strong></td>
+<td style="text-align: left;"><code>rust/crates/zguard-desktop/src/theme.rs</code>, <code>icons.rs</code>, <code>app.rs</code></td>
+<td style="text-align: left;"><strong>Единственные цели правок</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Замороженные модули UI</strong></td>
+<td style="text-align: left;"><code>rust/crates/zguard-desktop/src/brand_svg.rs</code>, <code>backend.rs</code>, <code>prefs.rs</code>, <code>main.rs</code></td>
+<td style="text-align: left;"><strong>Не трогать</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Движок и крейты</strong></td>
+<td style="text-align: left;"><code>zguard-core</code>, <code>zguard-dpi</code>, <code>zguard-windows</code>, <code>zguard-proto</code></td>
+<td style="text-align: left;"><strong>Не трогать</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Git</strong></td>
+<td style="text-align: left;"><code>git push</code></td>
+<td style="text-align: left;"><strong>Запрещён без явной команды</strong></td>
+</tr>
+</tbody>
+</table>
+<h3 id="rust-iced-014-rust-router-coding-guidelines-m15-anti-pattern">Rust / <code>iced 0.14</code> инженерные инварианты (<code>rust-router</code> + <code>coding-guidelines</code> + <code>m15-anti-pattern</code>)</h3>
+<ul>
+<li><strong>Layer 3 (Domain):</strong> Windows GUI-клиент, разделение потоков Stream B (<code>WireGuard</code>) / Stream A (<code>DPI-обход</code>), масштабирование <code>UiPrefs</code> (<code>90%</code> / <code>100%</code> / <code>115%</code> / <code>130%</code>, <code>font_offset -2..+6</code>), минимальный размер окна <code>780 × 540</code>.</li>
+<li><strong>Layer 2 (Design):</strong> однонаправленный MVU (<code>App::update</code> → <code>App::view</code>); <code>theme.rs</code> — чистые stateless-функции стилей; <code>Message</code>, <code>Command</code>, <code>BackendEvent</code>, <code>UiPrefs</code> и бизнес-логика не меняются.</li>
+<li><strong>Layer 1 (Mechanics):</strong></li>
+<li>Без <code>unwrap()</code> в UI-коде; без аллокаций и тяжёлых вычислений в style-замыканиях; цвета — <code>Copy</code> (<code>Color::from_rgb8</code> / <code>Color::from_rgba</code>).</li>
+<li>Полное удаление мёртвого кода (<code>green</code>, <code>green_dark</code>, <code>green_soft</code>, <code>green_border</code>, <code>panel_active</code>, <code>pill</code>, <code>green_vein</code>, <code>pill_text</code>) — никаких <code>#[allow(dead_code)]</code>, чистый <code>clippy -p zguard-desktop --all-targets -- -D warnings</code>.</li>
+<li>Убрать неиспользуемый флаг <code>connected: bool</code> из <code>theme::titlebar</code> → <code>pub fn titlebar(_: &amp;Theme) -&gt; container::Style</code> (запрет зелёной рамки на уровне сигнатуры).</li>
+<li>Уменьшить лишние <code>.clone()</code> в горячем <code>view()</code> (<code>m15-anti-pattern</code>): <code>view_toast(&amp;self, message: &amp;str)</code> вместо владения <code>String</code>; <code>kv_row</code> принимает <code>impl Into&lt;String&gt;</code> или <code>Cow&lt;'_, str&gt;</code>.</li>
+</ul>
+<hr />
+<h2 id="2-unslop-5">2. Направление <code>unslop</code> и бюджет акцента (~5%)</h2>
+<h3 id="direction-5">Direction (5 строк)</h3>
+<ul>
+<li><strong>Product:</strong> нативный Windows-клиент Z-Guard — управление WireGuard-туннелем (с обфускацией) и локальным DPI-обходом в одном спокойном окне.</li>
+<li><strong>Character:</strong> точный, аппаратный, сдержанный (<em>crisp, hardware-grade, restrained</em>).</li>
+<li><strong>World:</strong> матовая графитовая стойка сетевого оборудования с чистым изумрудно-зелёным статус-диодом.</li>
+<li><strong>Moments:</strong> Hero-панель статуса (<code>10 px</code> LED-точка, моноширинные метрики задержки/маршрутов, контрастная кнопка <code>#10E07A</code> с текстом <code>#09110D</code>) + два выровненных канала (<code>WireGuard</code> и <code>DPI-обход</code>).</li>
+<li><strong>Signature:</strong> хирургический бренд-зелёный <code>#10E07A</code> / <code>#00E676</code> строго в 5 смысловых точках.</li>
+</ul>
+<h3 id="_1">Архитектура зависимостей модулей и дерево виджетов</h3>
+<pre class="mermaid"><code>flowchart LR
+    subgraph Frozen["Замороженный слой"]
+        B["backend.rs (EngineState, Status)"]
+        P["prefs.rs (UiPrefs: px, font, ui_font)"]
+        SVG["brand_svg.rs (#00E676 логотип / трей)"]
+    end
+
+    subgraph Redesign["Редизайн-слой (только 3 файла)"]
+        T["theme.rs (графит + brand + стили)"]
+        I["icons.rs (24x24: 1.75 / 16x16: 1.5)"]
+        A["app.rs (4px сетка, 12/13/14/16/22)"]
+    end
+
+    B --&gt; A
+    P --&gt; A
+    SVG --&gt; I
+    T --&gt; A
+    I --&gt; A</code></pre>
+<pre class="mermaid"><code>flowchart TD
+    ROOT["App::view() — window_shell + resize_handles"] --&gt; SHELL["shell_col"]
+    ROOT --&gt; TOAST["overlay: view_toast (toast_box + Check brand)"]
+    ROOT --&gt; MODAL["modal backdrop (0,0,0,0.68)"]
+
+    SHELL --&gt; TB["view_titlebar (40px, neutral hairline)"]
+    SHELL --&gt; BODY["row: sidebar + main_area (pad 24)"]
+
+    BODY --&gt; SB["view_sidebar (232px)"]
+    SB --&gt; NAV["Управление (12px) + 4x nav_item (2px brand bar)"]
+    SB --&gt; FOOT["Плоская строка профиля (LED 8px) + divider + 2x sidebar_action"]
+
+    BODY --&gt; MAIN["main_area (4 вкладки)"]
+    MAIN --&gt; T1["Tab::Connection — top_bar + Hero (panel) + lanes_card (mono meta)"]
+    MAIN --&gt; T2["Tab::Routing — header + doh_notice (warn_bar) + smart_panel + 5x editor_panel"]
+    MAIN --&gt; T3["Tab::Config — ProfileAndLogs (mono kv_row + log_box) | DpiConfig (neutral status_bar)"]
+    MAIN --&gt; T4["Tab::Settings — appearance_panel + behavior_panel"]
+
+    MODAL --&gt; M1["view_import (modal_panel 544px)"]
+    MODAL --&gt; M2["view_process_picker (modal_panel 560px + row_item)"]</code></pre>
+<h3 id="-10e07a-00e676">Строгий контракт бренд-цвета <code>#10E07A</code> / <code>#00E676</code></h3>
+<pre class="mermaid"><code>flowchart TD
+    ACC["Бренд-акцент #10E07A (~5% площади)"] --&gt; YES["Разрешено"]
+    ACC --&gt; NO["Запрещено (удалить)"]
+
+    YES --&gt; Y1["Логотип LOGO_ZGUARD_SVG и трей TRAY_ON_SVG (brand_svg.rs)"]
+    YES --&gt; Y2["primary_btn + тёмный текст #09110D (~11.8:1 AAA)"]
+    YES --&gt; Y3["LED-точки статуса (8 px в сайдбаре/каналах, 10 px в Hero)"]
+    YES --&gt; Y4["brand_checkbox (#10E07A + #09110D) + фокус dark_input / dark_editor"]
+    YES --&gt; Y5["2 px вертикальная метка активной вкладки в сайдбаре + Check в toast/DPI"]
+
+    NO --&gt; N1["green_border на карточках, Hero, titlebar, модалках, строках процессов"]
+    NO --&gt; N2["Болотный фон seg_btn rgb(24,34,30) и green_soft на пилюлях"]
+    NO --&gt; N3["Glow, цветные тени, градиенты, вторые яркие цвета"]
+    NO --&gt; N4["КАПС УПРАВЛЕНИЕ, дублирующая status_card, все pill_text"]</code></pre>
+<hr />
+<h2 id="3-pathline">3. Аудит текущего слопа (<code>path:line</code>)</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Файл:строки</th>
+<th style="text-align: left;">Символ</th>
+<th style="text-align: left;">Текущий дефект</th>
+<th style="text-align: left;">Целевое состояние</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>theme.rs:6-76</code></td>
+<td style="text-align: left;"><code>bg..border_strong</code></td>
+<td style="text-align: left;">Синий тинт в графите (<code>17,19,23</code> / <code>21,23,28</code>), мутно-зелёный <code>green(26,173,104)</code>, <code>green_soft</code>, <code>green_border</code></td>
+<td style="text-align: left;">Нейтральный графит <code>#0F1012</code>..<code>#212428</code> + <code>brand(#10E07A)</code> + <code>brand_ink(#09110D)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>theme.rs:78-92</code></td>
+<td style="text-align: left;"><code>titlebar(connected)</code></td>
+<td style="text-align: left;">Зелёная рамка окна при подключении</td>
+<td style="text-align: left;">Нейтральный <code>border_subtle()</code> всегда, убрать параметр <code>connected</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>theme.rs:130-140</code></td>
+<td style="text-align: left;"><code>panel_active</code></td>
+<td style="text-align: left;">Зелёная обводка Hero, модалок, DPI-статуса, строк процессов</td>
+<td style="text-align: left;">Удалить; заменить на <code>panel</code>, <code>modal_panel</code>, <code>row_item(bool)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>theme.rs:154-169</code></td>
+<td style="text-align: left;"><code>pill(active)</code></td>
+<td style="text-align: left;">Цветные рамки-пилюли</td>
+<td style="text-align: left;">Удалить вместе с <code>pill_text</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>theme.rs:208-224</code></td>
+<td style="text-align: left;"><code>toast_box</code></td>
+<td style="text-align: left;">Зелёная рамка <code>green_border()</code></td>
+<td style="text-align: left;"><code>surface_elev()</code> + <code>border_strong()</code> + мягкая чёрная тень</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>theme.rs:241-266</code></td>
+<td style="text-align: left;"><code>nav_btn(active)</code></td>
+<td style="text-align: left;">Зелёная рамка вокруг активной вкладки</td>
+<td style="text-align: left;"><code>surface_elev()</code> + <code>border_subtle()</code>; акцент только в <code>2 px</code> метке слева</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>theme.rs:268-289</code></td>
+<td style="text-align: left;"><code>primary_btn</code></td>
+<td style="text-align: left;">Белый текст на мутном <code>rgb(24,146,89)</code> + <code>green_border</code></td>
+<td style="text-align: left;"><code>#10E07A</code> / <code>#28EB8B</code> / <code>#0BC469</code> + тёмный текст <code>#09110D</code>, <code>border.width = 0.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>theme.rs:350-372</code></td>
+<td style="text-align: left;"><code>seg_btn(active)</code></td>
+<td style="text-align: left;">Болотный фон <code>rgb(24,34,30)</code> + <code>green_border</code></td>
+<td style="text-align: left;">Нейтральный <code>surface_elev()</code> + <code>border_strong()</code> + <code>t1()</code>, радиус <code>6.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>theme.rs:394-420</code></td>
+<td style="text-align: left;"><code>green_checkbox</code></td>
+<td style="text-align: left;">Белая галочка на <code>rgb(24,146,89)</code>, радиус <code>5.0</code></td>
+<td style="text-align: left;">Переим. в <code>brand_checkbox</code>: фон <code>brand()</code>, галочка <code>brand_ink()</code>, радиус <code>4.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>theme.rs:422-482</code></td>
+<td style="text-align: left;"><code>dark_input</code>, <code>dark_editor</code>, <code>dark_pick_list</code></td>
+<td style="text-align: left;"><code>green_border()</code> на hover/focus</td>
+<td style="text-align: left;"><code>brand_focus()</code> только на focus <code>input</code>/<code>editor</code>; <code>border_strong()</code> на <code>pick_list</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>icons.rs:114-142</code></td>
+<td style="text-align: left;"><code>*_SVG</code></td>
+<td style="text-align: left;">Разнобой штрихов: <code>2.2</code> / <code>2.4</code> (UI) и <code>1.6</code>–<code>1.9</code> (окно)</td>
+<td style="text-align: left;">Единый <code>stroke-width="1.75"</code> (11 UI-иконок 24x24) и <code>1.5</code> (4 иконки 16x16)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>app.rs:1104-1163</code></td>
+<td style="text-align: left;"><code>view_titlebar</code></td>
+<td style="text-align: left;">Пилюля <code>v1.2.0</code> (<code>10 px</code>), высота <code>38 px</code>, padding <code>10/13/14</code></td>
+<td style="text-align: left;">Тихий <code>Font::MONOSPACE</code> <code>12 px</code> <code>subtle</code>, высота <code>40 px</code>, кнопки <code>44 × 40</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>app.rs:1173-1276</code></td>
+<td style="text-align: left;"><code>view_sidebar</code>, <code>nav_item</code></td>
+<td style="text-align: left;">КАПС <code>"УПРАВЛЕНИЕ"</code> (<code>10 px</code>), дублирующая <code>status_card</code> с <code>panel_active</code>, зелёная иконка и <code>3 px</code> полоска</td>
+<td style="text-align: left;"><code>"Управление"</code> (<code>12 px</code>), бесрамочная строка статуса в футере, <code>2 px</code> метка <code>brand()</code>, иконка <code>t1()</code>/<code>t2()</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>app.rs:1393-1501</code></td>
+<td style="text-align: left;"><code>view_connection</code></td>
+<td style="text-align: left;"><code>panel_active</code> на Hero + 5 пилюль <code>pill_text</code> в <code>lanes_card</code></td>
+<td style="text-align: left;"><code>theme::panel</code> + моноширинные мета-строки <code>t3()</code> и метрики <code>16 px</code> <code>MONOSPACE</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>app.rs:1606-1747</code></td>
+<td style="text-align: left;"><code>view_routing</code>, <code>editor_panel</code></td>
+<td style="text-align: left;">Пилюли имён файлов, <code>DoT · DoH · IP</code>, счётчик, зелёная пилюля <code>"Важно"</code></td>
+<td style="text-align: left;">Тихий <code>Font::MONOSPACE</code> <code>12 px</code> справа; <code>doh_notice</code> с <code>2 px</code> полосой <code>warn()</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>app.rs:1838-1996</code></td>
+<td style="text-align: left;"><code>view_config</code>, <code>view_dpi_editor</code></td>
+<td style="text-align: left;">Пропорциональный шрифт в <code>kv_row</code>, <code>panel_active</code> и зелёный текст в <code>status_bar</code></td>
+<td style="text-align: left;"><code>Font::MONOSPACE</code> в <code>kv_row</code>; нейтральный <code>panel</code> + <code>Icon::Check(brand())</code> + <code>t2()</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>app.rs:2239-2384</code></td>
+<td style="text-align: left;"><code>view_process_picker</code>, <code>view_import</code></td>
+<td style="text-align: left;"><code>panel_active</code> вокруг обеих модалок и каждой строки процесса + <code>pill_text("{count} PID")</code></td>
+<td style="text-align: left;"><code>modal_panel</code>, <code>row_item(checked)</code>, тихий <code>Font::MONOSPACE</code> <code>{count} PID</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="4-themers">4. Спецификация <code>theme.rs</code></h2>
+<h3 id="41">4.1. Таблица цветовых токенов</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Функция</th>
+<th style="text-align: left;">Hex / RGBA</th>
+<th style="text-align: left;">Конструктор <code>iced::Color</code></th>
+<th style="text-align: left;">Назначение</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>bg()</code></td>
+<td style="text-align: left;"><code>#0F1012</code></td>
+<td style="text-align: left;"><code>from_rgb8(15, 16, 18)</code></td>
+<td style="text-align: left;">Фон окна (нейтральный графит)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>titlebar_bg()</code></td>
+<td style="text-align: left;"><code>#131417</code></td>
+<td style="text-align: left;"><code>from_rgb8(19, 20, 23)</code></td>
+<td style="text-align: left;">Верхняя полоса окна</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>sidebar_bg()</code></td>
+<td style="text-align: left;"><code>#131417</code></td>
+<td style="text-align: left;"><code>from_rgb8(19, 20, 23)</code></td>
+<td style="text-align: left;">Левая навигационная панель</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>surface()</code></td>
+<td style="text-align: left;"><code>#181A1D</code></td>
+<td style="text-align: left;"><code>from_rgb8(24, 26, 29)</code></td>
+<td style="text-align: left;">Карточки, секции, модалки</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>surface_elev()</code></td>
+<td style="text-align: left;"><code>#212428</code></td>
+<td style="text-align: left;"><code>from_rgb8(33, 36, 40)</code></td>
+<td style="text-align: left;">Активный пункт меню, сегмент, secondary button, выбранная строка</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>surface_hover()</code> <em>(приватная)</em></td>
+<td style="text-align: left;"><code>#282C31</code></td>
+<td style="text-align: left;"><code>from_rgb8(40, 44, 49)</code></td>
+<td style="text-align: left;">Hover для <code>secondary_btn</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>input_bg()</code></td>
+<td style="text-align: left;"><code>#101214</code></td>
+<td style="text-align: left;"><code>from_rgb8(16, 18, 20)</code></td>
+<td style="text-align: left;">Поля ввода, редакторы списков</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>log_bg()</code></td>
+<td style="text-align: left;"><code>#101214</code></td>
+<td style="text-align: left;"><code>from_rgb8(16, 18, 20)</code></td>
+<td style="text-align: left;">Область журнала событий</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>border_subtle()</code></td>
+<td style="text-align: left;"><code>rgba(255,255,255,0.07)</code></td>
+<td style="text-align: left;"><code>from_rgba(1.0, 1.0, 1.0, 0.07)</code></td>
+<td style="text-align: left;">1 px hairlines карточек, панелей, titlebar, разделителей</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>border_strong()</code></td>
+<td style="text-align: left;"><code>rgba(255,255,255,0.14)</code></td>
+<td style="text-align: left;"><code>from_rgba(1.0, 1.0, 1.0, 0.14)</code></td>
+<td style="text-align: left;">Внешняя рамка окна, модалки, secondary/seg_btn, toast</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>t1()</code></td>
+<td style="text-align: left;"><code>#EFEFF1</code></td>
+<td style="text-align: left;"><code>from_rgb8(239, 239, 241)</code></td>
+<td style="text-align: left;">Основной текст и заголовки</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>t2()</code></td>
+<td style="text-align: left;"><code>#9EA3AD</code></td>
+<td style="text-align: left;"><code>from_rgb8(158, 163, 173)</code></td>
+<td style="text-align: left;">Вторичный текст, описания, неактивные элементы</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>t3()</code></td>
+<td style="text-align: left;"><code>#6E737D</code></td>
+<td style="text-align: left;"><code>from_rgb8(110, 115, 125)</code></td>
+<td style="text-align: left;">Приглушённый текст, имена файлов, плейсхолдеры, неактивный LED</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>brand()</code></td>
+<td style="text-align: left;"><code>#10E07A</code></td>
+<td style="text-align: left;"><code>from_rgb8(16, 224, 122)</code></td>
+<td style="text-align: left;">Главный бренд-акцент</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>brand_hover()</code></td>
+<td style="text-align: left;"><code>#28EB8B</code></td>
+<td style="text-align: left;"><code>from_rgb8(40, 235, 139)</code></td>
+<td style="text-align: left;">Hover <code>primary_btn</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>brand_press()</code></td>
+<td style="text-align: left;"><code>#0BC469</code></td>
+<td style="text-align: left;"><code>from_rgb8(11, 196, 105)</code></td>
+<td style="text-align: left;">Press <code>primary_btn</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>brand_ink()</code></td>
+<td style="text-align: left;"><code>#09110D</code></td>
+<td style="text-align: left;"><code>from_rgb8(9, 17, 13)</code></td>
+<td style="text-align: left;">Текст и галочка поверх <code>brand()</code> (контраст ~11.8:1)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>brand_focus()</code></td>
+<td style="text-align: left;"><code>rgba(16,224,122,0.55)</code></td>
+<td style="text-align: left;"><code>from_rgba(0.063, 0.878, 0.478, 0.55)</code></td>
+<td style="text-align: left;">Рамка фокуса <code>dark_input</code> и <code>dark_editor</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>selection_bg()</code> <em>(приватная)</em></td>
+<td style="text-align: left;"><code>rgba(16,224,122,0.20)</code></td>
+<td style="text-align: left;"><code>from_rgba(0.063, 0.878, 0.478, 0.20)</code></td>
+<td style="text-align: left;">Выделение текста в полях ввода и редакторах</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>warn()</code></td>
+<td style="text-align: left;"><code>#E5A93C</code></td>
+<td style="text-align: left;"><code>from_rgb8(229, 169, 60)</code></td>
+<td style="text-align: left;">Статус «Подключение…» и <code>2 px</code> маркер <code>doh_notice</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>err()</code></td>
+<td style="text-align: left;"><code>#E55353</code></td>
+<td style="text-align: left;"><code>from_rgb8(229, 83, 83)</code></td>
+<td style="text-align: left;">Ошибки, hover кнопки закрытия, <code>danger_btn</code>, <code>error_box</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="42">4.2. Контракты функций стилей</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Функция</th>
+<th style="text-align: left;">Сигнатура</th>
+<th style="text-align: left;">Фон / Текст</th>
+<th style="text-align: left;">Рамка / Радиус / Тень</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>titlebar</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;"><code>titlebar_bg()</code></td>
+<td style="text-align: left;"><code>border_subtle()</code>, <code>width: 1.0</code>, <code>radius: 0.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>window_shell</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;"><code>bg()</code></td>
+<td style="text-align: left;"><code>border_strong()</code>, <code>width: 1.0</code>, <code>radius: 0.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>sidebar</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;"><code>sidebar_bg()</code></td>
+<td style="text-align: left;"><code>border_subtle()</code>, <code>width: 1.0</code>, <code>radius: 0.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>panel</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;"><code>surface()</code></td>
+<td style="text-align: left;"><code>border_subtle()</code>, <code>width: 1.0</code>, <code>radius: 12.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>modal_panel</code> <em>(new)</em></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;"><code>surface()</code></td>
+<td style="text-align: left;"><code>border_strong()</code>, <code>width: 1.0</code>, <code>radius: 14.0</code>, чёрная тень <code>rgba(0,0,0,0.50)</code> <code>(0,8)</code> blur <code>24</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>row_item</code> <em>(new)</em></td>
+<td style="text-align: left;"><code>(selected: bool) -&gt; impl Fn(&amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;">Selected: <code>surface_elev()</code>; Idle: <code>Color::TRANSPARENT</code></td>
+<td style="text-align: left;">Selected: <code>border_subtle()</code> <code>1.0</code>; Idle: <code>Transparent</code> <code>0.0</code>; <code>radius: 8.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>segmented_wrap</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;"><code>input_bg()</code></td>
+<td style="text-align: left;"><code>border_subtle()</code>, <code>width: 1.0</code>, <code>radius: 10.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>nav_indicator</code> <em>(new)</em></td>
+<td style="text-align: left;"><code>(active: bool) -&gt; impl Fn(&amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;">Active: <code>brand()</code>; Idle: <code>Color::TRANSPARENT</code></td>
+<td style="text-align: left;"><code>width: 0.0</code>, <code>radius: 1.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>warn_bar</code> <em>(new)</em></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;"><code>warn()</code></td>
+<td style="text-align: left;"><code>width: 0.0</code>, <code>radius: 1.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>log_box</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;"><code>log_bg()</code></td>
+<td style="text-align: left;"><code>border_subtle()</code>, <code>width: 1.0</code>, <code>radius: 8.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>error_box</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;"><code>rgba(229,83,83,0.09)</code> / <code>#F5A6A6</code></td>
+<td style="text-align: left;"><code>rgba(229,83,83,0.32)</code>, <code>width: 1.0</code>, <code>radius: 8.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>toast_box</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;"><code>surface_elev()</code> / <code>t1()</code></td>
+<td style="text-align: left;"><code>border_strong()</code>, <code>width: 1.0</code>, <code>radius: 10.0</code>, чёрная тень <code>rgba(0,0,0,0.45)</code> <code>(0,4)</code> blur <code>14</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>divider</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; container::Style</code></td>
+<td style="text-align: left;"><code>border_subtle()</code></td>
+<td style="text-align: left;"><code>Border::default()</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>muted</code> / <code>subtle</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme) -&gt; text::Style</code></td>
+<td style="text-align: left;"><code>t2()</code> / <code>t3()</code></td>
+<td style="text-align: left;">—</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>nav_btn</code></td>
+<td style="text-align: left;"><code>(active: bool) -&gt; impl Fn(&amp;Theme, button::Status) -&gt; button::Style</code></td>
+<td style="text-align: left;">Active: <code>surface_elev()</code> / <code>t1()</code>; Hover: <code>rgba(255,255,255,0.04)</code> / <code>t1()</code>; Idle: <code>None</code> / <code>t2()</code></td>
+<td style="text-align: left;">Active: <code>border_subtle()</code> <code>1.0</code>; Idle: <code>0.0</code>; <code>radius: 8.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>primary_btn</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme, status: button::Status) -&gt; button::Style</code></td>
+<td style="text-align: left;">Active: <code>brand()</code> / <code>brand_ink()</code>; Hover: <code>brand_hover()</code> / <code>brand_ink()</code>; Press: <code>brand_press()</code> / <code>brand_ink()</code>; Disabled: <code>surface_elev()</code> / <code>t3()</code></td>
+<td style="text-align: left;">Enabled: <code>width: 0.0</code>; Disabled: <code>border_subtle()</code> <code>width: 1.0</code>; <code>radius: 8.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>secondary_btn</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme, status: button::Status) -&gt; button::Style</code></td>
+<td style="text-align: left;">Idle: <code>surface_elev()</code>; Hover: <code>surface_hover()</code>; Press: <code>surface()</code>; Text: <code>t1()</code></td>
+<td style="text-align: left;"><code>border_strong()</code>, <code>width: 1.0</code>, <code>radius: 8.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>quiet_btn</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme, status: button::Status) -&gt; button::Style</code></td>
+<td style="text-align: left;">Idle: <code>Transparent</code> / <code>t2()</code>; Hover: <code>surface_elev()</code> / <code>t1()</code>; Press: <code>surface()</code> / <code>t1()</code></td>
+<td style="text-align: left;"><code>border_subtle()</code>, <code>width: 1.0</code>, <code>radius: 8.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>danger_btn</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme, status: button::Status) -&gt; button::Style</code></td>
+<td style="text-align: left;">Idle: <code>surface_elev()</code> / <code>#F2A2A2</code>; Hover/Press: <code>rgba(229,83,83,0.16)</code> / <code>#F7BDBD</code></td>
+<td style="text-align: left;">Idle: <code>border_strong()</code>; Hover/Press: <code>rgba(229,83,83,0.45)</code>; <code>width: 1.0</code>, <code>radius: 8.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>seg_btn</code></td>
+<td style="text-align: left;"><code>(active: bool) -&gt; impl Fn(&amp;Theme, button::Status) -&gt; button::Style</code></td>
+<td style="text-align: left;">Active: <code>surface_elev()</code> / <code>t1()</code>; Hover: <code>rgba(255,255,255,0.04)</code> / <code>t1()</code>; Idle: <code>None</code> / <code>t2()</code></td>
+<td style="text-align: left;">Active: <code>border_strong()</code> <code>1.0</code>; Idle: <code>0.0</code>; <code>radius: 6.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>chrome_btn</code></td>
+<td style="text-align: left;"><code>(close: bool) -&gt; impl Fn(&amp;Theme, button::Status) -&gt; button::Style</code></td>
+<td style="text-align: left;">Close hover/press: <code>err()</code> / <code>Color::WHITE</code>; Other hover/press: <code>rgba(255,255,255,0.07)</code> / <code>t1()</code>; Idle: <code>None</code> / <code>t2()</code></td>
+<td style="text-align: left;"><code>Border::default()</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>brand_checkbox</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme, status: checkbox::Status) -&gt; checkbox::Style</code></td>
+<td style="text-align: left;">Checked: <code>brand()</code>, <code>icon_color: brand_ink()</code>; Unchecked: <code>input_bg()</code>, <code>icon_color: brand_ink()</code>; <code>text_color: Some(t1())</code></td>
+<td style="text-align: left;">Checked: <code>brand()</code>; Unchecked: <code>border_strong()</code>; <code>width: 1.0</code>, <code>radius: 4.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>dark_input</code></td>
+<td style="text-align: left;"><code>(theme: &amp;Theme, status: text_input::Status) -&gt; text_input::Style</code></td>
+<td style="text-align: left;"><code>input_bg()</code>, <code>value: t1()</code>, <code>placeholder: t3()</code>, <code>selection: selection_bg()</code></td>
+<td style="text-align: left;">Focused: <code>brand_focus()</code>; Else: <code>border_subtle()</code>; <code>width: 1.0</code>, <code>radius: 8.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>dark_editor</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme, status: text_editor::Status) -&gt; text_editor::Style</code></td>
+<td style="text-align: left;"><code>input_bg()</code>, <code>value: t1()</code>, <code>placeholder: t3()</code>, <code>selection: selection_bg()</code></td>
+<td style="text-align: left;">Focused: <code>brand_focus()</code>; Else: <code>border_subtle()</code>; <code>width: 1.0</code>, <code>radius: 8.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>dark_pick_list</code></td>
+<td style="text-align: left;"><code>(_: &amp;Theme, status: pick_list::Status) -&gt; pick_list::Style</code></td>
+<td style="text-align: left;"><code>surface_elev()</code>, <code>text_color: t1()</code>, <code>placeholder_color: t3()</code>, <code>handle_color: t2()</code></td>
+<td style="text-align: left;">Hovered/Opened: <code>border_strong()</code>; Idle: <code>border_subtle()</code>; <code>width: 1.0</code>, <code>radius: 8.0</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="5-iconsrs">5. Спецификация <code>icons.rs</code></h2>
+<ol>
+<li><strong><code>brand_svg.rs</code> не трогать</strong> (<code>LOGO_ZGUARD_SVG</code>, <code>TRAY_ON_SVG</code>, <code>TRAY_OFF_SVG</code>, <code>TRAY_WAIT_SVG</code>).</li>
+<li><strong>11 UI-иконок (<code>viewBox="0 0 24 24"</code>):</strong> <code>POWER_SVG</code>, <code>ROUTE_SVG</code>, <code>TERMINAL_SVG</code>, <code>SETTINGS_SVG</code>, <code>SERVER_SVG</code>, <code>LINK_SVG</code>, <code>SIDEBAR_SVG</code>, <code>REFRESH_SVG</code>, <code>COPY_SVG</code>, <code>TRASH_SVG</code>, <code>CHECK_SVG</code> → строго <code>stroke-width="1.75"</code>.</li>
+<li><strong>4 иконки окна (<code>viewBox="0 0 16 16"</code>):</strong> <code>WIN_MIN_SVG</code>, <code>WIN_MAX_SVG</code>, <code>WIN_RESTORE_SVG</code>, <code>WIN_CLOSE_SVG</code> → строго <code>stroke-width="1.5"</code>.</li>
+<li><strong><code>fallback_tray_icon()</code>:</strong> <code>[22, 196, 109, 255]</code> → <code>[16, 224, 122, 255]</code> (<code>#10E07A</code>).</li>
+<li>Сигнатуры <code>Icon</code>, <code>render</code>, <code>window_icon</code>, <code>tray_icon_for</code> остаются без изменений.</li>
+</ol>
+<hr />
+<h2 id="6-apprs">6. Спецификация <code>app.rs</code></h2>
+<h3 id="61-4-px">6.1. Сетка отступов (<code>4 px</code>), радиусы и шкала шрифтов</h3>
+<ul>
+<li><strong>Сетка (<code>p.px(...)</code>):</strong> <code>4, 8, 12, 16, 20, 24</code> (плюс <code>2 px</code> для акцентных вертикальных полос <code>nav_indicator</code> / <code>warn_bar</code> и <code>1 px</code> для <code>divider</code>). Все вне-сеточные значения (<code>1.5, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 18, 22</code>) удалить.</li>
+<li><strong>Опорные габариты:</strong> titlebar <code>40 px</code>, sidebar <code>232 px</code>, <code>main_area</code> padding <code>24 px</code>, карточки <code>padding 20 px</code> (<code>editor_panel</code>: <code>16 px</code>), модалки <code>width 544 px</code> / <code>560 px</code> и <code>padding 20 px</code>, toast offset <code>right/bottom 20 px</code>.</li>
+<li><strong>Вложенные радиусы:</strong> окно <code>0</code>, модалки <code>14</code>, карточки <code>12</code>, <code>segmented_wrap</code> <code>10</code> (padding <code>4</code>) → <code>seg_btn</code> <code>6</code>, кнопки/инпуты/редакторы/<code>row_item</code>/<code>log_box</code>/<code>error_box</code> <code>8</code>, <code>toast_box</code> <code>10</code>, <code>brand_checkbox</code> <code>4</code>, LED <code>size * 0.5</code>.</li>
+<li><strong>Шкала шрифтов (<code>p.font(...)</code> — ровно 5 ступеней):</strong></li>
+<li><code>12.0</code> — метаданные, имена файлов, версии, счётчики, подписи, <code>"Управление"</code>, мета-строки каналов, журнал (<code>Font::MONOSPACE</code> для данных, <code>ui_font</code> для описаний).</li>
+<li><code>13.0</code> — основной UI: пункты сайдбара, кнопки, поля ввода, редакторы, чекбоксы, <code>kv_row</code>, сегменты, строки процессов, toast.</li>
+<li><code>14.0</code> — заголовки карточек, секций и каналов.</li>
+<li><code>16.0</code> — значения метрик Hero (<code>Font::MONOSPACE</code>) и заголовки модалок (<code>ui_font</code>).</li>
+<li><code>22.0</code> — заголовки экранов (4 вкладки) и главное состояние подключения в Hero.</li>
+</ul>
+<h3 id="62-iced-014">6.2. Спецификация экранов и ловушки <code>iced 0.14</code></h3>
+<ol>
+<li><strong><code>App::theme()</code> (<code>app.rs:282-294</code>):</strong> <code>primary: theme::brand()</code>, <code>success: theme::brand()</code>.</li>
+<li><strong><code>view_titlebar</code> (<code>app.rs:1083-1165</code>):</strong></li>
+<li><code>height(p.px(40.0))</code>, <code>style(theme::titlebar)</code> (без <code>connected</code>).</li>
+<li>Бренд: <code>Icon::Brand (20 px)</code> + <code>"Z-Guard" (13 px)</code> + <code>vX.Y.Z</code> (<code>12 px</code>, <code>Font::MONOSPACE</code>, <code>theme::subtle</code>, без пилюли), <code>spacing(8)</code>.</li>
+<li>Кнопки окна: <code>.width(p.px(44.0)).height(p.px(40.0))</code>, внутри <code>container(icons::render(..., p.px(12.0), theme::t2())).width(Fill).height(Fill).align_x(Center).align_y(Center)</code> — проверенный синтаксис <code>iced 0.14</code>, точный хитбокс в стиле Windows.</li>
+<li><strong><code>view_sidebar</code> / <code>nav_item</code> / <code>sidebar_action</code> (<code>app.rs:1167-1276</code>):</strong></li>
+<li>Ширина <code>232 px</code>, padding <code>[16, 12]</code>.</li>
+<li>Заголовок <code>"Управление"</code> (<code>12 px</code>, <code>theme::subtle</code>, <code>Padding { left: 12, .. }</code>), ниже <code>8 px</code>, список с <code>spacing(4)</code>.</li>
+<li><code>nav_item</code>: <code>[2px × 16px nav_indicator(active), 16px icon (t1 active / t2 idle), 13px label]</code>, <code>spacing(8)</code>, <code>padding([8, 12])</code>, <code>style(theme::nav_btn(active))</code>.</li>
+<li>Футер: удалить <code>status_card</code> с рамкой. Заменить на плоскую строку (<code>padding([8, 12])</code>): <code>row![status_dot(&amp;self.status.state, p.px(8.0)), column![profile_label (13px t1), status_label (12px subtle)].spacing(2)].spacing(8).align_y(Center)</code>. Ниже <code>divider</code> + <code>sidebar_action</code> (<code>Space::new().width(p.px(2.0))</code> + <code>16 px</code> иконка <code>t2()</code> + <code>13 px</code> текст, чтобы колонка иконок строго совпадала с <code>nav_item</code>).</li>
+<li><strong><code>view_connection</code> (<code>app.rs:1278-1529</code>):</strong></li>
+<li><code>top_bar</code>: <code>"Подключение" (22 px)</code> + нейтральный <code>mode_toggle</code> (<code>segmented_wrap</code> pad <code>4</code>, <code>seg_btn</code> pad <code>[8, 12]</code>, <code>13 px</code>).</li>
+<li><code>hero</code> (<code>theme::panel</code>, <code>padding(20)</code> — убрать <code>panel_active</code>):<ul>
+<li>Слева: <code>status_dot(state, 10.0)</code> + <code>status_label (22 px)</code> (<code>spacing(12)</code>); строка <code>{name}  ·  {endpoint}  ·  {wg_addr}</code> (<code>12 px</code>, <code>Font::MONOSPACE</code>, <code>theme::muted</code>).</li>
+<li>Справа (<code>spacing(20)</code>): <code>kv("Задержка", ...)</code> + <code>kv("Маршруты", ...)</code> (<code>12 px subtle</code> + <code>16 px Font::MONOSPACE</code>) + <code>1 px × 32 px</code> divider + <code>action_btn</code> (<code>13 px</code>, <code>padding([12, 20])</code>, <code>primary_btn</code> / <code>danger_btn</code>).</li>
+</ul>
+</li>
+<li><code>lanes_card</code> (<code>theme::panel</code>, <code>padding([16, 20])</code> на канал): убрать все 5 <code>pill_text</code>.<ul>
+<li>Поток Б: <code>status_dot_value(stream_b, 8.0)</code> + <code>"Туннель WireGuard" (14 px)</code> → описание (<code>12 px muted</code>) → <code>format!("{transport_short}  ·  DNS 127.0.0.1  ·  {smart_label}")</code> (<code>12 px Font::MONOSPACE subtle</code>).</li>
+<li>Поток А: <code>status_dot_value(stream_a, 8.0)</code> + <code>"Прямой канал с DPI-обходом" (14 px)</code> → описание (<code>12 px muted</code>) → <code>format!("zapret2  ·  Автосписок: {}", self.status.auto_count)</code> (<code>12 px Font::MONOSPACE subtle</code>).</li>
+</ul>
+</li>
+<li><strong><code>view_routing</code> / <code>editor_panel</code> / <code>preset_btn</code> (<code>app.rs:1531-1790</code>, <code>2196-2237</code>):</strong></li>
+<li><code>doh_notice</code>: <code>theme::panel</code>, <code>padding(16)</code>. Внутри <code>row![container(Space::new().width(p.px(2.0)).height(p.px(36.0))).style(theme::warn_bar), column![title (13px t1), body (12px muted)].spacing(4)].spacing(12).align_y(Center)</code> — фиксированная высота полоски <code>36 px</code> предотвращает схлопывание <code>Fill</code> внутри <code>scrollable</code> в <code>iced 0.14</code>.</li>
+<li><code>smart_panel</code>: убрать <code>pill_text("DoT · DoH · IP")</code> → объединить в короткий подзаголовок <code>12 px muted</code>; справа <code>smart-dns-domains.txt</code> как <code>12 px Font::MONOSPACE subtle</code>; <code>editor</code> <code>height(160.0)</code>.</li>
+<li><code>editor_panel</code>: <code>title (14 px)</code> + <code>badge (12 px Font::MONOSPACE subtle)</code> + <code>extra</code>; <code>editor</code> <code>height(140.0)</code>.</li>
+<li><code>auto_extra</code>: <code>format!("{auto_count} записей")</code> (<code>12 px Font::MONOSPACE subtle</code>) + <code>"Очистить"</code> (<code>danger_btn</code>, <code>padding([4, 8])</code>, <code>12 px</code>).</li>
+<li><strong><code>view_config</code> / <code>view_dpi_editor</code> (<code>app.rs:1792-2039</code>):</strong></li>
+<li><code>kv_row</code>: ключ <code>13 px ui_font muted</code>, значение <code>13 px Font::MONOSPACE t1</code>.</li>
+<li><code>view_dpi_editor</code> <code>status_bar</code>: <code>Ok(strat)</code> → <code>theme::panel</code> (нейтральная рамка), <code>padding([8, 12])</code>, <code>Icon::Check (14 px, theme::brand())</code> + <code>strat.summary()</code> (<code>12 px muted</code>); <code>Err(err)</code> → <code>theme::error_box</code>.</li>
+<li><strong><code>view_settings</code> (<code>app.rs:2041-2194</code>):</strong> привести все отступы к <code>4 px</code> сетке (<code>20/16/12/8/4</code>), шрифты к <code>22 / 14 / 13 / 12</code>, чекбоксы на <code>theme::brand_checkbox</code>.</li>
+<li><strong><code>view_process_picker</code> &amp; <code>view_import</code> (<code>app.rs:2239-2384</code>):</strong></li>
+<li>Внешние контейнеры: <code>theme::modal_panel</code> (<code>width 560</code> / <code>544</code>, <code>padding 20</code>).</li>
+<li>Строки процессов: <code>theme::row_item(checked)</code>, <code>padding([8, 12])</code>, <code>brand_checkbox</code> + справа <code>format!("{count} PID")</code> (<code>12 px Font::MONOSPACE subtle</code>); счётчик <code>"Выбрано: N"</code> (<code>12 px Font::MONOSPACE muted</code>).</li>
+<li>Плейсхолдер поиска: <code>"Поиск процесса (chrome.exe, discord.exe)"</code>; подзаголовок импорта без точки в конце.</li>
+<li><strong><code>view_toast</code> (<code>app.rs:2386-2404</code>):</strong> принимать <code>message: &amp;str</code>, <code>theme::toast_box</code>, <code>padding([8, 16])</code>, <code>Icon::Check (14 px, theme::brand())</code>, текст <code>13 px</code>.</li>
+<li><strong>Удаление/обновление хелперов:</strong> удалить <code>pill_text</code>; в <code>status_dot</code> и <code>status_dot_value</code> заменить <code>theme::green()</code> → <code>theme::brand()</code>.</li>
+</ol>
+<hr />
+<h2 id="7-unslop-9-cavecrew">7. Порядок реализации (<code>unslop</code> 9 проходов + <code>cavecrew</code>)</h2>
+<ol>
+<li><strong>Spacing:</strong> <code>4 px</code> сетка, <code>titlebar 40</code>, <code>sidebar 232</code>, <code>main_pad 24</code>, карточки <code>20</code>/<code>16</code>.</li>
+<li><strong>Color:</strong> нейтральный графит + <code>#10E07A</code> / <code>#09110D</code> в <code>theme.rs</code>, удаление всех зелёных рамок и болотных заливок.</li>
+<li><strong>Icons:</strong> единые <code>stroke-width</code> (<code>1.75</code> / <code>1.5</code>) в <code>icons.rs</code>, нейтральный цвет UI-иконок в <code>app.rs</code>.</li>
+<li><strong>Copy:</strong> <code>"Управление"</code> (sentence case), уборка точек у коротких заголовков и <code>"Важно"</code>-пилюли.</li>
+<li><strong>Type:</strong> 5-ступенчатая шкала <code>12 / 13 / 14 / 16 / 22</code> + <code>Font::MONOSPACE</code> для всех цифр, версий, IP, портов, MTU, имён файлов.</li>
+<li><strong>Layout:</strong> плоский футер сайдбара вместо <code>status_card</code>, единая ось иконок, выравнивание метаданных каналов.</li>
+<li><strong>Details:</strong> вложенные радиусы (<code>14/12/10/8/6/4</code>), <code>modal_panel</code>, <code>row_item(checked)</code>, удаление <code>pill_text</code>.</li>
+<li><strong>Visuals:</strong> <code>brand_svg.rs</code> нетронут, ~5% площади под <code>#10E07A</code>.</li>
+<li><strong>Motion:</strong> сохранить существующие <code>ease_out_cubic</code> анимации (<code>sidebar_anim</code>, <code>toast_anim</code>, <code>tab_anim</code>), без петель и пружин.</li>
+</ol>
+<blockquote>
+<p><strong>Стратегия <code>cavecrew</code>:</strong> редизайн затрагивает 3 взаимосвязанных файла — правки выполнять в основном потоке; после правок прогнать ревью диффа (<code>caveman-review</code> / <code>m15-anti-pattern</code>) и гейты сборки.</p>
+</blockquote>
+<hr />
+<h2 id="8">8. Верификация (после реализации кода)</h2>
+<h3 id="81-grep-powershell">8.1. Статический grep-чек перед компиляцией (PowerShell)</h3>
+<p>После правок следующие проверки в <code>C:\z-guard\rust\crates\zguard-desktop\src</code> должны вернуть <strong>0 совпадений</strong>:
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c"># 1. Никаких удалённых токенов/стилей и капса</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nb">Select-String</span> <span class="n">-Path</span> <span class="n">C</span><span class="p">:\</span><span class="n">z-guard</span><span class="p">\</span><span class="n">rust</span><span class="p">\</span><span class="n">crates</span><span class="p">\</span><span class="n">zguard-desktop</span><span class="p">\</span><span class="n">src</span><span class="p">\*.</span><span class="n">rs</span> <span class="n">-Pattern</span> <span class="s1">'theme::(green|green_dark|green_soft|green_border|green_vein|green_checkbox|panel_active|pill)\b|pill_text|УПРАВЛЕНИЕ'</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="c"># 2. Никаких вне-шкальных размеров шрифта (допустимы только 12.0, 13.0, 14.0, 16.0, 22.0)</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="nb">Select-String</span> <span class="n">-Path</span> <span class="n">C</span><span class="p">:\</span><span class="n">z-guard</span><span class="p">\</span><span class="n">rust</span><span class="p">\</span><span class="n">crates</span><span class="p">\</span><span class="n">zguard-desktop</span><span class="p">\</span><span class="n">src</span><span class="p">\</span><span class="n">app</span><span class="p">.</span><span class="n">rs</span> <span class="n">-Pattern</span> <span class="s1">'p\.font\((?!12\.0\)|13\.0\)|14\.0\)|16\.0\)|22\.0\))[0-9.]+\)'</span>
+</code></pre></div></p>
+<h3 id="82-cz-guardrust">8.2. Автоматические гейты (<code>C:\z-guard\rust</code>)</h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nb">cd </span><span class="n">C</span><span class="p">:\</span><span class="n">z-guard</span><span class="p">\</span><span class="n">rust</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">cargo</span> <span class="n">fmt</span> <span class="p">-</span><span class="n">-check</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">cargo</span> <span class="n">clippy</span> <span class="n">-p</span> <span class="n">zguard-desktop</span> <span class="p">-</span><span class="n">-all-targets</span> <span class="p">--</span> <span class="n">-D</span> <span class="n">warnings</span>
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="n">cargo</span> <span class="p">+</span><span class="n">stable-x86_64-pc-windows-msvc</span> <span class="n">test</span> <span class="p">-</span><span class="n">-workspace</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="n">cargo</span> <span class="p">+</span><span class="n">stable-x86_64-pc-windows-msvc</span> <span class="n">build</span> <span class="p">-</span><span class="n">-release</span> <span class="n">-p</span> <span class="n">zguard-desktop</span>
+</code></pre></div>
+<ul>
+<li>Собранный бинарник: <code>C:\z-guard\rust\target\release\Z-Guard.exe</code>.</li>
+<li>Ручная проверка на масштабах <code>100%</code> и <code>115%</code>, на минимальной ширине <code>780 × 540</code>, по всем 4 вкладкам, DPI-редактору и 2 модалькам.</li>
+</ul>
+<hr />
+<h2 id="9-handoff-opencode-nemotron-120b">9. Handoff-карта для исполнения в OpenCode (Nemotron 120B)</h2>
+<h3 id="91-iced-014">9.1. Ограничения синтаксиса <code>iced 0.14</code> (не нарушать)</h3>
+<ul>
+<li>Стили виджетов — чистые функции/замыкания, возвращающие <code>container::Style</code>, <code>button::Style</code>, <code>text::Style</code>, <code>checkbox::Style</code>, <code>text_input::Style</code>, <code>text_editor::Style</code>, <code>pick_list::Style</code>. <strong>Не использовать</strong> <code>iced 0.12</code> (<code>Appearance</code>, <code>theme::Container::Custom</code>, <code>Space::with_width</code>).</li>
+<li>Проверенные конструкторы в этом проекте: <code>Space::new().width(...).height(...)</code>, <code>.align_x(Center)</code>, <code>.align_y(Center)</code>, <code>iced::widget::center(...)</code>, <code>Border { color, width, radius: 8.0.into() }</code>, <code>Shadow { color, offset: iced::Vector::new(0.0, 4.0), blur_radius: 14.0 }</code>, <code>iced::Font::MONOSPACE</code>.</li>
+<li><strong>Никогда</strong> не перезаписывать целиком <code>app.rs</code> (2686 строк) одним write — редактировать только точечными патчами по функциям. Строки <code>1..281</code> и <code>295..980</code> (вся логика <code>Message</code>, <code>update</code>, <code>backend</code>, <code>tray</code>, <code>save_*</code>) не менять.</li>
+</ul>
+<h3 id="92-call-sites-apprs-35">9.2. Полная карта call-sites в <code>app.rs</code> (35 точек замены)</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Строка <code>app.rs</code></th>
+<th style="text-align: left;">Было</th>
+<th style="text-align: left;">Стало</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>288–289</code></td>
+<td style="text-align: left;"><code>primary/success: theme::green()</code></td>
+<td style="text-align: left;"><code>theme::brand()</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1111</code></td>
+<td style="text-align: left;"><code>container(text("v...")).style(theme::pill(false))</code></td>
+<td style="text-align: left;"><code>text(concat!("v", env!("CARGO_PKG_VERSION"))).font(iced::Font::MONOSPACE).size(p.font(12.0)).style(theme::subtle)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1163</code></td>
+<td style="text-align: left;"><code>.style(theme::titlebar(connected))</code></td>
+<td style="text-align: left;"><code>.style(theme::titlebar)</code> (убрать переменную <code>connected</code> в <code>view_titlebar</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1205</code></td>
+<td style="text-align: left;"><code>status_card</code> с <code>theme::panel_active</code> / <code>theme::panel</code></td>
+<td style="text-align: left;">Плоская строка профиля без рамки (<code>8 px</code> LED + имя <code>13 px</code> + статус <code>12 px subtle</code>); убрать <code>connected</code> в <code>view_sidebar</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1237</code></td>
+<td style="text-align: left;"><code>width(3.0)</code> + <code>.style(theme::green_vein(active))</code></td>
+<td style="text-align: left;"><code>width(p.px(2.0)).height(p.px(16.0))</code> + <code>.style(theme::nav_indicator(active))</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1242</code></td>
+<td style="text-align: left;"><code>if active { theme::green() } else { fg }</code></td>
+<td style="text-align: left;"><code>fg</code> (<code>t1()</code> при active, <code>t2()</code> при idle), размер <code>p.px(16.0)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1402</code></td>
+<td style="text-align: left;"><code>hero</code> <code>.style(if connected { theme::panel_active } else { theme::panel })</code></td>
+<td style="text-align: left;"><code>.style(theme::panel)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1417, 1427, 1428</code></td>
+<td style="text-align: left;">3x <code>pill_text(...)</code> в <code>lane_b</code></td>
+<td style="text-align: left;"><code>text(format!("{transport_short}  ·  DNS 127.0.0.1  ·  {smart_label}")).font(iced::Font::MONOSPACE).size(p.font(12.0)).style(theme::subtle)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1462, 1463</code></td>
+<td style="text-align: left;">2x <code>pill_text(...)</code> в <code>lane_a</code></td>
+<td style="text-align: left;"><code>text(format!("zapret2  ·  Автосписок: {}", self.status.auto_count)).font(iced::Font::MONOSPACE).size(p.font(12.0)).style(theme::subtle)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1543, 2141, 2147, 2153, 2260</code></td>
+<td style="text-align: left;"><code>.style(theme::green_checkbox)</code> (5 шт.)</td>
+<td style="text-align: left;"><code>.style(theme::brand_checkbox)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1614</code></td>
+<td style="text-align: left;"><code>pill_text("smart-dns-domains.txt", false, p)</code></td>
+<td style="text-align: left;"><code>text("smart-dns-domains.txt").font(iced::Font::MONOSPACE).size(p.font(12.0)).style(theme::subtle)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1644</code></td>
+<td style="text-align: left;"><code>pill_text("DoT · DoH · IP", false, p)</code></td>
+<td style="text-align: left;">Удалить пилюлю, вынести <code>DoT, DoH или IP</code> в подзаголовок ниже</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1679</code></td>
+<td style="text-align: left;"><code>pill_text(format!("{auto_count} записей"), ...)</code></td>
+<td style="text-align: left;"><code>text(format!("{auto_count} записей")).font(iced::Font::MONOSPACE).size(p.font(12.0)).style(theme::subtle)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1728</code></td>
+<td style="text-align: left;"><code>pill_text("Важно", true, p)</code></td>
+<td style="text-align: left;">Удалить пилюлю; обернуть <code>doh_notice</code> в <code>row![warn_bar (2×36), column![title, body]]</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>1976, 1981, 1989</code></td>
+<td style="text-align: left;"><code>Icon::Check(green)</code>, зелёный текст, <code>panel_active</code></td>
+<td style="text-align: left;"><code>Icon::Check(p.px(14.0), theme::brand())</code>, текст <code>.style(theme::muted)</code>, контейнер <code>.style(theme::panel)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>2212</code></td>
+<td style="text-align: left;"><code>pill_text(badge, false, p)</code></td>
+<td style="text-align: left;"><code>text(badge).font(iced::Font::MONOSPACE).size(p.font(12.0)).style(theme::subtle)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>2263, 2271</code></td>
+<td style="text-align: left;"><code>pill_text("{count} PID")</code> + <code>panel_active</code>/<code>panel</code></td>
+<td style="text-align: left;"><code>text(format!("{count} PID")).font(iced::Font::MONOSPACE).size(p.font(12.0)).style(theme::subtle)</code> + <code>.style(theme::row_item(checked))</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>2298</code></td>
+<td style="text-align: left;"><code>color: Some(theme::green())</code> на <code>"Выбрано: N"</code></td>
+<td style="text-align: left;"><code>.font(iced::Font::MONOSPACE).size(p.font(12.0)).style(theme::muted)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>2335, 2382</code></td>
+<td style="text-align: left;"><code>.style(theme::panel_active)</code> на обеих модалках</td>
+<td style="text-align: left;"><code>.style(theme::modal_panel)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>2393</code></td>
+<td style="text-align: left;"><code>Icon::Check(14.0, theme::green())</code></td>
+<td style="text-align: left;"><code>Icon::Check(p.px(14.0), theme::brand())</code> + <code>view_toast(&amp;self, message: &amp;str)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>2407–2417</code></td>
+<td style="text-align: left;"><code>fn pill_text(...)</code></td>
+<td style="text-align: left;">Удалить функцию целиком</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>2566, 2583</code></td>
+<td style="text-align: left;"><code>theme::green()</code> в <code>status_dot</code> / <code>status_dot_value</code></td>
+<td style="text-align: left;"><code>theme::brand()</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="93-opencode-cargo-check">9.3. Порядок шагов в OpenCode (с <code>cargo check</code> между шагами)</h3>
+<ol>
+<li><strong>Шаг 1 (<code>theme.rs</code> + <code>icons.rs</code>):</strong> обновить токены и стили в <code>theme.rs</code>, выровнять <code>stroke-width</code> (<code>1.75</code> / <code>1.5</code>) и <code>fallback_tray_icon</code> в <code>icons.rs</code>.</li>
+<li><strong>Шаг 2 (<code>app.rs</code> — часть A: <code>theme</code>, <code>view</code>, <code>view_titlebar</code>, <code>view_sidebar</code>, <code>nav_item</code>, <code>sidebar_action</code>):</strong> линии <code>282–294</code>, <code>981–1276</code>.</li>
+<li><strong>Шаг 3 (<code>app.rs</code> — часть B: <code>view_connection</code>, <code>view_routing</code>, <code>preset_btn</code>):</strong> линии <code>1278–1790</code>.</li>
+<li><strong>Шаг 4 (<code>app.rs</code> — часть C: <code>view_config</code>, <code>view_dpi_editor</code>, <code>view_settings</code>):</strong> линии <code>1792–2194</code>.</li>
+<li><strong>Шаг 5 (<code>app.rs</code> — часть D: <code>editor_panel</code>, <code>view_process_picker</code>, <code>view_import</code>, <code>view_toast</code>, хелперы внизу):</strong> линии <code>2196–2593</code>.</li>
+<li><strong>Шаг 6 (проверка):</strong> выполнить grep-чеки из раздела 8.1 → <code>cargo fmt</code> → <code>cargo fmt --check</code> → <code>cargo clippy -p zguard-desktop --all-targets -- -D warnings</code> → <code>cargo +stable-x86_64-pc-windows-msvc test --workspace</code> → <code>cargo +stable-x86_64-pc-windows-msvc build --release -p zguard-desktop</code>.</li>
+</ol>
+<h3 id="94-opencode-nemotron-120b">9.4. Готовый стартовый промпт для OpenCode (Nemotron 120B)</h3>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>Выполни редизайн Z-Guard.exe строго по спецификации C:\z-guard\docs\desktop-redesign-architecture.md.
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>Правила:
+<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>1. Прочитай C:\z-guard\AGENTS.md и C:\z-guard\docs\desktop-redesign-architecture.md целиком перед первой правкой.
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>2. Изменяй ТОЛЬКО 3 файла:
+<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>   - C:\z-guard\rust\crates\zguard-desktop\src\theme.rs
+<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>   - C:\z-guard\rust\crates\zguard-desktop\src\icons.rs
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>   - C:\z-guard\rust\crates\zguard-desktop\src\app.rs
+<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>3. Не трогай backend.rs, brand_svg.rs, prefs.rs, main.rs и другие крейты. Ничего не пушь в git.
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>4. Не перезаписывай app.rs целиком — вноси правки по шагам раздела 9.3, строго соблюдая синтаксис iced 0.14 (раздел 9.1) и карту call-sites (раздел 9.2).
+<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>5. После правок прогони grep-проверки из раздела 8.1 и все 4 команды cargo из раздела 8.2 в C:\z-guard\rust. Добейся 0 предупреждений clippy и зелёных тестов.
+<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>6. В отчёте пройдись по 9 проходам unslop и укажи путь к собранному C:\z-guard\rust\target\release\Z-Guard.exe.
+</code></pre></div>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  К началу
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["content.code.copy", "navigation.sections", "navigation.top", "search.suggest", "search.highlight"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "\u0421\u043a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u043d\u043e \u0432 \u0431\u0443\u0444\u0435\u0440", "clipboard.copy": "\u041a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u0432 \u0431\u0443\u0444\u0435\u0440", "search.result.more.one": "\u0415\u0449\u0451 1 \u043d\u0430 \u044d\u0442\u043e\u0439 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0435", "search.result.more.other": "\u0415\u0449\u0451 # \u043d\u0430 \u044d\u0442\u043e\u0439 \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0435", "search.result.none": "\u0421\u043e\u0432\u043f\u0430\u0434\u0435\u043d\u0438\u0439 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u043e", "search.result.one": "\u041d\u0430\u0439\u0434\u0435\u043d\u043e 1 \u0441\u043e\u0432\u043f\u0430\u0434\u0435\u043d\u0438\u0435", "search.result.other": "\u041d\u0430\u0439\u0434\u0435\u043d\u043e \u0441\u043e\u0432\u043f\u0430\u0434\u0435\u043d\u0438\u0439: #", "search.result.placeholder": "\u041d\u0430\u0447\u043d\u0438\u0442\u0435 \u043f\u0435\u0447\u0430\u0442\u0430\u0442\u044c \u0434\u043b\u044f \u043f\u043e\u0438\u0441\u043a\u0430", "search.result.term.missing": "\u041e\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442", "select.version": "\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u0432\u0435\u0440\u0441\u0438\u044e"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
