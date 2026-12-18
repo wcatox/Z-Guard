@@ -1122,7 +1122,7 @@ mod imp {
         let blob = rule
             .custom_fake_blob
             .as_deref()
-            .unwrap_or_else(|| match rule.fake_blob {
+            .unwrap_or(match rule.fake_blob {
                 UdpFakeBlob::QuicInitial => QUIC_INITIAL,
                 UdpFakeBlob::DiscordDiscovery => DISCORD_DISCOVERY,
                 UdpFakeBlob::Stun => STUN,

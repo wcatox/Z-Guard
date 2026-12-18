@@ -460,6 +460,7 @@ mod client {
         Err(error.context(diagnostic))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn build_and_handshake(
         args: &Args,
         profile: &Profile,
@@ -541,7 +542,7 @@ mod client {
         } else {
             let (tun_tx, tun_rx) =
                 tun::open_tun(&args.ifname, &format!("{client_ip}/24"), profile.wg.mtu)?;
-            let udev = build_device(&profile, mode, endpoint, tun_tx, tun_rx).await?;
+            let udev = build_device(profile, mode, endpoint, tun_tx, tun_rx).await?;
             if let Err(error) =
                 install_routes_and_nat(args, &routes, routing, peer_ip, *server_ip, *subnet)
             {
@@ -560,6 +561,7 @@ mod client {
         Ok((device, routes, engine_label.to_string()))
     }
 
+    #[allow(dead_code)]
     async fn build_device_with_obfs(
         profile: &Profile,
         mode: TransportMode,
