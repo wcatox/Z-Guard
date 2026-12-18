@@ -4,7 +4,6 @@ use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use gotatun::packet::{Packet, PacketBufPool};
@@ -95,12 +94,13 @@ impl UdpTransportFactory for ProtectedObfsFactory {
                         socket: socket.clone(),
                         obfs: self.obfs.clone(),
                         obfs_data: self.obfs_data,
+                        tx_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
                     },
                     AndroidRecv::Udp {
                         socket,
                         obfs: self.obfs.clone(),
-                        obfs_data: self.obfs_data,
                         buf: vec![0u8; MAX_UDP_DATAGRAM],
+                        rx_buf: Vec::with_capacity(2048),
                     },
                 ))
             }
@@ -117,9 +117,9 @@ impl UdpTransportFactory for ProtectedObfsFactory {
                 let socket = Arc::new(socket);
                 let (tx, rx) = mpsc::channel(ICMP_CHANNEL_CAPACITY);
                 let stop_flag = Arc::new(AtomicBool::new(false));
-                let reader_handle = spawn_icmp_reader(socket.clone(), tx, stop_flag.clone());
+                spawn_icmp_reader(socket.clone(), tx, stop_flag.clone());
                 let local_port = if params.port == 0 {
-                    51_821
+                    random_ephemeral_port()
                 } else {
                     params.port
                 };
@@ -130,15 +130,14 @@ impl UdpTransportFactory for ProtectedObfsFactory {
                         peer: self.peer,
                         local_port,
                         obfs_data: self.obfs_data,
-                        tx_buf: Arc::new(Mutex::new(Vec::with_capacity(256))),
+                        wg_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
+                        tx_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
                     },
                     AndroidRecv::Icmp {
                         rx,
                         obfs: self.obfs.clone(),
                         peer: self.peer,
-                        obfs_data: self.obfs_data,
                         stop_flag,
-                        reader_handle: Some(reader_handle),
                         rx_buf: Vec::with_capacity(2048),
                     },
                 ))
@@ -147,12 +146,20 @@ impl UdpTransportFactory for ProtectedObfsFactory {
     }
 }
 
+fn random_ephemeral_port() -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    40_000 + (h.finish() % 20_000) as u16
+}
+
 #[derive(Clone)]
 pub enum AndroidSend {
     Udp {
         socket: Arc<UdpSocket>,
         obfs: Arc<WgObfs>,
         obfs_data: bool,
+        tx_buf: Arc<Mutex<Vec<u8>>>,
     },
     Icmp {
         socket: Arc<Socket>,
@@ -160,6 +167,7 @@ pub enum AndroidSend {
         peer: SocketAddr,
         local_port: u16,
         obfs_data: bool,
+        wg_buf: Arc<Mutex<Vec<u8>>>,
         tx_buf: Arc<Mutex<Vec<u8>>>,
     },
 }
@@ -168,16 +176,14 @@ pub enum AndroidRecv {
     Udp {
         socket: Arc<UdpSocket>,
         obfs: Arc<WgObfs>,
-        obfs_data: bool,
         buf: Vec<u8>,
+        rx_buf: Vec<u8>,
     },
     Icmp {
         rx: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
         obfs: Arc<WgObfs>,
         peer: SocketAddr,
-        obfs_data: bool,
         stop_flag: Arc<AtomicBool>,
-        reader_handle: Option<JoinHandle<()>>,
         rx_buf: Vec<u8>,
     },
 }
@@ -191,16 +197,29 @@ impl UdpSend for AndroidSend {
                 socket,
                 obfs,
                 obfs_data,
+                tx_buf,
             } => {
-                let mut wire = Vec::new();
-                if *obfs_data {
-                    let len = obfs.encode_into(packet.as_ref(), true, &mut wire);
-                    socket.send_to(&wire[..len], destination).await?;
-                } else {
-                    let encoded = obfs
-                        .encode(packet.as_ref())
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                    socket.send_to(encoded.as_ref(), destination).await?;
+                let mut owned_fallback = None;
+                let fast = {
+                    let mut guard = tx_buf.lock().unwrap_or_else(|e| e.into_inner());
+                    let len = obfs.encode_into(packet.as_ref(), *obfs_data, &mut guard);
+                    match socket.try_send_to(&guard[..len], destination) {
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            owned_fallback = Some(guard[..len].to_vec());
+                            None
+                        }
+                        other => Some(other),
+                    }
+                };
+                match fast {
+                    Some(res) => {
+                        res?;
+                    }
+                    None => {
+                        if let Some(wire) = owned_fallback {
+                            socket.send_to(&wire, destination).await?;
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -210,22 +229,17 @@ impl UdpSend for AndroidSend {
                 peer,
                 local_port,
                 obfs_data,
+                wg_buf,
                 tx_buf,
             } => {
-                let mut wire = Vec::with_capacity(packet.as_ref().len() + 64);
-                let payload_slice: &[u8] = if *obfs_data {
-                    let len = obfs.encode_into(packet.as_ref(), true, &mut wire);
-                    &wire[..len]
-                } else {
-                    let len = obfs.encode_into(packet.as_ref(), false, &mut wire);
-                    &wire[..len]
-                };
+                let mut wg_guard = wg_buf.lock().unwrap_or_else(|e| e.into_inner());
+                let len = obfs.encode_into(packet.as_ref(), *obfs_data, &mut wg_guard);
                 let mut icmp_guard = tx_buf.lock().unwrap_or_else(|e| e.into_inner());
                 encode_client_icmp_into(
                     &mut icmp_guard,
                     *local_port,
                     peer.port(),
-                    payload_slice,
+                    &wg_guard[..len],
                     true,
                 );
                 let addr = SockAddr::from(*peer);
@@ -244,31 +258,19 @@ impl UdpRecv for AndroidRecv {
             Self::Udp {
                 socket,
                 obfs,
-                obfs_data,
                 buf,
-            } => {
+                rx_buf,
+            } => loop {
                 let (len, source) = socket.recv_from(buf).await?;
                 let bytes = &buf[..len];
-                let payload = if *obfs_data {
-                    let mut out = Vec::new();
-                    if let Some(len) = obfs.open_into(bytes, &mut out) {
-                        Packet::copy_from(&out[..len])
-                    } else {
-                        Packet::copy_from(bytes)
-                    }
-                } else {
-                    match obfs.open(bytes) {
-                        Some(decrypted) => Packet::copy_from(decrypted.as_slice()),
-                        None => Packet::copy_from(bytes),
-                    }
-                };
-                Ok((payload, source))
-            }
+                if let Some(out_len) = obfs.open_into(bytes, rx_buf) {
+                    return Ok((Packet::copy_from(&rx_buf[..out_len]), source));
+                }
+            },
             Self::Icmp {
                 rx,
                 obfs,
                 peer,
-                obfs_data,
                 rx_buf,
                 ..
             } => loop {
@@ -286,24 +288,14 @@ impl UdpRecv for AndroidRecv {
                 if icmp_type != ICMP_ECHO_REPLY || code != 0 {
                     continue;
                 }
-                let Some((src_port, dst_port, udp_payload)) = decap_client_slice(id, seq, payload)
+                let Some((_src_port, _dst_port, udp_payload)) =
+                    decap_client_slice(id, seq, payload)
                 else {
                     continue;
                 };
-                let _ = (src_port, dst_port);
-                let payload = if *obfs_data {
-                    if let Some(len) = obfs.open_into(udp_payload, rx_buf) {
-                        Packet::copy_from(&rx_buf[..len])
-                    } else {
-                        Packet::copy_from(udp_payload)
-                    }
-                } else {
-                    match obfs.open(udp_payload) {
-                        Some(decrypted) => Packet::copy_from(decrypted.as_slice()),
-                        None => Packet::copy_from(udp_payload),
-                    }
-                };
-                return Ok((payload, *peer));
+                if let Some(out_len) = obfs.open_into(udp_payload, rx_buf) {
+                    return Ok((Packet::copy_from(&rx_buf[..out_len]), *peer));
+                }
             },
         }
     }
@@ -313,8 +305,8 @@ fn spawn_icmp_reader(
     socket: Arc<Socket>,
     tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
     stop_flag: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    std::thread::Builder::new()
+) {
+    let _ = std::thread::Builder::new()
         .name("zguard-android-icmp-rx".into())
         .spawn(move || {
             let mut buf = [MaybeUninit::<u8>::uninit(); ICMP_SCRATCH_SIZE];
@@ -357,22 +349,13 @@ fn spawn_icmp_reader(
                     }
                 }
             }
-        })
-        .expect("spawn icmp reader")
+        });
 }
 
 impl Drop for AndroidRecv {
     fn drop(&mut self) {
-        if let Self::Icmp {
-            stop_flag,
-            reader_handle,
-            ..
-        } = self
-        {
+        if let Self::Icmp { stop_flag, .. } = self {
             stop_flag.store(true, Ordering::Relaxed);
-            if let Some(handle) = reader_handle.take() {
-                let _ = handle.join();
-            }
         }
     }
 }

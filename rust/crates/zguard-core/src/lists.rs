@@ -376,10 +376,24 @@ impl ListStore {
         self.sync_generation.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn reload(&self) -> Arc<DomainLists> {
+    fn reload_snapshot(&self) -> Arc<DomainLists> {
         let lists = Arc::new(DomainLists::load_dir(&self.dir));
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = lists.clone();
         lists
+    }
+
+    pub fn reload(&self) -> Arc<DomainLists> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = read_auto_entries(self.dir.join(AUTO_FILE));
+        let members: HashSet<String> = entries.iter().cloned().collect();
+        {
+            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            buf.order = entries.into();
+            buf.members = members;
+            buf.pending.clear();
+            buf.evicted.clear();
+        }
+        self.reload_snapshot()
     }
 
     pub fn append_auto(&self, host: &str) -> io::Result<bool> {
@@ -428,6 +442,27 @@ impl ListStore {
         Ok(true)
     }
 
+    fn write_auto_durable(&self, entries: &[String]) -> io::Result<()> {
+        let path = self.dir.join(AUTO_FILE);
+        let mut content = entries.join("\n");
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        let tmp = path.with_extension("tmp");
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(content.as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp, &path)?;
+        if let Ok(dir) = std::fs::File::open(self.dir.as_os_str()) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
     /// Сбрасывает накопленные записи автосписка на диск (с учётом лимита `AUTO_MAX_ENTRIES`).
     pub fn flush_auto(&self) -> io::Result<()> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -446,90 +481,74 @@ impl ListStore {
             return Ok(());
         }
 
-        let path = self.dir.join(AUTO_FILE);
-        let mut content = entries.join("\n");
-        if !content.is_empty() {
-            content.push('\n');
-        }
-        let tmp = path.with_extension("tmp");
-        {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(content.as_bytes())?;
-            file.flush()?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp, &path)?;
-        // Sync parent directory to ensure rename is durable on some filesystems
-        if let Ok(dir) = std::fs::File::open(self.dir.as_os_str()) {
-            let _ = dir.sync_all();
-        }
-        self.reload();
+        self.write_auto_durable(&entries)?;
+        self.reload_snapshot();
         Ok(())
     }
 
     /// Объединяет входящий автосписок с локальным, не удаляя локальные записи.
     pub fn merge_auto(&self, incoming: &[String]) -> io::Result<bool> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let path = self.dir.join(AUTO_FILE);
-        let mut content = fs::read_to_string(&path).unwrap_or_default();
-        let mut existing: HashSet<String> = content
-            .lines()
-            .map(normalize_domain)
-            .filter(|l| !l.is_empty())
-            .collect();
-        let mut added = false;
-        for item in incoming {
-            let normalized = normalize_domain(item);
-            if normalized.is_empty() || !existing.insert(normalized.clone()) {
-                continue;
+        let (entries, added) = {
+            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            let mut added = false;
+            for item in incoming {
+                let normalized = normalize_domain(item);
+                if normalized.is_empty() || !buf.members.insert(normalized.clone()) {
+                    continue;
+                }
+                buf.order.push_back(normalized);
+                while buf.order.len() > AUTO_MAX_ENTRIES {
+                    if let Some(old) = buf.order.pop_front() {
+                        buf.members.remove(&old);
+                    }
+                }
+                added = true;
             }
-            if !content.is_empty() && !content.ends_with('\n') {
-                content.push('\n');
+            if !added {
+                (Vec::new(), false)
+            } else {
+                buf.pending.clear();
+                buf.evicted.clear();
+                buf.last_write = Some(Instant::now());
+                (buf.order.iter().cloned().collect::<Vec<_>>(), true)
             }
-            content.push_str(&normalized);
-            content.push('\n');
-            added = true;
-        }
+        };
         if !added {
             return Ok(false);
         }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, content.as_bytes())?;
-        fs::rename(&tmp, &path)?;
-        self.reload();
+        self.write_auto_durable(&entries)?;
+        self.reload_snapshot();
         self.auto_generation.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 
     pub fn append_auto_ip(&self, ip: Ipv4Addr) -> io::Result<bool> {
-        if ip.is_unspecified()
-            || ip.is_loopback()
-            || ip.is_private()
-            || ip.is_link_local()
-            || ip.is_multicast()
-        {
+        if crate::net::is_unsafe_ip(Ipv4Addr::UNSPECIFIED, ip) {
             return Ok(false);
         }
 
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.snapshot().auto_ips.contains(&ip) {
-            return Ok(false);
-        }
+        let ip_str = ip.to_string();
+        let entries = {
+            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            if !buf.members.insert(ip_str.clone()) {
+                return Ok(false);
+            }
+            buf.order.push_back(ip_str);
+            while buf.order.len() > AUTO_MAX_ENTRIES {
+                if let Some(old) = buf.order.pop_front() {
+                    buf.members.remove(&old);
+                }
+            }
+            buf.pending.clear();
+            buf.evicted.clear();
+            buf.last_write = Some(Instant::now());
+            buf.order.iter().cloned().collect::<Vec<_>>()
+        };
 
-        let path = self.dir.join(AUTO_FILE);
-        let mut content = fs::read_to_string(&path).unwrap_or_default();
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str(&ip.to_string());
-        content.push('\n');
-
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, content.as_bytes())?;
-        fs::rename(&tmp, &path)?;
-
-        self.reload();
+        self.write_auto_durable(&entries)?;
+        self.reload_snapshot();
         self.auto_generation.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }

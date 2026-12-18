@@ -40,6 +40,12 @@ pub fn is_unsafe_ip(vps: Ipv4Addr, ip: Ipv4Addr) -> bool {
     if a == 169 && b == 254 {
         return true;
     }
+    if a == 100 && (64..=127).contains(&b) {
+        return true;
+    }
+    if a == 198 && (b == 18 || b == 19) {
+        return true;
+    }
     false
 }
 
@@ -73,6 +79,10 @@ mod tests {
             Ipv4Addr::new(172, 16, 0, 1),
             Ipv4Addr::new(172, 31, 255, 254),
             Ipv4Addr::new(169, 254, 1, 1),
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 127, 255, 254),
+            Ipv4Addr::new(198, 18, 0, 1),
+            Ipv4Addr::new(198, 19, 1, 1),
             Ipv4Addr::new(224, 0, 0, 1),
             Ipv4Addr::new(255, 255, 255, 255),
         ] {

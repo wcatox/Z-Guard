@@ -21,7 +21,7 @@ pub fn fix_ipv4_checksums(packet: &mut [u8]) {
 
     match packet[9] {
         IPPROTO_TCP => {
-            if packet.len() <= ihl + 20 {
+            if packet.len() < ihl + 20 {
                 return;
             }
             let tcp_header_len = usize::from(packet[ihl + 12] >> 4) * 4;
@@ -41,10 +41,6 @@ pub fn fix_ipv4_checksums(packet: &mut [u8]) {
             if packet.len() < ihl + 8 {
                 return;
             }
-            // A zero UDP checksum means "not computed" in IPv4.
-            if packet[ihl + 6] == 0 && packet[ihl + 7] == 0 {
-                return;
-            }
             packet[ihl + 6..ihl + 8].copy_from_slice(&[0, 0]);
             let sum = transport_checksum(
                 IPPROTO_UDP,
@@ -52,6 +48,7 @@ pub fn fix_ipv4_checksums(packet: &mut [u8]) {
                 &packet[16..20],
                 &packet[ihl..],
             );
+            let sum = if sum == 0 { 0xffff } else { sum };
             packet[ihl + 6..ihl + 8].copy_from_slice(&sum.to_be_bytes());
         }
         _ => {}

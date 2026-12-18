@@ -213,10 +213,10 @@ fn setup_nat_nft(ifname: &str) -> Result<()> {
     let script = format!(
         "add table inet {NAT_TABLE}\n\
          add chain inet {NAT_TABLE} forward {{ type filter hook forward priority -5 ; policy accept ; }}\n\
-         add rule inet {NAT_TABLE} forward iifname \"{ifname}\" accept\n\
-         add rule inet {NAT_TABLE} forward oifname \"{ifname}\" accept\n\
          add rule inet {NAT_TABLE} forward oifname \"{ifname}\" tcp flags syn tcp option maxseg size set rt mtu\n\
          add rule inet {NAT_TABLE} forward iifname \"{ifname}\" tcp flags syn tcp option maxseg size set rt mtu\n\
+         add rule inet {NAT_TABLE} forward iifname \"{ifname}\" accept\n\
+         add rule inet {NAT_TABLE} forward oifname \"{ifname}\" accept\n\
          add chain inet {NAT_TABLE} postrouting {{ type nat hook postrouting priority 100 ; }}\n\
          add rule inet {NAT_TABLE} postrouting oifname \"{ifname}\" masquerade\n"
     );
@@ -309,22 +309,6 @@ fn iptables_nat_rules(verb: &str, ifname: &str) -> Vec<Vec<String>> {
         vec![
             verb.into(),
             "FORWARD".into(),
-            "-i".into(),
-            ifname.into(),
-            "-j".into(),
-            "ACCEPT".into(),
-        ],
-        vec![
-            verb.into(),
-            "FORWARD".into(),
-            "-o".into(),
-            ifname.into(),
-            "-j".into(),
-            "ACCEPT".into(),
-        ],
-        vec![
-            verb.into(),
-            "FORWARD".into(),
             "-o".into(),
             ifname.into(),
             "-p".into(),
@@ -349,6 +333,22 @@ fn iptables_nat_rules(verb: &str, ifname: &str) -> Vec<Vec<String>> {
             "-j".into(),
             "TCPMSS".into(),
             "--clamp-mss-to-pmtu".into(),
+        ],
+        vec![
+            verb.into(),
+            "FORWARD".into(),
+            "-i".into(),
+            ifname.into(),
+            "-j".into(),
+            "ACCEPT".into(),
+        ],
+        vec![
+            verb.into(),
+            "FORWARD".into(),
+            "-o".into(),
+            ifname.into(),
+            "-j".into(),
+            "ACCEPT".into(),
         ],
     ]
 }

@@ -114,45 +114,61 @@ impl DnsResponseCache {
         );
     }
 
+    fn clear(&self) {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     fn extract_ttl(response: &[u8]) -> u32 {
         if response.len() < 12 {
             return DNS_CACHE_MIN_TTL_SECS as u32;
         }
         let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
-        let mut offset = 12;
-        for _ in 0..qdcount {
-            while offset < response.len() && response[offset] != 0 {
-                offset += 1 + response[offset] as usize;
-            }
-            offset += 1;
-            offset += 4; // qtype + qclass
-        }
-        if offset + 10 > response.len() {
-            return DNS_CACHE_MIN_TTL_SECS as u32;
-        }
-        let ancount = u16::from_be_bytes([response[6], response[7]]);
+        let ancount = u16::from_be_bytes([response[6], response[7]]) as usize;
         if ancount == 0 {
             return DNS_CACHE_MIN_TTL_SECS as u32;
         }
+        let mut offset = 12usize;
+        for _ in 0..qdcount {
+            let Some(next) = wire::skip_name(response, offset) else {
+                return DNS_CACHE_MIN_TTL_SECS as u32;
+            };
+            let Some(after_q) = next.checked_add(4) else {
+                return DNS_CACHE_MIN_TTL_SECS as u32;
+            };
+            if after_q > response.len() {
+                return DNS_CACHE_MIN_TTL_SECS as u32;
+            }
+            offset = after_q;
+        }
         let mut min_ttl = u32::MAX;
         for _ in 0..ancount {
-            if offset + 10 > response.len() {
+            let Some(next) = wire::skip_name(response, offset) else {
+                break;
+            };
+            let Some(rdata_start) = next.checked_add(10) else {
+                break;
+            };
+            if rdata_start > response.len() {
                 break;
             }
-            offset += 2; // name pointer
-            let rtype = u16::from_be_bytes([response[offset], response[offset + 1]]);
-            offset += 8; // type + class + ttl (4 bytes)
+            let rtype = u16::from_be_bytes([response[next], response[next + 1]]);
             let ttl = u32::from_be_bytes([
-                response[offset - 4],
-                response[offset - 3],
-                response[offset - 2],
-                response[offset - 1],
+                response[next + 4],
+                response[next + 5],
+                response[next + 6],
+                response[next + 7],
             ]);
-            if rtype == 1 || rtype == 28 {
+            let rdlen = u16::from_be_bytes([response[next + 8], response[next + 9]]) as usize;
+            let Some(end) = rdata_start.checked_add(rdlen) else {
+                break;
+            };
+            if end > response.len() {
+                break;
+            }
+            if rtype == wire::TYPE_A || rtype == wire::TYPE_AAAA {
                 min_ttl = min_ttl.min(ttl);
             }
-            let rdlen = u16::from_be_bytes([response[offset], response[offset + 1]]) as usize;
-            offset += 2 + rdlen;
+            offset = end;
         }
         if min_ttl == u32::MAX {
             DNS_CACHE_MIN_TTL_SECS as u32
@@ -279,6 +295,7 @@ impl DnsProxy {
 
     pub fn set_config(&self, config: DnsConfig) {
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
+        self.dns_cache.clear();
     }
 
     pub fn smart(&self) -> &SmartResolver {
@@ -465,10 +482,13 @@ impl DnsProxy {
             }
         }
 
-        // 5. Direct DNS with hedged fallback to bootstrap resolvers.
-        let direct_upstreams: Vec<SocketAddr> = std::iter::once(config.direct_dns)
-            .chain(config.bootstrap_dns.iter().cloned())
-            .collect();
+        // 5. Direct DNS with hedged fallback to bootstrap resolvers (deduplicated).
+        let mut direct_upstreams = vec![config.direct_dns];
+        for &addr in &config.bootstrap_dns {
+            if !direct_upstreams.contains(&addr) {
+                direct_upstreams.push(addr);
+            }
+        }
         let response = self.query_hedged(&direct_upstreams, request, is_tcp).await;
         match response {
             Ok(mut response) => {
@@ -496,7 +516,7 @@ impl DnsProxy {
         }
     }
 
-    /// Query primary DNS with hedge to fallback after DNS_HEDGE_TIMEOUT_MS.
+    /// Query primary DNS with hedge to fallback after DNS_HEDGE_TIMEOUT_MS (or immediately on fast error).
     async fn query_with_hedge(
         &self,
         primary: SocketAddr,
@@ -505,24 +525,34 @@ impl DnsProxy {
         fallback: Option<SocketAddr>,
     ) -> Result<Vec<u8>> {
         let primary_fut = query_raw(primary, request, is_tcp);
+        let Some(fallback) = fallback else {
+            return primary_fut.await;
+        };
         let hedge_timeout = Duration::from_millis(DNS_HEDGE_TIMEOUT_MS);
+        tokio::pin!(primary_fut);
 
-        if let Some(fallback) = fallback {
-            let fallback_fut = async move {
-                tokio::time::sleep(hedge_timeout).await;
-                query_raw(fallback, request, is_tcp).await
-            };
-            tokio::select! {
-                biased;
-                result = primary_fut => result,
-                result = fallback_fut => result,
-            }
-        } else {
-            primary_fut.await
+        match timeout(hedge_timeout, &mut primary_fut).await {
+            Ok(Ok(resp)) if resp.len() >= 12 => return Ok(resp),
+            Ok(_) => return query_raw(fallback, request, is_tcp).await,
+            Err(_) => {}
+        }
+
+        let fallback_fut = query_raw(fallback, request, is_tcp);
+        tokio::pin!(fallback_fut);
+        tokio::select! {
+            biased;
+            res = &mut primary_fut => match res {
+                Ok(resp) if resp.len() >= 12 => Ok(resp),
+                _ => fallback_fut.await,
+            },
+            res = &mut fallback_fut => match res {
+                Ok(resp) if resp.len() >= 12 => Ok(resp),
+                _ => primary_fut.await,
+            },
         }
     }
 
-    /// Query multiple upstreams in parallel with hedging - returns first successful response.
+    /// Query multiple upstreams in parallel with hedging - returns first valid response.
     async fn query_hedged(
         &self,
         upstreams: &[SocketAddr],
@@ -550,13 +580,15 @@ impl DnsProxy {
 
         while let Some(joined) = set.join_next().await {
             if let Ok((i, Ok(response))) = joined {
-                if i > 0 {
-                    self.logs.log(format!(
-                        "[DNS] hedged fallback to upstream #{} succeeded",
-                        i + 1
-                    ));
+                if response.len() >= 12 {
+                    if i > 0 {
+                        self.logs.log(format!(
+                            "[DNS] hedged fallback to upstream #{} succeeded",
+                            i + 1
+                        ));
+                    }
+                    return Ok(response);
                 }
-                return Ok(response);
             }
         }
 
@@ -733,13 +765,19 @@ impl DnsProxy {
             anyhow::bail!("invalid TCP DNS request length {length}");
         }
         let mut request = vec![0u8; length];
-        stream.read_exact(&mut request).await?;
+        timeout(Duration::from_secs(5), stream.read_exact(&mut request))
+            .await
+            .map_err(|_| anyhow::anyhow!("TCP DNS body read timeout"))??;
 
         if let Some(response) = self.handle(&request, true).await {
             let length = u16::try_from(response.len()).unwrap_or(u16::MAX);
-            stream.write_all(&length.to_be_bytes()).await?;
-            stream.write_all(&response[..length as usize]).await?;
-            stream.flush().await?;
+            timeout(Duration::from_secs(5), async {
+                stream.write_all(&length.to_be_bytes()).await?;
+                stream.write_all(&response[..length as usize]).await?;
+                stream.flush().await
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("TCP DNS write timeout"))??;
         }
         Ok(())
     }
@@ -1103,12 +1141,10 @@ mod tests {
 
         let (tun_addr, tun_count) = spawn_dns([198, 51, 100, 2]).await;
         let (direct_addr, _direct_count) = spawn_dns([198, 51, 100, 4]).await;
+        let _blackhole = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let blackhole_addr = _blackhole.local_addr().unwrap();
 
-        let mut config = DnsConfig::new(
-            "192.0.2.1:53".parse().unwrap(),
-            direct_addr,
-            Ipv4Addr::new(203, 0, 113, 7),
-        );
+        let mut config = DnsConfig::new(blackhole_addr, direct_addr, Ipv4Addr::new(203, 0, 113, 7));
         config.routing_mode = RoutingMode::Full;
         config.tun_dns = Some(tun_addr);
 

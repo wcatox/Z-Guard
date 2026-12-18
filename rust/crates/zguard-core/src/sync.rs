@@ -99,10 +99,18 @@ impl CloudSync {
             if !body.iter().all(u8::is_ascii_whitespace) {
                 if let Ok(mut ai_cfg) = AiConfig::from_json(&body) {
                     ai_cfg.normalize();
-                    if ai_cfg.sync_with_panel && save_ai_config(&self.dir, &ai_cfg).is_ok() {
-                        changed = true;
-                        self.logs
-                            .log("[CLOUD SYNC] AI конфигурация обновлена с панели");
+                    if ai_cfg.sync_with_panel && !ai_cfg.api_key.ends_with("****") {
+                        let current = load_ai_config(&self.dir).ok().map(|mut c| {
+                            c.normalize();
+                            c
+                        });
+                        if current.as_ref() != Some(&ai_cfg)
+                            && save_ai_config(&self.dir, &ai_cfg).is_ok()
+                        {
+                            changed = true;
+                            self.logs
+                                .log("[CLOUD SYNC] AI конфигурация обновлена с панели");
+                        }
                     }
                 }
             }
@@ -142,7 +150,7 @@ impl CloudSync {
                 "POST",
                 &parsed.path,
                 &parsed.host_header,
-                None,
+                Some("application/json"),
                 Some("application/json"),
                 &body,
                 MAX_LIST_BODY,
@@ -230,7 +238,7 @@ impl CloudSync {
 
         // Apply AI config from bundle if present and sync_with_panel is true
         if let Some(ai_cfg) = &bundle.ai_config {
-            if ai_cfg.sync_with_panel {
+            if ai_cfg.sync_with_panel && !ai_cfg.api_key.ends_with("****") {
                 let mut normalized = ai_cfg.clone();
                 normalized.normalize();
                 let current = load_ai_config(&self.dir).ok().map(|mut c| {
@@ -393,7 +401,15 @@ fn write_if_changed(path: &Path, body: &[u8]) -> Result<bool> {
 
 fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
+    {
+        use std::io::Write;
+        let mut f =
+            std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        f.write_all(body)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        f.flush()?;
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
     Ok(())
@@ -410,7 +426,13 @@ pub fn load_ai_config(dir: impl AsRef<Path>) -> Result<AiConfig> {
 pub fn save_ai_config(dir: impl AsRef<Path>, cfg: &AiConfig) -> Result<()> {
     let path = dir.as_ref().join(AI_CONFIG_FILE);
     let bytes = cfg.to_json_pretty().context("serialize AiConfig")?;
-    write_atomic(&path, &bytes)
+    write_atomic(&path, &bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 async fn wait_or_stop(stop: &mut watch::Receiver<bool>, duration: Duration) -> bool {

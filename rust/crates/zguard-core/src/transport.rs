@@ -69,6 +69,13 @@ fn trace_enabled() -> bool {
     *TRACE.get_or_init(|| std::env::var_os("ZGUARD_TRACE").is_some())
 }
 
+fn random_ephemeral_port() -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    40_000 + (h.finish() % 20_000) as u16
+}
+
 /// Transport selected by the panel/profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportMode {
@@ -157,7 +164,7 @@ impl UdpTransportFactory for ObfsTransportFactory {
                 spawn_icmp_reader(socket.clone(), tx);
 
                 let local_port = if params.port == 0 {
-                    51_821
+                    random_ephemeral_port()
                 } else {
                     params.port
                 };
@@ -288,32 +295,34 @@ impl UdpRecv for UdpObfsRecv {
     type RecvManyBuf = ();
 
     async fn recv_from(&mut self, _pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
-        let result = self.socket.recv_from(&mut self.buf).await;
+        loop {
+            let result = self.socket.recv_from(&mut self.buf).await;
 
-        if trace_enabled() {
-            if let Err(ref e) = result {
-                eprintln!("[transport] udp recv error: {e}");
+            if trace_enabled() {
+                if let Err(ref e) = result {
+                    eprintln!("[transport] udp recv error: {e}");
+                }
             }
+
+            let (length, source) = result?;
+            let bytes = &self.buf[..length];
+
+            let Some(len) = self.obfs.open_into(bytes, &mut self.rx_buf) else {
+                continue;
+            };
+            let payload = &self.rx_buf[..len];
+
+            if trace_enabled() {
+                eprintln!(
+                    "[transport] udp recv wire={} payload={} obfs_data={} from {source}",
+                    length,
+                    payload.len(),
+                    self.obfs_data
+                );
+            }
+
+            return Ok((Packet::copy_from(payload), source));
         }
-
-        let (length, source) = result?;
-        let bytes = &self.buf[..length];
-
-        let payload = match self.obfs.open_into(bytes, &mut self.rx_buf) {
-            Some(len) => &self.rx_buf[..len],
-            None => bytes,
-        };
-
-        if trace_enabled() {
-            eprintln!(
-                "[transport] udp recv wire={} payload={} obfs_data={} from {source}",
-                length,
-                payload.len(),
-                self.obfs_data
-            );
-        }
-
-        Ok((Packet::copy_from(payload), source))
     }
 }
 
@@ -432,10 +441,10 @@ impl UdpRecv for IcmpObfsRecv {
             };
 
             let _ = self.obfs_data;
-            let final_payload = match self.obfs.open_into(udp_payload, &mut self.rx_buf) {
-                Some(len) => Packet::copy_from(&self.rx_buf[..len]),
-                None => Packet::copy_from(udp_payload),
+            let Some(len) = self.obfs.open_into(udp_payload, &mut self.rx_buf) else {
+                continue;
             };
+            let final_payload = Packet::copy_from(&self.rx_buf[..len]);
 
             return Ok((final_payload, self.peer));
         }

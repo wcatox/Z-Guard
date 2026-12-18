@@ -59,7 +59,15 @@ impl DnsForwarder {
     }
 
     pub async fn update_upstreams(&self, new_upstreams: Vec<SocketAddr>) {
+        if new_upstreams.is_empty() {
+            return;
+        }
         let mut guard = self.upstreams.write().await;
+        let unchanged = guard.len() == new_upstreams.len()
+            && guard.iter().all(|u| new_upstreams.contains(&u.addr));
+        if unchanged {
+            return;
+        }
         let now = Instant::now();
         let old = std::mem::take(&mut *guard);
         *guard = new_upstreams
@@ -128,8 +136,28 @@ impl DnsForwarder {
 
         match secondary {
             Some(sec_addr) => {
+                tokio::pin!(primary_fut);
+                match timeout(HEDGE_DELAY, &mut primary_fut).await {
+                    Ok(Ok(resp)) if resp.len() >= 12 => return Some(resp),
+                    Ok(_) => {
+                        let start = Instant::now();
+                        let res = if is_tcp {
+                            query_tcp(sec_addr, request).await
+                        } else {
+                            query_udp(sec_addr, request).await
+                        };
+                        if let Ok(ref resp) = res {
+                            if resp.len() >= 12 {
+                                self.update_ewma(sec_addr, start.elapsed()).await;
+                                return Some(resp.clone());
+                            }
+                        }
+                        return None;
+                    }
+                    Err(_) => {}
+                }
+
                 let sec_fut = async {
-                    sleep(HEDGE_DELAY).await;
                     let start = Instant::now();
                     let result = if is_tcp {
                         query_tcp(sec_addr, request).await
@@ -144,24 +172,17 @@ impl DnsForwarder {
                     }
                     result
                 };
-
-                tokio::pin!(primary_fut);
                 tokio::pin!(sec_fut);
                 tokio::select! {
                     biased;
-                    res = &mut primary_fut => {
-                        match res {
-                            Ok(resp) if resp.len() >= 12 => Some(resp),
-                            Ok(_) => sec_fut.as_mut().await.ok().filter(|r| r.len() >= 12),
-                            Err(_) => sec_fut.as_mut().await.ok().filter(|r| r.len() >= 12),
-                        }
-                    }
-                    res = &mut sec_fut => {
-                        match res {
-                            Ok(resp) if resp.len() >= 12 => Some(resp),
-                            _ => None,
-                        }
-                    }
+                    res = &mut primary_fut => match res {
+                        Ok(resp) if resp.len() >= 12 => Some(resp),
+                        _ => sec_fut.await.ok().filter(|r| r.len() >= 12),
+                    },
+                    res = &mut sec_fut => match res {
+                        Ok(resp) if resp.len() >= 12 => Some(resp),
+                        _ => primary_fut.await.ok().filter(|r| r.len() >= 12),
+                    },
                 }
             }
             None => primary_fut.await.ok().filter(|r| r.len() >= 12),
@@ -216,29 +237,59 @@ fn extract_ttl(response: &[u8]) -> Duration {
     if response.len() < 12 {
         return MIN_CACHE_TTL;
     }
-    let ancount = u16::from_be_bytes([response[6], response[7]]);
+    let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
+    let ancount = u16::from_be_bytes([response[6], response[7]]) as usize;
     if ancount == 0 {
         return MIN_CACHE_TTL;
     }
-    let mut offset = 12;
-    if offset >= response.len() {
-        return MIN_CACHE_TTL;
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = wire::skip_name(response, offset) else {
+            return MIN_CACHE_TTL;
+        };
+        let Some(after_q) = next.checked_add(4) else {
+            return MIN_CACHE_TTL;
+        };
+        if after_q > response.len() {
+            return MIN_CACHE_TTL;
+        }
+        offset = after_q;
     }
-    while offset < response.len() && response[offset] != 0 {
-        let len = response[offset] as usize;
-        offset += 1 + len;
+    let mut min_ttl = u32::MAX;
+    for _ in 0..ancount {
+        let Some(next) = wire::skip_name(response, offset) else {
+            break;
+        };
+        let Some(rdata_start) = next.checked_add(10) else {
+            break;
+        };
+        if rdata_start > response.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([response[next], response[next + 1]]);
+        let ttl = u32::from_be_bytes([
+            response[next + 4],
+            response[next + 5],
+            response[next + 6],
+            response[next + 7],
+        ]);
+        let rdlen = u16::from_be_bytes([response[next + 8], response[next + 9]]) as usize;
+        let Some(end) = rdata_start.checked_add(rdlen) else {
+            break;
+        };
+        if end > response.len() {
+            break;
+        }
+        if rtype == wire::TYPE_A || rtype == wire::TYPE_AAAA {
+            min_ttl = min_ttl.min(ttl);
+        }
+        offset = end;
     }
-    offset += 1;
-    if offset + 10 > response.len() {
-        return MIN_CACHE_TTL;
+    if min_ttl == u32::MAX {
+        MIN_CACHE_TTL
+    } else {
+        Duration::from_secs(u64::from(min_ttl)).max(MIN_CACHE_TTL)
     }
-    let ttl = u32::from_be_bytes([
-        response[offset + 4],
-        response[offset + 5],
-        response[offset + 6],
-        response[offset + 7],
-    ]);
-    Duration::from_secs(ttl as u64).max(MIN_CACHE_TTL)
 }
 
 fn should_cache(response: &[u8]) -> bool {

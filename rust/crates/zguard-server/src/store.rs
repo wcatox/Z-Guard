@@ -88,6 +88,10 @@ pub struct ServerCfg {
     pub keepalive: u16,
     #[serde(default = "default_dns_upstreams")]
     pub dns_upstreams: Vec<String>,
+    #[serde(default)]
+    pub allow_sub_push: bool,
+    #[serde(default)]
+    pub share_ai_key_in_sub: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,11 +150,32 @@ impl From<DomainLists> for CloudBundle {
     }
 }
 
+pub fn mask_api_key(key: &str) -> String {
+    if key.is_empty() {
+        return String::new();
+    }
+    if key.chars().count() > 8 {
+        let prefix: String = key.chars().take(4).collect();
+        format!("{prefix}****")
+    } else {
+        "****".to_string()
+    }
+}
+
+pub fn sub_ai_config(cfg: &PanelConfig) -> Option<AiConfig> {
+    if !cfg.ai_config.sync_with_panel {
+        return None;
+    }
+    let mut ai = cfg.ai_config.clone();
+    if !cfg.server.share_ai_key_in_sub {
+        ai.api_key.clear();
+    }
+    Some(ai)
+}
+
 pub fn build_cloud_bundle(cfg: &PanelConfig) -> CloudBundle {
     let mut bundle: CloudBundle = cfg.lists.clone().into();
-    if cfg.ai_config.sync_with_panel {
-        bundle.ai_config = Some(cfg.ai_config.clone());
-    }
+    bundle.ai_config = sub_ai_config(cfg);
     bundle
 }
 
@@ -310,6 +335,8 @@ impl Store {
                 mtu: 1360,
                 keepalive: 15,
                 dns_upstreams: default_dns_upstreams(),
+                allow_sub_push: false,
+                share_ai_key_in_sub: false,
             },
             clients,
             lists: DomainLists {
@@ -365,6 +392,14 @@ impl Store {
         let mut next = (**guard).clone();
         let res = f(&mut next)?;
         save_config_to_path(&self.path, &next)?;
+        *guard = Arc::new(next);
+        Ok(res)
+    }
+
+    pub fn write_in_memory<R>(&self, f: impl FnOnce(&mut PanelConfig) -> Result<R>) -> Result<R> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = (**guard).clone();
+        let res = f(&mut next)?;
         *guard = Arc::new(next);
         Ok(res)
     }
@@ -955,6 +990,7 @@ mod tests {
 
         store
             .write(|cfg| {
+                cfg.server.public_ip = "203.0.113.10".to_string();
                 cfg.server.alt_port = 443;
                 cfg.server.obfs_data = true;
                 Ok(())

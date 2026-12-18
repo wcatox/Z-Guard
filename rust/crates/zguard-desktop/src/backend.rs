@@ -31,8 +31,8 @@ use zguard_dpi::{
 use zguard_proto::{AiConfig, AppConfig, CloudBundle, Profile, Transport};
 use zguard_windows::tun::detect_lan;
 use zguard_windows::{
-    flush_dns, list_running_processes, restore_dns, set_dns, start_tunnel, start_tunnel_with_port,
-    WindowsTunnel,
+    flush_dns, list_running_processes, restore_dns_or_static, set_dns, start_tunnel,
+    start_tunnel_with_options, WindowsTunnel,
 };
 use zguard_windows::{process_for_tcp_flow, remote_ips_for_apps};
 
@@ -207,9 +207,11 @@ fn apply_tail_resolution(dir: &Path, tail: &TailResolution) -> Result<usize> {
 
 fn apply_routing_suggestion(dir: &Path, suggestion: &RoutingSuggestion) -> Result<usize> {
     let mut changed = 0usize;
-    changed += append_unique_lines(&dir.join(VPN_FILE), &suggestion.vpn_add)?;
+    let (safe_vpn, _) = zguard_core::filter_safe_tail_domains(&suggestion.vpn_add);
+    let (safe_smart, _) = zguard_core::filter_safe_tail_domains(&suggestion.smart_add);
+    changed += append_unique_lines(&dir.join(VPN_FILE), &safe_vpn)?;
     changed += append_unique_lines(&dir.join(DIRECT_FILE), &suggestion.direct_add)?;
-    changed += append_unique_lines(&dir.join(SMART_FILE), &suggestion.smart_add)?;
+    changed += append_unique_lines(&dir.join(SMART_FILE), &safe_smart)?;
     if !suggestion.apps_add.is_empty() || !suggestion.apps_remove.is_empty() {
         let cfg_path = dir.join("app-config.json");
         let mut cfg = AppConfig::load(&cfg_path).unwrap_or_default();
@@ -335,6 +337,54 @@ struct ProbeSummary {
     avg_latency_ms: u64,
 }
 
+fn build_tls_client_hello(sni: &str) -> Vec<u8> {
+    let sni_bytes = sni.as_bytes();
+    let mut exts = Vec::with_capacity(128 + sni_bytes.len());
+    // SNI extension (0x0000)
+    if !sni_bytes.is_empty() && sni_bytes.len() <= 253 {
+        let name_len = sni_bytes.len() as u16;
+        let list_len = name_len + 3;
+        let ext_len = list_len + 2;
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&ext_len.to_be_bytes());
+        exts.extend_from_slice(&list_len.to_be_bytes());
+        exts.push(0x00);
+        exts.extend_from_slice(&name_len.to_be_bytes());
+        exts.extend_from_slice(sni_bytes);
+    }
+    // supported_versions (TLS 1.3 + TLS 1.2)
+    exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03]);
+    // supported_groups (x25519)
+    exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d]);
+    // signature_algorithms
+    exts.extend_from_slice(&[0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x04]);
+    // key_share (dummy x25519 public key)
+    exts.extend_from_slice(&[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+    exts.extend_from_slice(&[0x42u8; 32]);
+
+    let mut body = Vec::with_capacity(64 + exts.len());
+    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy_version
+    body.extend_from_slice(&[0x5au8; 32]); // random
+    body.push(0x00); // session_id_len = 0
+                     // cipher_suites (3 standard suites)
+    body.extend_from_slice(&[0x00, 0x06, 0x13, 0x01, 0xc0, 0x2f, 0xc0, 0x2b]);
+    body.extend_from_slice(&[0x01, 0x00]); // compression_methods = [null]
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+
+    let hs_len = body.len();
+    let rec_len = hs_len + 4;
+    let mut pkt = Vec::with_capacity(5 + rec_len);
+    pkt.extend_from_slice(&[0x16, 0x03, 0x01]);
+    pkt.extend_from_slice(&(rec_len as u16).to_be_bytes());
+    pkt.push(0x01); // ClientHello
+    pkt.push(((hs_len >> 16) & 0xff) as u8);
+    pkt.push(((hs_len >> 8) & 0xff) as u8);
+    pkt.push((hs_len & 0xff) as u8);
+    pkt.extend_from_slice(&body);
+    pkt
+}
+
 async fn direct_tls_probe(host: &str) -> (bool, u64, u64) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -350,10 +400,9 @@ async fn direct_tls_probe(host: &str) -> (bool, u64, u64) {
         return (false, started.elapsed().as_millis() as u64, 0);
     };
     let latency = started.elapsed().as_millis() as u64;
+    let client_hello = build_tls_client_hello(host);
     let io = timeout(Duration::from_millis(1500), async {
-        stream
-            .write_all(zguard_dpi::assets::TLS_CLIENT_HELLO)
-            .await?;
+        stream.write_all(&client_hello).await?;
         stream.flush().await?;
         let mut total = 0u64;
         let mut buf = [0u8; 4096];
@@ -1306,7 +1355,7 @@ async fn run_loop(
                         let logs_c = logs.clone();
                         let resolved = effective_ai_config(&ai_prefs, &lists_dir);
                         let log_tail = sanitized_log_tail(&logs);
-                        let (transport, alt_port) = desired
+                        let (transport, alt_port, srv_ip) = desired
                             .as_ref()
                             .map(|(prof, _)| {
                                 (
@@ -1316,9 +1365,15 @@ async fn run_loop(
                                     }
                                     .to_string(),
                                     prof.alt_port,
+                                    prof.wg
+                                        .server_ip
+                                        .parse::<Ipv4Addr>()
+                                        .unwrap_or(Ipv4Addr::new(10, 66, 66, 1)),
                                 )
                             })
-                            .unwrap_or_else(|| ("udp_wgobfs".to_string(), 0));
+                            .unwrap_or_else(|| {
+                                ("udp_wgobfs".to_string(), 0, Ipv4Addr::new(10, 66, 66, 1))
+                            });
                         tokio::spawn(async move {
                             let Some(mut cfg) = resolved else {
                                 let _ = events_c.send(BackendEvent::AiDiagResult(Err(
@@ -1338,7 +1393,7 @@ async fn run_loop(
                                 .unwrap_or_default();
                             let conflicting_tuns = detect_conflicting_tuns(&adapters);
                             let dns_bind = probe_local_dns().await;
-                            let ping_10_66_66_1 = match ping(Some(Ipv4Addr::new(10, 66, 66, 1))).await {
+                            let ping_10_66_66_1 = match ping(Some(srv_ip)).await {
                                 Some(ms) => PingInfo {
                                     rtt_ms: Some(ms),
                                     success: true,
@@ -1807,14 +1862,6 @@ fn build_local_bundle(dir: &Path, config: &AppConfig) -> CloudBundle {
             .map(str::to_string)
             .collect()
     };
-    let prefs = UiPrefs::load(&dir.join("ui-prefs.json"));
-    let ai_config = if prefs.use_vps_ai_sync {
-        None
-    } else {
-        let mut cfg = prefs.ai_config;
-        cfg.normalize();
-        Some(cfg)
-    };
     CloudBundle {
         vpn: read_lines(VPN_FILE),
         direct: read_lines(DIRECT_FILE),
@@ -1823,7 +1870,7 @@ fn build_local_bundle(dir: &Path, config: &AppConfig) -> CloudBundle {
         subnets: config.subnets.clone(),
         apps: config.apps.clone(),
         dpi_config: std::fs::read_to_string(dir.join(DPI_CONFIG_FILE)).unwrap_or_default(),
-        ai_config,
+        ai_config: None,
     }
 }
 
@@ -1951,6 +1998,7 @@ struct Session {
     lan_name: String,
     lan_gateway: Ipv4Addr,
     lan_if_index: u32,
+    original_static_dns: Vec<String>,
     ping_server: Option<Ipv4Addr>,
     ping_ms: Option<u64>,
     last_ping_ok_ms: Option<u64>,
@@ -1983,13 +2031,11 @@ impl Session {
         let used_icmp_failover = is_udp_mode && matches!(transport_mode, TransportMode::IcmpCgnat);
 
         let lan_if_index = tunnel.lan_if_index;
+        let original_static_dns = tunnel.original_static_dns.clone();
         let lists = Arc::new(ListStore::new(&lists_dir)?);
         let (stop, stop_rx) = watch::channel(false);
 
-        let vps_ip = profile
-            .endpoint
-            .parse::<Ipv4Addr>()
-            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let vps_ip = tunnel.vps_ip;
 
         if routing == RoutingMode::Split {
             for entry in &config.subnets {
@@ -2019,6 +2065,12 @@ impl Session {
         dns_config.smart_dns_mode = SmartMode::from_config(&config.smart_dns_mode);
         dns_config.smart_dns =
             (!config.smart_dns.trim().is_empty()).then(|| config.smart_dns.trim().to_string());
+        dns_config.tun_dns = profile
+            .wg
+            .server_ip
+            .parse::<Ipv4Addr>()
+            .ok()
+            .map(|ip| SocketAddr::new(IpAddr::V4(ip), 53));
 
         let dns = Arc::new(DnsProxy::new(
             dns_config,
@@ -2170,6 +2222,7 @@ impl Session {
             lan_name,
             lan_gateway,
             lan_if_index,
+            original_static_dns,
             ping_server,
             ping_ms,
             last_ping_ok_ms: None,
@@ -2236,17 +2289,21 @@ impl Session {
                 TransportMode::UdpWgobfs => Duration::from_millis(4_500),
             };
 
-            let connect_fut = async {
-                let port_override = match attempt.mode {
-                    TransportMode::IcmpCgnat => None,
-                    TransportMode::UdpWgobfs => Some(attempt.port),
-                };
-                start_tunnel_with_port(profile, attempt.mode, routing, logs.clone(), port_override)
-                    .await
+            let port_override = match attempt.mode {
+                TransportMode::IcmpCgnat => None,
+                TransportMode::UdpWgobfs => Some(attempt.port),
             };
-
-            match timeout(timeout_dur, connect_fut).await {
-                Ok(Ok(tunnel)) => {
+            match start_tunnel_with_options(
+                profile,
+                attempt.mode,
+                routing,
+                logs.clone(),
+                port_override,
+                timeout_dur,
+            )
+            .await
+            {
+                Ok(tunnel) => {
                     let connected_port = match attempt.mode {
                         TransportMode::IcmpCgnat => 0,
                         TransportMode::UdpWgobfs => attempt.port,
@@ -2265,16 +2322,9 @@ impl Session {
                     logs.log(success_msg);
                     return Ok((tunnel, connected_port, attempt.mode));
                 }
-                Ok(Err(error)) => {
+                Err(error) => {
                     logs.log(format!("[ENGINE] {} failed: {error:#}", attempt.label));
                     last_error = Some(error);
-                }
-                Err(_) => {
-                    logs.log(format!(
-                        "[ENGINE] {} timed out after {:?}",
-                        attempt.label, timeout_dur
-                    ));
-                    last_error = Some(anyhow::anyhow!("handshake timeout after {:?}", timeout_dur));
                 }
             }
         }
@@ -2336,7 +2386,7 @@ impl Session {
             dpi.stop();
         }
         if !self.lan_name.is_empty() {
-            let _ = restore_dns(&self.lan_name);
+            let _ = restore_dns_or_static(&self.lan_name, &self.original_static_dns);
         }
         self.tunnel.stop().await;
     }

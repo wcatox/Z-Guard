@@ -284,6 +284,10 @@ mod imp {
             self.record_failure(&domain, remote_ip, "TCP RST");
         }
 
+        fn on_established(&mut self, key: &FlowKey) {
+            self.pending.remove(key);
+        }
+
         fn record_failure(&mut self, domain: &str, ip: Ipv4Addr, reason: &str) {
             let now = Instant::now();
             let window = Duration::from_secs(self.cfg.fail_time_secs.max(10));
@@ -548,8 +552,8 @@ mod imp {
 
     pub fn setup_dpi_iptables(queue_num: u16, ifname: &str, strategy: &DpiStrategy) -> Result<()> {
         teardown_dpi_iptables(queue_num, ifname, strategy);
-        let tcp_ports = build_tcp_ports(strategy);
-        let udp_ports = build_udp_ports(strategy);
+        let tcp_ports = build_tcp_ports(strategy).replace('-', ":");
+        let udp_ports = build_udp_ports(strategy).replace('-', ":");
         for (proto, dports) in [("tcp", tcp_ports.as_str()), ("udp", udp_ports.as_str())] {
             // Prefer a connbytes-limited rule (mirrors `ct bytes < 16384`);
             // fall back to an unrestricted one when xt_connbytes is absent.
@@ -620,8 +624,8 @@ mod imp {
     }
 
     fn teardown_dpi_iptables(queue_num: u16, ifname: &str, strategy: &DpiStrategy) {
-        let tcp_ports = build_tcp_ports(strategy);
-        let udp_ports = build_udp_ports(strategy);
+        let tcp_ports = build_tcp_ports(strategy).replace('-', ":");
+        let udp_ports = build_udp_ports(strategy).replace('-', ":");
         for (proto, dports) in [("tcp", tcp_ports.as_str()), ("udp", udp_ports.as_str())] {
             // The rule may have been installed with or without the optional
             // connbytes match, so try deleting both exact specs.
@@ -905,9 +909,6 @@ mod imp {
         let proto = pkt[9];
         let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
         let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-        if is_unsafe_ip(cfg.vps_ip, dst_ip) {
-            return NF_ACCEPT;
-        }
 
         if proto == 6 && pkt.len() >= ihl + 20 {
             let tcp = &pkt[ihl..];
@@ -924,10 +925,17 @@ mod imp {
             };
 
             if (flags & 0x04) != 0 {
-                // Incoming RST (queued from the INPUT hook) resets the reverse
-                // flow; outgoing RSTs simply find no pending entry. Accept
-                // immediately, RST packets are never mangled.
-                auto.on_incoming_rst(src_ip, src_port, dst_ip, dst_port);
+                // Incoming RST from PREROUTING: dst_ip is local/LAN, src_ip is remote server.
+                if !is_unsafe_ip(cfg.vps_ip, src_ip) {
+                    auto.on_incoming_rst(src_ip, src_port, dst_ip, dst_port);
+                }
+                return NF_ACCEPT;
+            }
+            if is_unsafe_ip(cfg.vps_ip, dst_ip) {
+                return NF_ACCEPT;
+            }
+            if (flags & 0x01) != 0 {
+                auto.on_established(&key);
                 return NF_ACCEPT;
             }
             if (flags & 0x02) != 0 && (flags & 0x10) == 0 {
@@ -939,6 +947,9 @@ mod imp {
             }
             let payload = &pkt[ihl + data_off..];
             let Some(hello) = ClientHello::parse(payload) else {
+                if matches!(payload.first(), Some(0x14 | 0x17)) {
+                    auto.on_established(&key);
+                }
                 return NF_ACCEPT;
             };
             auto.on_client_hello(key, &hello.sni, seq);
@@ -972,6 +983,9 @@ mod imp {
                 }
             }
         } else if proto == 17 && pkt.len() >= ihl + 8 {
+            if is_unsafe_ip(cfg.vps_ip, dst_ip) {
+                return NF_ACCEPT;
+            }
             let udp = &pkt[ihl..];
             let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
             let payload = &udp[8..];
@@ -1071,7 +1085,8 @@ mod imp {
         boundaries.dedup();
 
         if boundaries.len() <= 2 {
-            return true;
+            // Fake-only rule (no split): accept original ClientHello instead of dropping it!
+            return false;
         }
 
         let is_disorder = matches!(rule.split_order, Some(SplitOrder::Disorder));
@@ -1173,11 +1188,16 @@ mod imp {
                 !payload.is_empty() && (payload[0] & 0x80) != 0 && payload.len() >= 1200
             }
             UdpFakeKind::DiscordStun => {
-                payload.len() >= 20
-                    && payload.len() <= 256
+                let is_disc = payload.len() == 74
                     && payload[0] == 0x00
                     && payload[1] == 0x01
+                    && payload[2] == 0x00
+                    && payload[3] == 0x46;
+                let is_stun = payload.len() >= 20
+                    && payload.len() <= 256
                     && payload[4..8] == [0x21, 0x12, 0xa4, 0x42]
+                    && (payload[0] & 0xc0) == 0;
+                is_disc || is_stun
             }
         }
     }

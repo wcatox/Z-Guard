@@ -1725,11 +1725,7 @@ impl App {
             subnets: clean_lines(&self.subnets.text()),
             apps: clean_lines(&self.apps.text()),
             dpi_config: self.dpi_editor.text(),
-            ai_config: if self.prefs.use_vps_ai_sync {
-                None
-            } else {
-                Some(self.prefs.ai_config.clone())
-            },
+            ai_config: None,
         };
         self.backend.send(Command::PushCloud {
             lists_url: url.to_string(),
@@ -2614,7 +2610,7 @@ impl App {
             None,
         );
 
-        let auto_count = clean_lines(&self.auto.text()).len();
+        let auto_count = self.auto_count_cache;
         let auto_extra: Element<'_, Message> = row![
             text(format!("{auto_count} записей"))
                 .font(iced::Font::MONOSPACE)
@@ -3845,7 +3841,7 @@ impl App {
                 menu_item("Проверить обновления", Message::CheckUpdates),
                 version_row,
                 container(Space::new().width(Fill).height(1.0)).style(theme::divider),
-                menu_item("Выход", Message::QuitNow),
+                menu_item("Выход", Message::TrayQuit),
             ]
             .spacing(p.px(2.0)),
         )

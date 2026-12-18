@@ -114,10 +114,12 @@ start "" "%BIN%winws.exe" ^
 --dpi-desync-split-pos=1,midsld,sniext ^
 --dpi-desync-repeats=6 ^
 --dpi-desync-fake-tls=0x16030100a00100009c0303 ^
+--new ^
 --filter-udp=443 ^
 --filter-l7=quic ^
 --dpi-desync=fake ^
 --dpi-desync-fake-quic=0x0000000000000000 ^
+--new ^
 --filter-udp=19294-19344,50000-65535 ^
 --filter-l7=discord,stun ^
 --dpi-desync=fake ^
@@ -614,6 +616,7 @@ fn parse_rule_group(
     let mut udp_out_limit: Option<u8> = None;
     let mut udp_kind = UdpFakeKind::QuicInitial;
     let mut udp_blob: Option<UdpFakeBlob> = None;
+    let mut udp_custom_blob: Option<Vec<u8>> = None;
     let mut udp_badsum = false;
     let mut has_hostlist = false;
     let mut wf_tcp_ports: Option<Vec<(u16, u16)>> = None;
@@ -837,7 +840,8 @@ fn parse_rule_group(
             }
             "--dpi-desync-fake-quic" => {
                 if let Some(v) = val {
-                    if let Some(_blob) = parse_fake_blob(v, warnings) {
+                    if let Some(blob) = parse_fake_blob(v, warnings) {
+                        udp_custom_blob = Some(blob);
                         udp_blob = Some(UdpFakeBlob::QuicInitial);
                         udp_kind = UdpFakeKind::QuicInitial;
                     }
@@ -898,6 +902,17 @@ fn parse_rule_group(
         }
     }
 
+    let udp_include_domains = if udp_ranges.is_empty() {
+        Vec::new()
+    } else {
+        tcp.include_domains.clone()
+    };
+    let udp_exclude_domains = if udp_ranges.is_empty() {
+        Vec::new()
+    } else {
+        tcp.exclude_domains.clone()
+    };
+
     if is_tcp {
         if !has_hostlist && !tcp.match_auto && !tcp.exclude_direct && !tcp.exclude_vpn {
             tcp.match_direct = true;
@@ -931,9 +946,9 @@ fn parse_rule_group(
             payload_kind: udp_kind,
             fake_blob,
             badsum: udp_badsum,
-            include_domains: Vec::new(),
-            exclude_domains: Vec::new(),
-            custom_fake_blob: None,
+            include_domains: udp_include_domains,
+            exclude_domains: udp_exclude_domains,
+            custom_fake_blob: udp_custom_blob,
         });
     }
 

@@ -2,9 +2,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::io::Read;
 use std::process::Command;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 
 pub const DEFAULT_REPO: &str = "wcatox/Z-Guard";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -126,22 +125,39 @@ fn secure_temp_path(prefix: &str) -> NamedTempFile {
     }
 }
 
-/// Verify a downloaded release binary against `SHA256SUMS.txt` (+ optional
-/// ed25519 `.sig`) from the same release. Returns the message to print.
-fn verify_downloaded_release(repo: &str, arch: &str, bin_path: &str) -> Result<()> {
+fn version_is_newer(candidate: &str, current: &str) -> bool {
+    fn parts(v: &str) -> Vec<u64> {
+        v.split(['.', '-', '+'])
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect()
+    }
+    let c = parts(candidate);
+    let cur = parts(current);
+    for i in 0..c.len().max(cur.len()) {
+        let l = c.get(i).copied().unwrap_or(0);
+        let r = cur.get(i).copied().unwrap_or(0);
+        if l != r {
+            return l > r;
+        }
+    }
+    false
+}
+
+/// Verify a downloaded release binary against `SHA256SUMS.txt` (+ Ed25519 `.sig`)
+/// and return the verified `SHA256SUMS.txt` bytes for secondary asset checks.
+fn verify_downloaded_release(repo: &str, arch: &str, bin_path: &str) -> Result<Option<Vec<u8>>> {
     let base = format!("https://github.com/{repo}/releases/latest/download");
     let want_name = format!("zguard-server-linux-{arch}");
     let pubkey = trusted_pubkey();
 
-    let mut sums_file = secure_temp_path("zguard-sums-");
+    let sums_file = secure_temp_path("zguard-sums-");
     let sig_file = secure_temp_path("zguard-sig-");
     let sums_path = sums_file.path().to_string_lossy().to_string();
     let sig_path = sig_file.path().to_string_lossy().to_string();
 
     let have_sums = download_to(&format!("{base}/SHA256SUMS.txt"), &sums_path);
     let result = if have_sums {
-        let mut sums = Vec::new();
-        sums_file.read_to_end(&mut sums)?;
+        let sums = std::fs::read(&sums_path).context("read SHA256SUMS.txt")?;
         if let Some(key) = pubkey {
             let have_sig = download_to(&format!("{base}/SHA256SUMS.txt.sig"), &sig_path);
             if !have_sig {
@@ -157,10 +173,10 @@ fn verify_downloaded_release(repo: &str, arch: &str, bin_path: &str) -> Result<(
         }
         verify_binary_sha256(&sums, &want_name, bin_path)?;
         println!("[UPDATE] SHA-256 бинарника сверен с SHA256SUMS.txt");
-        Ok(())
+        Ok(Some(sums))
     } else if pubkey.is_none() && allow_unsigned_update() {
         println!("[UPDATE] ВНИМАНИЕ: SHA256SUMS.txt в релизе не найден — целостность не проверена (разрешено ZGUARD_ALLOW_UNSIGNED_UPDATE=1 без доверенного ключа)");
-        Ok(())
+        Ok(None)
     } else {
         Err(anyhow!(
             "SHA256SUMS.txt отсутствует в релизе — установка без проверки целостности запрещена \
@@ -170,8 +186,6 @@ fn verify_downloaded_release(repo: &str, arch: &str, bin_path: &str) -> Result<(
 
     drop(sums_file);
     drop(sig_file);
-    let _ = std::fs::remove_file(sums_path);
-    let _ = std::fs::remove_file(sig_path);
     result
 }
 
@@ -236,8 +250,8 @@ pub fn check_github(repo: &str) -> Result<UpdateCheck> {
         }
     }
 
-    let clean_tag = latest_tag.trim_start_matches('v');
-    let update_available = !clean_tag.is_empty() && clean_tag != CURRENT_VERSION;
+    let clean_tag = latest_tag.trim_start_matches(['v', 'V']);
+    let update_available = !clean_tag.is_empty() && version_is_newer(clean_tag, CURRENT_VERSION);
 
     Ok(UpdateCheck {
         current_version: CURRENT_VERSION.to_string(),
@@ -267,20 +281,15 @@ pub fn apply_update(repo: &str, force_source: bool) -> Result<String> {
             .status()
             .context("download binary")?;
         if st.success() {
-            let base = format!("https://github.com/{repo}/releases/latest/download");
-            let mut sums_file = secure_temp_path("zguard-sums-");
-            let sums_path = sums_file.path().to_string_lossy().to_string();
-            let have_sums = download_to(&format!("{base}/SHA256SUMS.txt"), &sums_path);
-            let mut sums_data = Vec::new();
-            if have_sums {
-                sums_file.read_to_end(&mut sums_data).ok();
-            }
-            if let Err(e) = verify_downloaded_release(repo, arch, tmp_bin) {
-                let _ = std::fs::remove_file(tmp_bin);
-                bail!("Проверка релиза не пройдена: {e}");
-            }
+            let verified_sums = match verify_downloaded_release(repo, arch, tmp_bin) {
+                Ok(sums) => sums,
+                Err(e) => {
+                    let _ = std::fs::remove_file(tmp_bin);
+                    bail!("Проверка релиза не пройдена: {e}");
+                }
+            };
             install_new_binary(tmp_bin, bin_path)?;
-            refresh_menu_from_github(repo, if have_sums { Some(&sums_data) } else { None });
+            refresh_menu_from_github(repo, verified_sums.as_deref());
             restart_service();
             return Ok(format!(
                 "Обновлено до релиза {}",
@@ -298,15 +307,15 @@ pub fn apply_update(repo: &str, force_source: bool) -> Result<String> {
     ensure_swap_for_rust();
     ensure_rust_toolchain()?;
 
-    let src_dir = "/tmp/zguard-update-src";
-    let _ = std::fs::remove_dir_all(src_dir);
+    let tmp_dir = TempDir::new().context("create secure temp build dir")?;
+    let src_dir = tmp_dir.path().to_string_lossy().to_string();
     let st = Command::new("git")
         .args([
             "clone",
             "--depth",
             "1",
             &format!("https://github.com/{repo}.git"),
-            src_dir,
+            &src_dir,
         ])
         .status()
         .context("git clone")?;
@@ -316,20 +325,23 @@ pub fn apply_update(repo: &str, force_source: bool) -> Result<String> {
 
     let cargo_bin = find_cargo_bin().ok_or_else(|| anyhow!("cargo не найден"))?;
     let st = Command::new(&cargo_bin)
-        .current_dir(format!("{src_dir}/rust"))
+        .current_dir(tmp_dir.path().join("rust"))
         .env("CARGO_BUILD_JOBS", "1")
         .args(["build", "--release", "-p", "zguard-server"])
         .status()
         .context("cargo build")?;
     if !st.success() {
-        let _ = std::fs::remove_dir_all(src_dir);
         bail!("Ошибка сборки zguard-server");
     }
 
-    let built = format!("{src_dir}/rust/target/release/zguard-server");
+    let built = tmp_dir
+        .path()
+        .join("rust/target/release/zguard-server")
+        .to_string_lossy()
+        .to_string();
     install_new_binary(&built, bin_path)?;
-    let menu_src = format!("{src_dir}/scripts/zguard-menu.sh");
-    if std::path::Path::new(&menu_src).exists() {
+    let menu_src = tmp_dir.path().join("scripts/zguard-menu.sh");
+    if menu_src.exists() {
         let _ = std::fs::copy(&menu_src, "/usr/local/bin/zguard");
         #[cfg(unix)]
         {
@@ -340,7 +352,7 @@ pub fn apply_update(repo: &str, force_source: bool) -> Result<String> {
             );
         }
     }
-    let _ = std::fs::remove_dir_all(src_dir);
+    drop(tmp_dir);
     restart_service();
     Ok("Собрано и обновлено из ветки main".into())
 }
@@ -367,22 +379,21 @@ fn install_new_binary(from: &str, dest: &str) -> Result<()> {
 }
 
 fn refresh_menu_from_github(repo: &str, sums: Option<&[u8]>) {
-    let url = format!("https://raw.githubusercontent.com/{repo}/main/scripts/zguard-menu.sh");
-    let mut tmp_file = secure_temp_path("zguard-menu-");
+    let url = format!("https://github.com/{repo}/releases/latest/download/zguard-menu.sh");
+    let tmp_file = secure_temp_path("zguard-menu-");
     let tmp_path = tmp_file.path().to_string_lossy().to_string();
     let status = Command::new("curl")
         .args(["-fsSL", "--max-time", "20", "-o", &tmp_path, &url])
         .status();
     let ok = status.is_ok_and(|s| s.success());
     if !ok {
-        eprintln!("[UPDATE] Не удалось скачать zguard-menu.sh из {url}");
+        eprintln!("[UPDATE] zguard-menu.sh отсутствует в релизе — пропуск обновления меню");
         return;
     }
-    let mut content = Vec::new();
-    if tmp_file.read_to_end(&mut content).is_err() {
+    let Ok(content) = std::fs::read(&tmp_path) else {
         eprintln!("[UPDATE] Не удалось прочитать скачанный zguard-menu.sh");
         return;
-    }
+    };
     if !content.starts_with(b"#!") {
         eprintln!("[UPDATE] Отказ: скачанный zguard-menu.sh не начинается с shebang (возможно HTML/ошибка)");
         return;

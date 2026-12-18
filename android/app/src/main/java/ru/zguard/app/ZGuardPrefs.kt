@@ -26,10 +26,10 @@ data class AIConfig(
     val systemPromptDoctor: String = DEFAULT_DOCTOR_PROMPT
 ) {
     companion object {
-        const val DEFAULT_TAILS_PROMPT = "Ты эксперт по обходу DPI в России. Дана ссылка zguard:// с endpoint и настройками. Верни JSON: {\"domains\": [\"domain.com\", ...], \"action\": \"vpn|direct\"} для хвостов (поддоменов CDN/API), которые нужно пустить через VPN или напрямую. Только чистые домены без CDN. Не более 50 доменов."
-        const val DEFAULT_DPI_PROMPT = "Ты эксперт по DPI-обходу. Даны логи DPI-блокировок и SNI. Верни JSON: {\"strategy\": \"fragment|tamper|fake|obfs\", \"params\": {...}} для обхода. Учитывай: ICMP CGNAT / UDP wgobfs транспорт, Fake-IP режим."
-        const val DEFAULT_ROUTES_PROMPT = "Ты эксперт по маршрутизации трафика. Даны списки доменов (VPN, Direct, Smart DNS) и подсети. Верни JSON: {\"vpn_domains\": [...], \"direct_domains\": [...], \"smart_domains\": [...], \"subnets\": [...]} оптимальные правила для РФ: банки/гос/игры — напрямую, блокировки — через VPN."
-        const val DEFAULT_DOCTOR_PROMPT = "Ты сетевой диагност. Даны: телефон (OS, carrier, signal), туннель (state, ping, rx/tx, transport), логи (последние 200 строк), списки (counts). Верни JSON: {\"root_cause\": \"...\", \"severity\": \"low|medium|high|critical\", \"actions\": [\"...\", ...], \"explanation\": \"...\"} — кратко, по делу, без воды."
+        const val DEFAULT_TAILS_PROMPT = "You are a precise domain classifier for Z-Guard split-tunneling. Return ONLY strict JSON: {\"service\": \"name\", \"verdict\": \"vpn\"|\"dpi\"|\"junk\", \"dependencies\": [\"api.example.com\"], \"reason\": \"brief reason\"}. Never include root CDNs (googleapis.com, cloudfront.net, cloudflare.com, akamai.net, fastly.net) or .ru domains. No markdown."
+        const val DEFAULT_DPI_PROMPT = "You are a Z-Guard DPI strategist. Return ONLY strict JSON: {\"candidates\": [{\"label\": \"short name\", \"explanation\": \"why\", \"config\": \"--filter-tcp=443 --lua-desync=...\"}]}. No markdown."
+        const val DEFAULT_ROUTES_PROMPT = "You are Z-Guard routing assistant. Return ONLY strict JSON: {\"explanation\": \"why\", \"vpn_add\": [...], \"direct_add\": [...], \"smart_add\": [...], \"apps_add\": [...], \"apps_remove\": [...]}. Keep .ru and games in direct unless asked. No markdown."
+        const val DEFAULT_DOCTOR_PROMPT = "You are Z-Guard network diagnostician. Analyze sanitized JSON diagnostics and return ONLY strict JSON: {\"severity\": \"ok\"|\"warn\"|\"error\", \"summary\": \"one sentence\", \"root_cause\": \"cause or null\", \"actions\": [\"concrete step\"]}. No markdown."
 
         fun fromJson(json: JSONObject?): AIConfig {
             if (json == null) return AIConfig()

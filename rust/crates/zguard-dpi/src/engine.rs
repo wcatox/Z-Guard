@@ -1001,7 +1001,8 @@ fn handle_tcp(
                         TcpFooling::from_rule(rule),
                     ) {
                         if rule.fake_badsum {
-                            fake[ip.header_len + 16..ip.header_len + 18].copy_from_slice(&[0, 1]);
+                            fake[ip.header_len + 16] ^= 0xff;
+                            fake[ip.header_len + 17] ^= 0xff;
                         }
                         send_injected(&ctx.divert, address, fake)?;
                     }
@@ -1063,7 +1064,8 @@ fn handle_tcp(
                 TcpFooling::from_rule(rule),
             ) {
                 if rule.fake_badsum {
-                    fake[ip.header_len + 16..ip.header_len + 18].copy_from_slice(&[0, 1]);
+                    fake[ip.header_len + 16] ^= 0xff;
+                    fake[ip.header_len + 17] ^= 0xff;
                 }
                 send_injected(&ctx.divert, address, fake)?;
             }
@@ -1336,7 +1338,8 @@ fn handle_udp(
     for _ in 0..rule.repeats.max(1) {
         if let Some(mut fake) = build_udp_packet(data, ip, fake_payload) {
             if rule.badsum {
-                fake[ip.header_len + 6..ip.header_len + 8].copy_from_slice(&[0, 1]);
+                fake[ip.header_len + 6] ^= 0xff;
+                fake[ip.header_len + 7] ^= 0xff;
             }
             send_injected(&ctx.divert, address, fake)?;
         }

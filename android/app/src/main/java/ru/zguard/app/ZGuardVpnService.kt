@@ -151,8 +151,11 @@ class ZGuardVpnService : VpnService() {
                 builder.addDnsServer(cleanVpnDns)
             } else {
                 // Умный Split-режим: перехват DNS внутри TUN + Fake-IP (198.18.0.0/15) + подсети
+                val subnetParts = address.split('.')
+                val vpnSubnet = if (subnetParts.size == 4) "${subnetParts[0]}.${subnetParts[1]}.${subnetParts[2]}.0" else "10.66.66.0"
                 builder.addDnsServer("10.66.66.254")
-                builder.addRoute("10.66.66.0", 24)
+                builder.addRoute("10.66.66.254", 32)
+                builder.addRoute(vpnSubnet, 24)
                 builder.addRoute("198.18.0.0", 15)
                 builder.addRoute(cleanVpnDns, 32)
                 for ((netIp, prefix) in prefs.allSubnets(cachedSubnets)) {
@@ -285,8 +288,15 @@ class ZGuardVpnService : VpnService() {
 
     private fun stopWorkerOnly() {
         running.set(false)
-        workerThread?.interrupt()
+        val prev = workerThread
         workerThread = null
+        prev?.interrupt()
+        if (prev != null && prev !== Thread.currentThread()) {
+            try {
+                prev.join(2500)
+            } catch (_: InterruptedException) {
+            }
+        }
         synchronized(nativeLock) {
             val h = nativeHandle.getAndSet(0L)
             if (h != 0L) {

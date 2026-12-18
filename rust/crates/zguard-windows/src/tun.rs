@@ -98,19 +98,22 @@ pub struct WindowsTunnel {
     pub lan_gateway: Ipv4Addr,
     pub lan_if_index: u32,
     pub lan_dns: Option<Ipv4Addr>,
+    pub vps_ip: Ipv4Addr,
+    pub original_static_dns: Vec<String>,
     routes: Arc<WindowsRoutes>,
     server_pub: PublicKey,
 }
 
 impl WindowsTunnel {
     pub async fn force_handshake(&self) -> Result<()> {
-        timeout(
-            Duration::from_secs(12),
-            self.device.force_handshake(&self.server_pub),
-        )
-        .await
-        .map_err(|_| anyhow!("WireGuard handshake timeout"))?
-        .context("WireGuard handshake")
+        self.force_handshake_timeout(Duration::from_secs(12)).await
+    }
+
+    pub async fn force_handshake_timeout(&self, max_wait: Duration) -> Result<()> {
+        timeout(max_wait, self.device.force_handshake(&self.server_pub))
+            .await
+            .map_err(|_| anyhow!("WireGuard handshake timeout"))?
+            .context("WireGuard handshake")
     }
 
     pub fn routes(&self) -> Arc<WindowsRoutes> {
@@ -141,6 +144,27 @@ pub async fn start_tunnel_with_port(
     logs: Arc<LogBuffer>,
     port_override: Option<u16>,
 ) -> Result<WindowsTunnel> {
+    start_tunnel_with_options(
+        profile,
+        mode,
+        routing,
+        logs,
+        port_override,
+        Duration::from_secs(12),
+    )
+    .await
+}
+
+/// Start tunnel with explicit port override and bounded handshake timeout so failed
+/// failover attempts always clean up Wintun and routes before returning.
+pub async fn start_tunnel_with_options(
+    profile: &Profile,
+    mode: TransportMode,
+    routing: RoutingMode,
+    logs: Arc<LogBuffer>,
+    port_override: Option<u16>,
+    handshake_timeout: Duration,
+) -> Result<WindowsTunnel> {
     if !is_elevated()? {
         bail!("Wintun requires administrator privileges");
     }
@@ -162,12 +186,14 @@ pub async fn start_tunnel_with_port(
         .server_ip
         .parse::<Ipv4Addr>()
         .unwrap_or(Ipv4Addr::new(10, 66, 66, 1));
+    let subnet = Ipv4Addr::from(u32::from(source_ip) & 0xffff_ff00);
 
     let (luid, if_index) = resolve_tun_luid_index(&tun_name)?;
     set_address(luid, if_index, &tun_name, source_ip).context("set Wintun IPv4 address")?;
     set_mtu(luid, if_index, &tun_name, profile.wg.mtu).context("set Wintun MTU")?;
 
     let (lan_name, lan_gateway, lan_if_index, lan_dns) = detect_lan()?;
+    let original_static_dns = read_static_dns_servers(lan_if_index);
     logs.log(format!(
         "[TUN] {tun_name} if={if_index} {source_ip}/32 mtu={} | LAN {lan_name} if={lan_if_index} gw={lan_gateway} dns={}",
         profile.wg.mtu,
@@ -184,7 +210,7 @@ pub async fn start_tunnel_with_port(
     let peer_ip = resolve_ipv4(&profile.endpoint, port).await?;
 
     routes.add_lan(peer_ip, 32, "vps-endpoint");
-    routes.add_tun(Ipv4Addr::new(10, 66, 66, 0), 24, "zguard-subnet");
+    routes.add_tun(subnet, 24, "zguard-subnet");
     if routing == RoutingMode::Full {
         routes.add_tun(Ipv4Addr::new(0, 0, 0, 0), 1, "full-vpn-low");
         routes.add_tun(Ipv4Addr::new(128, 0, 0, 0), 1, "full-vpn-high");
@@ -205,7 +231,8 @@ pub async fn start_tunnel_with_port(
         mode,
         profile.secret.clone(),
         SocketAddr::new(peer_ip.into(), port),
-    )?;
+    )?
+    .with_data_obfs(profile.obfs_data);
 
     let device = match DeviceBuilder::new()
         .with_udp(factory)
@@ -230,11 +257,13 @@ pub async fn start_tunnel_with_port(
         lan_gateway,
         lan_if_index,
         lan_dns,
+        vps_ip: peer_ip,
+        original_static_dns,
         routes,
         server_pub,
     };
 
-    if let Err(error) = tunnel.force_handshake().await {
+    if let Err(error) = tunnel.force_handshake_timeout(handshake_timeout).await {
         tunnel.stop().await;
         return Err(error);
     }
@@ -283,6 +312,56 @@ pub fn restore_dns(interface: &str) -> Result<()> {
     )?;
     flush_dns();
     Ok(())
+}
+
+/// Restore the user's previous static DNS servers if they had any (excluding 127.0.0.1),
+/// otherwise switch back to DHCP.
+pub fn restore_dns_or_static(interface: &str, static_dns: &[String]) -> Result<()> {
+    let valid: Vec<&str> = static_dns
+        .iter()
+        .map(String::as_str)
+        .filter(|s| {
+            s.parse::<Ipv4Addr>()
+                .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        })
+        .collect();
+    if valid.is_empty() {
+        return restore_dns(interface);
+    }
+    set_dns(interface, valid[0])?;
+    for (idx, extra) in valid.iter().skip(1).enumerate() {
+        let _ = run(
+            "netsh",
+            &[
+                "interface".into(),
+                "ip".into(),
+                "add".into(),
+                "dns".into(),
+                format!("name={interface}"),
+                (*extra).to_string(),
+                format!("index={}", idx + 2),
+            ],
+        );
+    }
+    flush_dns();
+    Ok(())
+}
+
+fn read_static_dns_servers(if_index: u32) -> Vec<String> {
+    let script = format!(
+        r#"$g = (Get-NetAdapter -InterfaceIndex {if_index} -ErrorAction SilentlyContinue).InterfaceGuid; if ($g) {{ (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$g" -Name NameServer -ErrorAction SilentlyContinue).NameServer }}"#
+    );
+    let Ok(out) = powershell(&script) else {
+        return Vec::new();
+    };
+    out.split([',', ' ', ';'])
+        .map(str::trim)
+        .filter(|s| {
+            s.parse::<Ipv4Addr>()
+                .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn flush_dns() {

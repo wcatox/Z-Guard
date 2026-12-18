@@ -266,15 +266,25 @@ struct UdpSlot {
     got_reply: bool,
 }
 
-/// Handle given to the tunnel so it can notify the relay of a newly-allocated probe IP.
+enum ProbeCtl {
+    Register(Ipv4Addr),
+    Unregister(Ipv4Addr),
+}
+
+/// Handle given to the tunnel so it can notify the relay of allocated / evicted probe IPs.
 pub struct ProbeRelay {
-    ctl_tx: mpsc::UnboundedSender<Ipv4Addr>,
+    ctl_tx: mpsc::UnboundedSender<ProbeCtl>,
 }
 
 impl ProbeRelay {
     /// Register `fake_ip` so the relay opens listeners before the app connects.
     pub fn register(&self, fake_ip: Ipv4Addr) {
-        let _ = self.ctl_tx.send(fake_ip);
+        let _ = self.ctl_tx.send(ProbeCtl::Register(fake_ip));
+    }
+
+    /// Unregister an evicted `fake_ip` and free its smoltcp sockets.
+    pub fn unregister(&self, fake_ip: Ipv4Addr) {
+        let _ = self.ctl_tx.send(ProbeCtl::Unregister(fake_ip));
     }
 }
 
@@ -300,7 +310,7 @@ pub fn spawn(
     stop: watch::Receiver<bool>,
 ) -> ProbeRelayHandle {
     let (tun_in_tx, tun_in_rx) = mpsc::channel::<Vec<u8>>(512);
-    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<Ipv4Addr>();
+    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<ProbeCtl>();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<(usize, FlowEvent)>();
     tokio::spawn(run_probe_relay(
         mtu, enabled, tun_in_rx, tun_out, ctl_rx, ev_rx, ev_tx, nat, lists, logs, protect, stop,
@@ -317,7 +327,7 @@ async fn run_probe_relay(
     enabled: bool,
     mut tun_in: mpsc::Receiver<Vec<u8>>,
     tun_out: mpsc::Sender<Vec<u8>>,
-    mut ctl: mpsc::UnboundedReceiver<Ipv4Addr>,
+    mut ctl: mpsc::UnboundedReceiver<ProbeCtl>,
     mut events: mpsc::UnboundedReceiver<(usize, FlowEvent)>,
     ev_tx: mpsc::UnboundedSender<(usize, FlowEvent)>,
     nat: Arc<Mutex<FakeIpNat>>,
@@ -394,12 +404,27 @@ async fn run_probe_relay(
                 }
             }
 
-            fake = ctl.recv() => {
-                if let Some(fake) = fake {
-                    if registered.len() < MAX_FAKES && !registered.contains_key(&fake) {
-                        registered.insert(fake, true);
-                        add_listeners(fake, &mut sockets, &mut slots, &mut udp_slots, &nat);
+            msg = ctl.recv() => {
+                match msg {
+                    Some(ProbeCtl::Register(fake)) => {
+                        if registered.len() < MAX_FAKES && !registered.contains_key(&fake) {
+                            registered.insert(fake, true);
+                            add_listeners(fake, &mut sockets, &mut slots, &mut udp_slots, &nat);
+                        }
                     }
+                    Some(ProbeCtl::Unregister(old_fake)) => {
+                        if registered.remove(&old_fake).is_some() {
+                            remove_listeners(
+                                old_fake,
+                                &mut sockets,
+                                &mut slots,
+                                &mut udp_slots,
+                                &mut flows,
+                                &mut by_id,
+                            );
+                        }
+                    }
+                    None => {}
                 }
             }
 
@@ -523,6 +548,38 @@ fn add_listeners(
             first_tx_at: None,
             got_reply: false,
         });
+    }
+}
+
+fn remove_listeners(
+    fake: Ipv4Addr,
+    sockets: &mut SocketSet,
+    slots: &mut Vec<TcpSlot>,
+    udp_slots: &mut Vec<UdpSlot>,
+    flows: &mut HashMap<SocketHandle, TcpFlow>,
+    by_id: &mut HashMap<usize, SocketHandle>,
+) {
+    let mut i = 0;
+    while i < slots.len() {
+        if slots[i].fake_ip == fake {
+            let slot = slots.swap_remove(i);
+            teardown(slot.handle, flows, by_id);
+            sockets.remove(slot.handle);
+        } else {
+            i += 1;
+        }
+    }
+    let mut j = 0;
+    while j < udp_slots.len() {
+        if udp_slots[j].fake == fake {
+            let mut slot = udp_slots.swap_remove(j);
+            if let Some(a) = slot.abort_tx.take() {
+                let _ = a.send(true);
+            }
+            sockets.remove(slot.handle);
+        } else {
+            j += 1;
+        }
     }
 }
 

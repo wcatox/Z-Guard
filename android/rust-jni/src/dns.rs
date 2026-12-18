@@ -346,16 +346,21 @@ impl FakeIpNat {
     }
 
     /// Allocate a direct-probe relay fake-IP (`198.19.x.x`) for `real`/`domain`.
-    /// Returns `None` if allocation fails. When the pool reaches 512 entries, evicts
-    /// the oldest non-promoted probe fake-IP (LRU) so AutoHostList keeps learning indefinitely.
-    pub fn alloc_probe_fake(&mut self, real: Ipv4Addr, domain: &str) -> Option<Ipv4Addr> {
+    /// Returns `(fake_ip, evicted_old_fake)` so `probe.rs` can tear down evicted sockets.
+    pub fn alloc_probe_fake(
+        &mut self,
+        real: Ipv4Addr,
+        domain: &str,
+    ) -> Option<(Ipv4Addr, Option<Ipv4Addr>)> {
         if let Some(&existing) = self.real_to_probe.get(&real) {
             self.probe_fakes.insert(existing);
-            return Some(existing);
+            return Some((existing, None));
         }
+        let mut evicted = None;
         if self.probe_fakes.len() >= 512 {
             while let Some(oldest) = self.probe_order.pop_front() {
                 if self.probe_fakes.remove(&oldest) {
+                    evicted = Some(oldest);
                     if let Some(old_real) = self.fake_to_real.remove(&oldest) {
                         if self.real_to_probe.get(&old_real) == Some(&oldest) {
                             self.real_to_probe.remove(&old_real);
@@ -378,7 +383,7 @@ impl FakeIpNat {
         self.real_to_probe.insert(real, fake);
         self.probe_fakes.insert(fake);
         self.probe_order.push_back(fake);
-        Some(fake)
+        Some((fake, evicted))
     }
 
     /// True while `ip` is a still-active probe fake (route it to the relay).

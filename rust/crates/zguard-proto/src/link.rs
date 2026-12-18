@@ -741,8 +741,9 @@ impl AiConfig {
     pub fn redacted(&self) -> Self {
         let mut cfg = self.clone();
         if !cfg.api_key.is_empty() {
-            cfg.api_key = if cfg.api_key.len() > 8 {
-                format!("{}****", &cfg.api_key[..4])
+            cfg.api_key = if cfg.api_key.chars().count() > 8 {
+                let prefix: String = cfg.api_key.chars().take(4).collect();
+                format!("{prefix}****")
             } else {
                 "****".to_string()
             };

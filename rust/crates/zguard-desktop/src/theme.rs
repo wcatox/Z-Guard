@@ -57,11 +57,12 @@ pub fn log_bg() -> Color {
 }
 
 pub fn border_subtle() -> Color {
-    Color::from_rgba(1.0, 1.0, 1.0, 0.07)
+    // Opaque graphite tones avoid wgpu linear-space alpha brightening on dark surfaces.
+    Color::from_rgb8(38, 41, 46) // #26292E
 }
 
 pub fn border_strong() -> Color {
-    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+    Color::from_rgb8(54, 58, 65) // #363A41
 }
 
 pub fn t1() -> Color {
@@ -137,7 +138,7 @@ pub fn window_shell(_: &Theme) -> container::Style {
     container::Style {
         background: Some(bg().into()),
         border: Border {
-            color: border_strong(),
+            color: border_subtle(),
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -276,7 +277,7 @@ pub fn toast_box(alpha: f32) -> impl Fn(&Theme) -> container::Style {
 
 pub fn divider(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(border_subtle().into()),
+        background: Some(Color::from_rgb8(33, 36, 41).into()),
         ..container::Style::default()
     }
 }
@@ -614,7 +615,7 @@ pub fn seg_btn_anim(active_t: f32) -> impl Fn(&Theme, button::Status) -> button:
                     },
                     lerp_color(t2(), t1(), t),
                     if t > 0.02 { 1.0 } else { 0.0 },
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.14 * t),
+                    with_alpha(border_strong(), t),
                 )
             };
         button::Style {

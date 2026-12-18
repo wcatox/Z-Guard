@@ -427,6 +427,10 @@ jobs:
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
 
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
       - name: Download all release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -434,6 +438,7 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           mkdir -p assets
           gh release download "$TAG" -R "${{ github.repository }}" -D assets
+          cp scripts/zguard-menu.sh assets/zguard-menu.sh
           rm -f assets/SHA256SUMS.txt assets/SHA256SUMS.txt.sig assets/zguard-release.pub
 
       - name: Generate SHA256SUMS.txt
@@ -463,7 +468,7 @@ jobs:
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 || gh release create "$TAG" -R "${{ github.repository }}" --title "Z-Guard $TAG" --notes "Release $TAG" || true
-          FILES="SHA256SUMS.txt"
+          FILES="SHA256SUMS.txt assets/zguard-menu.sh"
           [ -f zguard-release.pub ] && FILES="$FILES zguard-release.pub"
           [ -f SHA256SUMS.txt.sig ] && FILES="$FILES SHA256SUMS.txt.sig"
           gh release upload "$TAG" -R "${{ github.repository }}" $FILES --clobber

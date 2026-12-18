@@ -82,14 +82,24 @@ mod client {
     const DIAG_LOG_PATH: &str = "/tmp/zguard-last.log";
 
     fn diag_reset() {
-        let _ = std::fs::write(DIAG_LOG_PATH, "");
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(DIAG_LOG_PATH);
     }
 
     fn diag_log(msg: &str) {
         use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(DIAG_LOG_PATH)
         {
             let _ = writeln!(f, "{msg}");
@@ -192,6 +202,7 @@ mod client {
                 &server_ip,
                 &subnet,
                 peer_ip,
+                Duration::from_secs(15),
                 logs.clone(),
             )
             .await?;
@@ -325,13 +336,27 @@ mod client {
             }
             if failover {
                 attempts.push(Attempt {
-                    port: 0,
+                    port: primary_port,
                     mode: TransportMode::IcmpCgnat,
                     label: "ICMP/CGNAT fallback",
                 });
             }
             attempts
         };
+
+        let client_ip = profile
+            .wg
+            .address
+            .split('/')
+            .next()
+            .and_then(|v| v.parse::<Ipv4Addr>().ok())
+            .unwrap_or(Ipv4Addr::new(10, 66, 66, 2));
+        let server_ip = profile
+            .wg
+            .server_ip
+            .parse::<Ipv4Addr>()
+            .unwrap_or(Ipv4Addr::new(10, 66, 66, 1));
+        let subnet = Ipv4Addr::from(u32::from(client_ip) & 0xffff_ff00);
 
         let mut last_error = None;
         for attempt in &attempts {
@@ -355,61 +380,44 @@ mod client {
                 enable_ping_group_range();
             }
 
-            let connect_fut = async {
-                let peer_ip = resolve_ipv4(
-                    &endpoint_host,
-                    match attempt.mode {
-                        TransportMode::IcmpCgnat => 0,
-                        TransportMode::UdpWgobfs => attempt.port,
-                    },
-                )
-                .await?;
-                let endpoint = SocketAddr::from((
-                    peer_ip,
-                    match attempt.mode {
-                        TransportMode::IcmpCgnat => 0,
-                        TransportMode::UdpWgobfs => attempt.port,
-                    },
-                ));
-                let (device, routes, engine_label) = build_and_handshake(
-                    args,
-                    profile,
-                    attempt.mode,
-                    endpoint,
-                    routing,
-                    &profile
-                        .wg
-                        .address
-                        .split('/')
-                        .next()
-                        .and_then(|v| v.parse::<Ipv4Addr>().ok())
-                        .unwrap_or(Ipv4Addr::new(10, 66, 66, 2)),
-                    &profile
-                        .wg
-                        .server_ip
-                        .parse::<Ipv4Addr>()
-                        .ok()
-                        .unwrap_or(Ipv4Addr::new(10, 66, 66, 1)),
-                    &Ipv4Addr::from(
-                        u32::from(
-                            profile
-                                .wg
-                                .address
-                                .split('/')
-                                .next()
-                                .and_then(|v| v.parse::<Ipv4Addr>().ok())
-                                .unwrap_or(Ipv4Addr::new(10, 66, 66, 2)),
-                        ) & 0xffff_ff00,
-                    ),
-                    peer_ip,
-                    logs.clone(),
-                )
-                .await?;
-                Ok((device, routes, engine_label, endpoint))
+            let peer_ip = match timeout(
+                Duration::from_secs(3),
+                resolve_ipv4(&endpoint_host, attempt.port),
+            )
+            .await
+            {
+                Ok(Ok(ip)) => ip,
+                Ok(Err(error)) => {
+                    logs.log(format!(
+                        "[ENGINE] {} resolve failed: {error:#}",
+                        attempt.label
+                    ));
+                    last_error = Some(error);
+                    continue;
+                }
+                Err(_) => {
+                    last_error = Some(anyhow!("DNS resolve timeout for {endpoint_host}"));
+                    continue;
+                }
             };
+            let endpoint = SocketAddr::from((peer_ip, attempt.port));
 
-            match timeout(timeout_dur, connect_fut).await {
-                Ok(Ok((device, routes, engine_label, endpoint))) => {
+            match build_and_handshake(
+                args,
+                profile,
+                attempt.mode,
+                endpoint,
+                routing,
+                &client_ip,
+                &server_ip,
+                &subnet,
+                peer_ip,
+                timeout_dur,
+                logs.clone(),
+            )
+            .await
+            {
+                Ok((device, routes, engine_label)) => {
                     let success_msg = match attempt.mode {
                         TransportMode::IcmpCgnat => {
                             "[ENGINE] connected via ICMP/CGNAT fallback".to_string()
@@ -425,16 +433,9 @@ mod client {
                     println!("{success_msg}");
                     return Ok((device, routes, endpoint, attempt.mode, engine_label));
                 }
-                Ok(Err(error)) => {
+                Err(error) => {
                     logs.log(format!("[ENGINE] {} failed: {error:#}", attempt.label));
                     last_error = Some(error);
-                }
-                Err(_) => {
-                    logs.log(format!(
-                        "[ENGINE] {} timed out after {:?}",
-                        attempt.label, timeout_dur
-                    ));
-                    last_error = Some(anyhow::anyhow!("handshake timeout after {:?}", timeout_dur));
                 }
             }
         }
@@ -471,6 +472,7 @@ mod client {
         server_ip: &Ipv4Addr,
         subnet: &Ipv4Addr,
         peer_ip: Ipv4Addr,
+        handshake_timeout: Duration,
         logs: Arc<LogBuffer>,
     ) -> Result<(ActiveDevice, Arc<LinuxRouteSink>, String)> {
         let client_priv = decode_key(&profile.wg.client_priv)?;
@@ -491,6 +493,7 @@ mod client {
                 keepalive: profile.wg.keepalive.max(1),
                 mode,
                 secret: profile.secret.clone(),
+                obfs_data: profile.obfs_data,
                 vps_endpoint: endpoint,
             })
             .await
@@ -500,7 +503,7 @@ mod client {
                         args, &routes, routing, peer_ip, *server_ip, *subnet,
                     );
                     let hs_res = match setup_res {
-                        Ok(()) => kdev.wait_handshake(*server_ip).await,
+                        Ok(()) => kdev.wait_handshake(*server_ip, handshake_timeout).await,
                         Err(e) => Err(e),
                     };
                     match hs_res {
@@ -550,7 +553,7 @@ mod client {
                 cleanup(args, &routes, routing, peer_ip);
                 return Err(error);
             }
-            if let Err(error) = handshake(&udev, &server_pub_key).await {
+            if let Err(error) = handshake(&udev, &server_pub_key, handshake_timeout).await {
                 udev.stop().await;
                 cleanup(args, &routes, routing, peer_ip);
                 return Err(error);
@@ -559,35 +562,6 @@ mod client {
         };
 
         Ok((device, routes, engine_label.to_string()))
-    }
-
-    #[allow(dead_code)]
-    async fn build_device_with_obfs(
-        profile: &Profile,
-        mode: TransportMode,
-        endpoint: SocketAddr,
-        tun_tx: tun::ClientTunTx,
-        tun_rx: tun::ClientTunRx,
-        obfs_data: bool,
-    ) -> Result<ClientDevice> {
-        let client_secret = StaticSecret::from(decode_key(&profile.wg.client_priv)?);
-        let server_pub = PublicKey::from(decode_key(&profile.wg.server_pub)?);
-        let mut peer = Peer::new(server_pub)
-            .with_endpoint(endpoint)
-            .with_allowed_ip("0.0.0.0/0".parse().context("parse AllowedIPs")?);
-        peer.keepalive = Some(profile.wg.keepalive.max(1));
-
-        let factory = ObfsTransportFactory::new(mode, profile.secret.clone(), endpoint)?
-            .with_data_obfs(obfs_data);
-
-        DeviceBuilder::new()
-            .with_udp(factory)
-            .with_private_key(client_secret)
-            .with_peer(peer)
-            .with_ip_pair(tun_tx, tun_rx)
-            .build()
-            .await
-            .context("build WireGuard device")
     }
 
     fn load_profile(args: &Args) -> Result<Profile> {
@@ -717,7 +691,8 @@ mod client {
             .with_allowed_ip("0.0.0.0/0".parse().context("parse AllowedIPs")?);
         peer.keepalive = Some(profile.wg.keepalive.max(1));
 
-        let factory = ObfsTransportFactory::new(mode, profile.secret.clone(), endpoint)?;
+        let factory = ObfsTransportFactory::new(mode, profile.secret.clone(), endpoint)?
+            .with_data_obfs(profile.obfs_data);
         DeviceBuilder::new()
             .with_udp(factory)
             .with_private_key(client_secret)
@@ -728,8 +703,12 @@ mod client {
             .context("build WireGuard device")
     }
 
-    async fn handshake(device: &ClientDevice, server_pub: &PublicKey) -> Result<()> {
-        timeout(Duration::from_secs(15), device.force_handshake(server_pub))
+    async fn handshake(
+        device: &ClientDevice,
+        server_pub: &PublicKey,
+        max_wait: Duration,
+    ) -> Result<()> {
+        timeout(max_wait, device.force_handshake(server_pub))
             .await
             .map_err(|_| anyhow!("WireGuard handshake timeout (check secret/transport/VPS)"))?
             .context("WireGuard handshake")?;

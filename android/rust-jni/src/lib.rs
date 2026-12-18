@@ -834,10 +834,19 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_aiSaveConfig(
 
     let base = list_dir_from(&dir);
     let json = match kotlin_ai_config_to_rust(&cfg_str) {
-        Ok(cfg) => match save_ai_config(&base, &cfg) {
-            Ok(()) => serde_json::json!({"ok": true}).to_string(),
-            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-        },
+        Ok(mut cfg) => {
+            if cfg.api_key.ends_with("****") {
+                if let Ok(existing) = load_ai_config(&base) {
+                    cfg.api_key = existing.api_key;
+                } else {
+                    cfg.api_key.clear();
+                }
+            }
+            match save_ai_config(&base, &cfg) {
+                Ok(()) => serde_json::json!({"ok": true}).to_string(),
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            }
+        }
         Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
     };
     env.new_string(json)
@@ -1184,17 +1193,24 @@ async fn fetch_bundle_subnets(lists_url: &str) -> Result<Vec<String>> {
         (host_port, 80)
     };
     let mut stream = timeout(Duration::from_secs(4), TcpStream::connect((host, port))).await??;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    let mut raw = Vec::new();
-    timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await??;
-    let body = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| &raw[i + 4..])
-        .unwrap_or(&raw);
-    let bundle = zguard_proto::CloudBundle::from_json(body)?;
+    let resp = timeout(
+        Duration::from_secs(5),
+        zguard_core::dns::http::request(
+            &mut stream,
+            "GET",
+            &path,
+            host_port,
+            None,
+            Some("application/json"),
+            &[],
+            4 * 1024 * 1024,
+        ),
+    )
+    .await??;
+    if resp.status != 200 {
+        return Err(anyhow!("HTTP {}", resp.status));
+    }
+    let bundle = zguard_proto::CloudBundle::from_json(&resp.body)?;
     Ok(bundle.subnets)
 }
 
@@ -1780,8 +1796,8 @@ async fn handle_dns_query(
         && !is_vpn
         && !is_direct
         && is_auto_eligible(&q.qname, &lsnap, Some(custom_direct));
-    if probe_eligible && q.qtype == 28 {
-        // Probe-релей слушает только IPv4 — гасим AAAA, приложение уйдёт на A-запись.
+    if probe_eligible && (q.qtype == 28 || q.qtype == 65) {
+        // Probe-релей слушает только IPv4 — гасим AAAA и HTTPS/SVCB.
         return Some(wrap_ipv4_udp(
             SMART_DNS_LISTEN_IP,
             53,
@@ -1792,8 +1808,8 @@ async fn handle_dns_query(
     }
 
     let dns_resp = if is_vpn {
-        if q.qtype == 28 {
-            // Return empty NOERROR for AAAA so Android uses IPv4 Fake-IP immediately
+        if q.qtype == 28 || q.qtype == 65 {
+            // Suppress AAAA and HTTPS/SVCB so Android/Chrome uses IPv4 Fake-IP immediately
             build_empty_noerror(dns_req, q.q_end)
         } else if q.qtype == 1 {
             // Query upstream DNS inside the WireGuard tunnel (vpn_dns/32 is routed via TUN)
@@ -1853,12 +1869,15 @@ async fn handle_dns_query(
         // userspace-релей, где AutoLearn ловит DPI-блок и учит домен в autohostlist.
         if probe_eligible && q.qtype == 1 {
             if let Some(&real_ip) = extract_a_records(&raw).first() {
-                let fake_ip = {
+                let alloc = {
                     let mut n = nat.lock().ok()?;
                     n.alloc_probe_fake(real_ip, &q.qname)
                 };
-                if let Some(fake_ip) = fake_ip {
+                if let Some((fake_ip, evicted)) = alloc {
                     if let Some(h) = relay.lock().ok()?.as_ref() {
+                        if let Some(old_fake) = evicted {
+                            h.relay.unregister(old_fake);
+                        }
                         h.relay.register(fake_ip);
                     }
                     return Some(wrap_ipv4_udp(

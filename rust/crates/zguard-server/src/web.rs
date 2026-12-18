@@ -23,8 +23,8 @@ use zguard_dpi::DpiStrategy;
 
 use crate::store::{
     build_cloud_bundle, clean_lines, clean_lines_preserve_case, ct_eq, gen_wg_keypair, hash_pass,
-    iso_now, needs_rehash, next_free_ip, rand_hex, sign_session, unix_now, verify_pass,
-    verify_session, Client, DomainLists, ServerTransportMode, Store,
+    iso_now, mask_api_key, needs_rehash, next_free_ip, rand_hex, sign_session, sub_ai_config,
+    unix_now, verify_pass, verify_session, Client, DomainLists, ServerTransportMode, Store,
 };
 use crate::updater::{apply_update, check_github, CURRENT_VERSION, DEFAULT_REPO};
 use crate::wg_engine::WgEngine;
@@ -84,26 +84,44 @@ impl ApiRateLimiter {
     }
 }
 
-fn same_host_check(headers: &HeaderMap) -> bool {
-    let host = match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        Some(h) => h,
-        None => return true,
-    };
-    let host = host.split(':').next().unwrap_or(host);
+fn strip_host_port(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &rest[..end];
+        }
+    }
+    trimmed.split(':').next().unwrap_or(trimmed)
+}
 
+fn same_host_check(headers: &HeaderMap) -> bool {
+    let Some(host_raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let host = strip_host_port(host_raw);
+    if host.is_empty() {
+        return false;
+    }
+
+    let mut saw_header = false;
     for hdr_name in [header::ORIGIN, header::REFERER] {
-        if let Some(val) = headers.get(hdr_name).and_then(|v| v.to_str().ok()) {
-            if let Ok(url) = url::Url::parse(val) {
-                if let Some(origin_host) = url.host_str() {
-                    let origin_host = origin_host.split(':').next().unwrap_or(origin_host);
-                    if !origin_host.eq_ignore_ascii_case(host) {
-                        return false;
-                    }
-                }
+        if let Some(val) = headers.get(hdr_name) {
+            saw_header = true;
+            let Ok(val_str) = val.to_str() else {
+                return false;
+            };
+            let Ok(url) = url::Url::parse(val_str) else {
+                return false;
+            };
+            let Some(origin_host) = url.host_str() else {
+                return false;
+            };
+            if !strip_host_port(origin_host).eq_ignore_ascii_case(host) {
+                return false;
             }
         }
     }
-    true
+    saw_header
 }
 
 fn secure_cookie_attr(headers: &HeaderMap) -> &'static str {
@@ -377,11 +395,7 @@ async fn status_handler(State(st): State<AppState>, headers: HeaderMap) -> Respo
     }
 
     let ai_cfg = &cfg.ai_config;
-    let api_key_masked = if ai_cfg.api_key.is_empty() {
-        String::new()
-    } else {
-        format!("{}****", &ai_cfg.api_key[..4.min(ai_cfg.api_key.len())])
-    };
+    let api_key_masked = mask_api_key(&ai_cfg.api_key);
     let ai_status = json!({
         "enabled": ai_cfg.enabled,
         "provider": ai_cfg.provider.as_str(),
@@ -416,6 +430,8 @@ async fn status_handler(State(st): State<AppState>, headers: HeaderMap) -> Respo
             "mtu": cfg.server.mtu,
             "keepalive": cfg.server.keepalive,
             "dns_upstreams": cfg.server.dns_upstreams,
+            "allow_sub_push": cfg.server.allow_sub_push,
+            "share_ai_key_in_sub": cfg.server.share_ai_key_in_sub,
             "sub_url": st.store.sub_url(&cfg),
         },
         "ai": ai_status,
@@ -926,13 +942,10 @@ async fn sub_get_handler(
     }
     match file.as_str() {
         "bundle.json" => Json(build_cloud_bundle(&cfg)).into_response(),
-        "ai-config.json" => {
-            if cfg.ai_config.sync_with_panel {
-                Json(cfg.ai_config.redacted()).into_response()
-            } else {
-                (StatusCode::NOT_FOUND, "not found").into_response()
-            }
-        }
+        "ai-config.json" => match sub_ai_config(&cfg) {
+            Some(ai) => Json(ai).into_response(),
+            None => (StatusCode::NOT_FOUND, "not found").into_response(),
+        },
         "vpn-domains.txt" => plain_list(&cfg.lists.vpn),
         "direct-dpi.txt" => plain_list(&cfg.lists.direct),
         "smart-dns-domains.txt" => plain_list(&cfg.lists.smart),
@@ -949,6 +962,12 @@ async fn sub_post_handler(
     let cfg = st.store.snapshot();
     if !ct_eq(token.as_bytes(), cfg.sub_token.as_bytes()) {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    if !cfg.server.allow_sub_push {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "Push списков от клиентов отключён в настройках сервера",
+        );
     }
     if file != "bundle.json" {
         return (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response();
@@ -1130,6 +1149,10 @@ struct ServerSettingsReq {
     keepalive: Option<u16>,
     #[serde(default)]
     dns_upstreams: Option<Vec<String>>,
+    #[serde(default)]
+    allow_sub_push: Option<bool>,
+    #[serde(default)]
+    share_ai_key_in_sub: Option<bool>,
 }
 
 async fn server_settings_handler(
@@ -1149,29 +1172,34 @@ async fn server_settings_handler(
         return json_err(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
 
-    let mut listener_restarted = false;
-    let requested_dns_upstreams = req.dns_upstreams.clone();
-
     let res = st.store.write(|cfg| {
-        if let Some(transport) = req.transport {
-            let mode = ServerTransportMode::parse(&transport)
+        let mut new_mode = None;
+        let mut restart_needed = false;
+
+        if let Some(transport) = &req.transport {
+            let mode = ServerTransportMode::parse(transport)
                 .ok_or_else(|| anyhow::anyhow!("invalid transport"))?;
-            cfg.server.transport = mode.as_str().to_string();
-            st.wg.set_transport_mode(mode);
-            listener_restarted = true;
+            if cfg.server.transport != mode.as_str() {
+                cfg.server.transport = mode.as_str().to_string();
+                new_mode = Some(mode);
+            }
         }
 
         if let Some(port) = req.port {
             if port == 0 {
                 return Err(anyhow::anyhow!("port must be > 0"));
             }
-            cfg.server.port = port;
-            listener_restarted = true;
+            if cfg.server.port != port {
+                cfg.server.port = port;
+                restart_needed = true;
+            }
         }
 
         if let Some(alt_port) = req.alt_port {
-            cfg.server.alt_port = alt_port;
-            listener_restarted = true;
+            if cfg.server.alt_port != alt_port {
+                cfg.server.alt_port = alt_port;
+                restart_needed = true;
+            }
         }
 
         if let Some(obfs_data) = req.obfs_data {
@@ -1189,37 +1217,52 @@ async fn server_settings_handler(
             cfg.server.keepalive = keepalive;
         }
 
-        if let Some(dns_upstreams) = req.dns_upstreams {
-            let was_empty = dns_upstreams.is_empty();
-            let valid: Vec<String> = dns_upstreams
-                .into_iter()
-                .filter(|s| s.parse::<SocketAddr>().is_ok())
-                .collect();
-            if valid.is_empty() && !was_empty {
-                return Err(anyhow::anyhow!("no valid dns upstreams"));
-            }
-            cfg.server.dns_upstreams = valid;
+        if let Some(allow_sub_push) = req.allow_sub_push {
+            cfg.server.allow_sub_push = allow_sub_push;
         }
 
-        Ok(listener_restarted)
+        if let Some(share_ai_key_in_sub) = req.share_ai_key_in_sub {
+            cfg.server.share_ai_key_in_sub = share_ai_key_in_sub;
+        }
+
+        let mut parsed_dns = None;
+        if let Some(dns_upstreams) = &req.dns_upstreams {
+            let valid: Vec<SocketAddr> = dns_upstreams
+                .iter()
+                .filter_map(|s| s.trim().parse::<SocketAddr>().ok())
+                .collect();
+            if valid.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "укажите хотя бы один валидный DNS (ip:port)"
+                ));
+            }
+            cfg.server.dns_upstreams = valid.iter().map(ToString::to_string).collect();
+            parsed_dns = Some(valid);
+        }
+
+        Ok((new_mode, restart_needed, parsed_dns))
     });
 
     match res {
-        Ok(restarted) => {
-            if let Some(upstreams) = requested_dns_upstreams {
-                let parsed = upstreams
-                    .iter()
-                    .filter_map(|upstream| upstream.parse::<SocketAddr>().ok())
-                    .collect();
-                *st.dns_upstreams.write().await = parsed;
+        Ok((new_mode, restart_needed, parsed_dns)) => {
+            if let Some(mode) = new_mode {
+                st.wg.set_transport_mode(mode);
+            }
+            if let Some(valid) = parsed_dns {
+                *st.dns_upstreams.write().await = valid;
             }
             Json(json!({
                 "ok": true,
-                "listener_restarted": restarted,
-                "message": if restarted { "Transport settings changed, clients need to reconnect" } else { "Settings saved" }
-            })).into_response()
+                "restart_required": restart_needed,
+                "message": if restart_needed {
+                    "Настройки сохранены. Для новых UDP-портов перезапустите службу zguard-server."
+                } else {
+                    "Настройки сохранены"
+                }
+            }))
+            .into_response()
         }
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -1420,11 +1463,7 @@ async fn ai_config_get_handler(State(st): State<AppState>, headers: HeaderMap) -
         .collect();
 
     let default_prompts = AiPrompts::default();
-    let api_key_masked = if ai_cfg.api_key.is_empty() {
-        String::new()
-    } else {
-        format!("{}****", &ai_cfg.api_key[..4.min(ai_cfg.api_key.len())])
-    };
+    let api_key_masked = mask_api_key(&ai_cfg.api_key);
 
     Json(json!({
         "enabled": ai_cfg.enabled,
@@ -1564,11 +1603,7 @@ async fn ai_config_post_handler(
         Ok(()) => {
             let cfg = st.store.snapshot();
             let ai_cfg = &cfg.ai_config;
-            let api_key_masked = if ai_cfg.api_key.is_empty() {
-                String::new()
-            } else {
-                format!("{}****", &ai_cfg.api_key[..4.min(ai_cfg.api_key.len())])
-            };
+            let api_key_masked = mask_api_key(&ai_cfg.api_key);
             Json(json!({
                 "ok": true,
                 "enabled": ai_cfg.enabled,
@@ -1620,7 +1655,9 @@ async fn ai_test_handler(
     }
 
     let cfg = st.store.snapshot();
-    let mut test_cfg = cfg.ai_config.clone();
+    let mut saved_norm = cfg.ai_config.clone();
+    saved_norm.normalize();
+    let mut test_cfg = saved_norm.clone();
 
     if let Some(provider_str) = req.provider {
         if let Some(p) = AiProvider::all()
@@ -1630,11 +1667,6 @@ async fn ai_test_handler(
             test_cfg.provider = *p;
         } else {
             return json_err(StatusCode::BAD_REQUEST, "unknown provider");
-        }
-    }
-    if let Some(api_key) = req.api_key {
-        if !api_key.trim().is_empty() {
-            test_cfg.api_key = api_key.trim().to_string();
         }
     }
     if let Some(base_url) = req.base_url {
@@ -1647,6 +1679,27 @@ async fn ai_test_handler(
         test_cfg.temperature = temperature.clamp(0.0, 1.5);
     }
     test_cfg.normalize();
+
+    let supplied_key = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(k) = supplied_key {
+        test_cfg.api_key = k.to_string();
+    } else {
+        let same_target = test_cfg.provider == saved_norm.provider
+            && test_cfg
+                .base_url
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(saved_norm.base_url.trim_end_matches('/'));
+        if !same_target {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "Укажите API-ключ для проверки нового провайдера или Base URL",
+            );
+        }
+    }
 
     match test_ai_connection(&test_cfg).await {
         Ok(resp) => Json(json!({ "ok": true, "response": resp })).into_response(),
@@ -1684,7 +1737,9 @@ async fn ai_models_handler(
     }
 
     let cfg = st.store.snapshot();
-    let mut models_cfg = cfg.ai_config.clone();
+    let mut saved_norm = cfg.ai_config.clone();
+    saved_norm.normalize();
+    let mut models_cfg = saved_norm.clone();
 
     if let Some(provider_str) = req.provider {
         if let Some(p) = AiProvider::all()
@@ -1696,11 +1751,6 @@ async fn ai_models_handler(
             return json_err(StatusCode::BAD_REQUEST, "unknown provider");
         }
     }
-    if let Some(api_key) = req.api_key {
-        if !api_key.trim().is_empty() {
-            models_cfg.api_key = api_key.trim().to_string();
-        }
-    }
     if let Some(base_url) = req.base_url {
         models_cfg.base_url = base_url;
     }
@@ -1708,6 +1758,27 @@ async fn ai_models_handler(
         models_cfg.model = model;
     }
     models_cfg.normalize();
+
+    let supplied_key = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(k) = supplied_key {
+        models_cfg.api_key = k.to_string();
+    } else {
+        let same_target = models_cfg.provider == saved_norm.provider
+            && models_cfg
+                .base_url
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(saved_norm.base_url.trim_end_matches('/'));
+        if !same_target {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "Укажите API-ключ для загрузки моделей с нового провайдера или Base URL",
+            );
+        }
+    }
 
     if models_cfg.api_key.trim().is_empty() {
         return json_err(
@@ -1848,17 +1919,7 @@ async fn ai_route_handler(
         );
     }
 
-    let running_processes: Vec<String> = cfg
-        .clients
-        .iter()
-        .flat_map(|c| {
-            if c.enabled {
-                vec![c.name.clone()]
-            } else {
-                vec![]
-            }
-        })
-        .collect();
+    let running_processes: Vec<String> = Vec::new();
 
     match suggest_routing(
         &cfg.ai_config,
@@ -1962,32 +2023,18 @@ async fn ai_diagnose_handler(
 
     let adapters = vec![AdapterInfo {
         name: cfg.server.wan_iface.clone(),
-        ip: cfg.server.public_ip.clone(),
+        ip: format!("{}.1", cfg.server.subnet),
         gateway: None,
         mtu: cfg.server.mtu,
         dns_servers: cfg.server.dns_upstreams.clone(),
     }];
 
     let log_lines = st.logs.snapshot();
-    let log_tail = log_lines
-        .into_iter()
-        .rev()
-        .take(40)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let start = log_lines.len().saturating_sub(40);
+    let log_tail = log_lines[start..].join("\n");
     let redacted_log_tail = DpiTelemetryLog::redact_secrets(&log_tail);
 
-    let ping_success = stats.values().any(|s| s.online);
-    let ping_rtt = stats
-        .values()
-        .filter(|s| s.online)
-        .map(|s| s.handshake)
-        .max()
-        .map(|h| {
-            let diff = unix_now().saturating_sub(h);
-            diff as u64
-        });
-
+    let online_peers = stats.values().filter(|s| s.online).count();
     let snapshot = NetworkDiagSnapshot {
         adapters,
         conflicting_tuns: vec![],
@@ -1997,12 +2044,12 @@ async fn ai_diagnose_handler(
             error: None,
         },
         ping_10_66_66_1: PingInfo {
-            rtt_ms: ping_rtt,
-            success: ping_success,
+            rtt_ms: None,
+            success: online_peers > 0,
         },
         transport: cfg.server.transport.clone(),
         alt_port: cfg.server.alt_port,
-        log_tail: redacted_log_tail,
+        log_tail: format!("online_peers={online_peers}\n{redacted_log_tail}"),
     };
 
     match diagnose_network(&cfg.ai_config, &snapshot).await {

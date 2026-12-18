@@ -362,8 +362,25 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
             <label>DNS апстримы (через запятую, host:port)</label>
             <input id="setDnsUpstreams" class="inp" placeholder="1.1.1.1:53,8.8.8.8:53,9.9.9.9:53">
           </div>
+          <div class="card" style="background:var(--inp);margin-top:12px;margin-bottom:12px">
+            <div class="card-title" style="margin-bottom:8px">Политика подписки <span class="mono">/sub</span> (семья / друзья)</div>
+            <div class="field" style="margin-bottom:8px">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--t1)">
+                <input id="setAllowSubPush" type="checkbox">
+                <span>Разрешить клиентам отправлять списки на VPS (<span class="mono">POST /sub/.../bundle.json</span>)</span>
+              </label>
+              <div class="card-sub">Включите для своих устройств и семьи. Выключите, если раздаёте профили друзьям.</div>
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--t1)">
+                <input id="setShareAiKey" type="checkbox">
+                <span>Передавать API-ключ ИИ клиентам в подписке (<span class="mono">/sub</span>)</span>
+              </label>
+              <div class="card-sub">Если выключено, в подписке передаются только провайдер/модель/промпты без вашего ключа.</div>
+            </div>
+          </div>
           <div class="row">
-            <button class="btn primary" onclick="applyServerSettings()">Применить и перезапустить транспорт</button>
+            <button class="btn primary" onclick="applyServerSettings()">Сохранить настройки сервера</button>
             <button class="btn quiet" onclick="refreshAll()">Сбросить форму</button>
           </div>
         </div>
@@ -468,7 +485,7 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
           </div>
 
           <div class="row">
-            <button class="btn primary" onclick="saveAiConfig()">Сохранить настройки ИИ</button>
+            <button class="btn primary keep-enabled" onclick="saveAiConfig()">Сохранить настройки ИИ</button>
             <button class="btn" onclick="testAiConnection()">Проверить соединение</button>
             <button class="btn quiet" onclick="resetAiPromptsToDefaults()">Сбросить промпты по умолчанию</button>
           </div>
@@ -788,6 +805,8 @@ async function loadSettingsForm(){
   document.getElementById('setKeepalive').value = state.server.keepalive;
   document.getElementById('setObfsData').checked = state.server.obfs_data;
   document.getElementById('setDnsUpstreams').value = (state.server.dns_upstreams || []).join(',');
+  document.getElementById('setAllowSubPush').checked = !!state.server.allow_sub_push;
+  document.getElementById('setShareAiKey').checked = !!state.server.share_ai_key_in_sub;
 }
 
 async function setServerTransport(tr){
@@ -987,10 +1006,11 @@ async function applyServerSettings(){
   const mtu = parseInt(document.getElementById('setMtu').value) || 1360;
   const keepalive = parseInt(document.getElementById('setKeepalive').value) || 15;
   const dns_upstreams = document.getElementById('setDnsUpstreams').value.split(',').map(s=>s.trim()).filter(Boolean);
+  const allow_sub_push = document.getElementById('setAllowSubPush').checked;
+  const share_ai_key_in_sub = document.getElementById('setShareAiKey').checked;
   try{
-    const res = await api('/api/server/settings', {method:'POST', body:JSON.stringify({transport, port, alt_port, obfs_data, mtu, keepalive, dns_upstreams})});
+    const res = await api('/api/server/settings', {method:'POST', body:JSON.stringify({transport, port, alt_port, obfs_data, mtu, keepalive, dns_upstreams, allow_sub_push, share_ai_key_in_sub})});
     toast(res.message || 'Настройки применены');
-    if(res.listener_restarted) toast('Транспорт перезапущен — клиенты переподключатся');
     await refreshStatus();
     await loadSettingsForm();
   }catch(e){
@@ -1181,9 +1201,18 @@ let aiRoutePending = null;
 async function loadAiConfig(){
   try{
     const data = await api('/api/ai/config');
+    aiProviders = data.providers || [];
+    const sel = document.getElementById('aiProvider');
+    sel.innerHTML = '';
+    for(const p of aiProviders){
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = p.name;
+      sel.appendChild(opt);
+    }
     document.getElementById('aiEnabled').checked = data.enabled;
     document.getElementById('aiSyncPanel').checked = data.sync_with_panel;
-    document.getElementById('aiProvider').value = data.provider;
+    sel.value = data.provider;
     document.getElementById('aiBaseUrl').value = data.base_url || '';
     document.getElementById('aiModel').value = data.model || '';
     document.getElementById('aiTemp').value = data.temperature ?? 0.2;
@@ -1199,8 +1228,8 @@ async function loadAiConfig(){
     }
     document.getElementById('aiClearKey').checked = false;
 
-    aiProviders = data.providers || [];
     renderModelPills(data.provider);
+    onAiToggle();
 
     document.getElementById('prompt_tail_resolver').value = data.prompts?.tail_resolver || data.default_prompts?.tail_resolver || '';
     document.getElementById('prompt_dpi_trainer').value = data.prompts?.dpi_trainer || data.default_prompts?.dpi_trainer || '';
@@ -1264,7 +1293,7 @@ function onAiToggle(){
   document.getElementById('aiClearKey').disabled = !enabled;
   document.querySelectorAll('#promptTabs button').forEach(b => b.disabled = !enabled);
   document.querySelectorAll('#tab-ai textarea').forEach(t => t.disabled = !enabled);
-  document.querySelectorAll('#tab-ai .btn').forEach(b => b.disabled = !enabled);
+  document.querySelectorAll('#tab-ai .btn:not(.keep-enabled)').forEach(b => b.disabled = !enabled);
   document.getElementById('aiResolveQuery').disabled = !enabled;
   document.getElementById('aiRouteQuery').disabled = !enabled;
 }
@@ -1313,11 +1342,11 @@ async function saveAiConfig(){
 
 async function testAiConnection(){
   const provider = document.getElementById('aiProvider').value;
-  const apiKey = document.getElementById('aiApiKey').value;
-  const clearKey = document.getElementById('aiClearKey').checked;
+  const apiKey = document.getElementById('aiApiKey').value.trim();
+  const hasSaved = !document.getElementById('aiKeyBadge').classList.contains('hidden');
 
-  if(!apiKey && !clearKey){
-    toast('Введите API-ключ или отметьте «Очистить ключ» для теста с сохранённым ключом');
+  if(!apiKey && !hasSaved){
+    toast('Введите API-ключ для проверки соединения');
     return;
   }
 
@@ -1326,7 +1355,7 @@ async function testAiConnection(){
       method: 'POST',
       body: JSON.stringify({
         provider: provider,
-        api_key: clearKey ? '' : apiKey,
+        api_key: apiKey,
         base_url: document.getElementById('aiBaseUrl').value,
         model: document.getElementById('aiModel').value,
         temperature: parseFloat(document.getElementById('aiTempVal').value),
@@ -1344,10 +1373,10 @@ async function testAiConnection(){
 
 async function loadAiModels(){
   const provider = document.getElementById('aiProvider').value;
-  const apiKey = document.getElementById('aiApiKey').value;
-  const clearKey = document.getElementById('aiClearKey').checked;
+  const apiKey = document.getElementById('aiApiKey').value.trim();
+  const hasSaved = !document.getElementById('aiKeyBadge').classList.contains('hidden');
 
-  if(!apiKey && !clearKey){
+  if(!apiKey && !hasSaved){
     toast('Введите API-ключ для загрузки моделей');
     return;
   }
@@ -1357,7 +1386,7 @@ async function loadAiModels(){
       method: 'POST',
       body: JSON.stringify({
         provider: provider,
-        api_key: clearKey ? '' : apiKey,
+        api_key: apiKey,
         base_url: document.getElementById('aiBaseUrl').value,
         model: document.getElementById('aiModel').value,
       })

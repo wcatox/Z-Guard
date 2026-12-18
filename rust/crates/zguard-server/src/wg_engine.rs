@@ -38,6 +38,7 @@ struct LivePeerStats {
 
 pub struct WgEngine {
     device: Arc<ServerDevice>,
+    store: Arc<Store>,
     transport: TransportControl,
     logs: Arc<LogBuffer>,
     live_stats: Arc<Mutex<HashMap<String, LivePeerStats>>>,
@@ -98,10 +99,15 @@ impl WgEngine {
         ));
 
         let live_stats = Arc::new(Mutex::new(HashMap::new()));
-        let stats_guard =
-            Self::spawn_stats_ticker(device.clone(), store, logs.clone(), live_stats.clone());
+        let stats_guard = Self::spawn_stats_ticker(
+            device.clone(),
+            store.clone(),
+            logs.clone(),
+            live_stats.clone(),
+        );
         Ok(Self {
             device,
+            store,
             transport,
             logs,
             live_stats,
@@ -118,6 +124,8 @@ impl WgEngine {
         tokio::spawn(async move {
             let mut interval = interval(Duration::from_secs(2));
             let mut last_sample = Instant::now();
+            let mut last_disk_flush = Instant::now();
+            let mut dirty_stats = false;
             let mut prev_stats: HashMap<String, (u64, u64)> = HashMap::new();
 
             loop {
@@ -129,6 +137,7 @@ impl WgEngine {
                 let peers = device.peers().await;
                 let mut deltas = HashMap::new();
                 let mut current_live = HashMap::new();
+                let mut any_traffic = false;
 
                 for peer in peers {
                     let pub_b64 = STANDARD.encode(peer.peer.public_key.as_bytes());
@@ -142,6 +151,9 @@ impl WgEngine {
                     *prev_rx = rx_bytes;
                     *prev_tx = tx_bytes;
 
+                    if delta_rx > 0 || delta_tx > 0 {
+                        any_traffic = true;
+                    }
                     deltas.insert(pub_b64.clone(), (delta_rx, delta_tx));
                     current_live.insert(
                         pub_b64,
@@ -157,37 +169,63 @@ impl WgEngine {
                     *live = current_live;
                 }
 
-                let disabled = match store.write(|cfg| {
-                    let mut disabled: Vec<(String, String, bool, bool)> = Vec::new();
-                    for client in &mut cfg.clients {
-                        if let Some((delta_rx, delta_tx)) = deltas.get(&client.pub_key) {
-                            client.total_rx = client.total_rx.saturating_add(*delta_rx);
-                            client.total_tx = client.total_tx.saturating_add(*delta_tx);
+                let snap = store.snapshot();
+                let has_expiry_due = snap
+                    .clients
+                    .iter()
+                    .any(|c| c.enabled && c.expires_at > 0 && unix_time > c.expires_at);
+
+                let disabled = if any_traffic || has_expiry_due {
+                    match store.write_in_memory(|cfg| {
+                        let mut disabled: Vec<(String, String, bool, bool)> = Vec::new();
+                        for client in &mut cfg.clients {
+                            if let Some((delta_rx, delta_tx)) = deltas.get(&client.pub_key) {
+                                client.total_rx = client.total_rx.saturating_add(*delta_rx);
+                                client.total_tx = client.total_tx.saturating_add(*delta_tx);
+                            }
+
+                            let used = client.total_rx.saturating_add(client.total_tx);
+                            let quota_exceeded = client.traffic_limit_gb > 0
+                                && used >= client.traffic_limit_gb.saturating_mul(1_073_741_824);
+                            let expired = client.expires_at > 0 && unix_time > client.expires_at;
+
+                            if client.enabled && (quota_exceeded || expired) {
+                                client.enabled = false;
+                                disabled.push((
+                                    client.pub_key.clone(),
+                                    client.name.clone(),
+                                    quota_exceeded,
+                                    expired,
+                                ));
+                            }
                         }
-
-                        let used = client.total_rx.saturating_add(client.total_tx);
-                        let quota_exceeded = client.traffic_limit_gb > 0
-                            && used >= client.traffic_limit_gb.saturating_mul(1_073_741_824);
-                        let expired = client.expires_at > 0 && unix_time > client.expires_at;
-
-                        if client.enabled && (quota_exceeded || expired) {
-                            client.enabled = false;
-                            disabled.push((
-                                client.pub_key.clone(),
-                                client.name.clone(),
-                                quota_exceeded,
-                                expired,
-                            ));
+                        Ok(disabled)
+                    }) {
+                        Ok(disabled) => {
+                            if any_traffic {
+                                dirty_stats = true;
+                            }
+                            disabled
+                        }
+                        Err(err) => {
+                            logs.log(format!("[WG] не удалось обновить статистику: {err}"));
+                            Vec::new()
                         }
                     }
-                    Ok(disabled)
-                }) {
-                    Ok(disabled) => disabled,
-                    Err(err) => {
-                        logs.log(format!("[WG] не удалось обновить статистику: {err}"));
-                        Vec::new()
-                    }
+                } else {
+                    Vec::new()
                 };
+
+                if !disabled.is_empty()
+                    || (dirty_stats && last_disk_flush.elapsed() >= Duration::from_secs(60))
+                {
+                    if let Err(err) = store.save() {
+                        logs.log(format!("[WG] не удалось сохранить статистику: {err}"));
+                    } else {
+                        dirty_stats = false;
+                        last_disk_flush = Instant::now();
+                    }
+                }
 
                 for (pub_key, name, quota_exceeded, expired) in disabled {
                     logs.log(format!(
@@ -288,6 +326,7 @@ impl WgEngine {
     pub async fn stop(self) {
         let WgEngine {
             device,
+            store,
             logs,
             _stats_guard: stats_guard,
             ..
@@ -296,6 +335,7 @@ impl WgEngine {
             stats_guard.abort();
             let _ = stats_guard.await;
         }
+        let _ = store.save();
         match Arc::try_unwrap(device) {
             Ok(device) => device.stop().await,
             Err(_) => logs.log("[WG] устройство остановлено без graceful shutdown"),

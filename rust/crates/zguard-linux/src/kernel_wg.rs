@@ -416,6 +416,7 @@ pub struct KernelWgConfig<'a> {
     pub keepalive: u16,
     pub mode: TransportMode,
     pub secret: String,
+    pub obfs_data: bool,
     pub vps_endpoint: SocketAddr,
 }
 
@@ -439,6 +440,7 @@ impl KernelWgDevice {
             keepalive,
             mode,
             secret,
+            obfs_data,
             vps_endpoint,
         } = cfg;
         let _ = run_cmd("ip", &["link", "del", "dev", ifname]);
@@ -481,6 +483,7 @@ impl KernelWgDevice {
             set_device(ifname, &priv_key, &server_pub, local_port, keepalive)?;
 
             let (obfs_send, mut obfs_recv) = ObfsTransportFactory::new(mode, secret, vps_endpoint)?
+                .with_data_obfs(obfs_data)
                 .bind(&UdpTransportFactoryParams {
                     addr: None,
                     port: 0,
@@ -583,7 +586,7 @@ impl KernelWgDevice {
         result
     }
 
-    pub async fn wait_handshake(&self, server_ip: Ipv4Addr) -> Result<()> {
+    pub async fn wait_handshake(&self, server_ip: Ipv4Addr, max_wait: Duration) -> Result<()> {
         let notified = self.handshake_rx.notified();
         tokio::pin!(notified);
 
@@ -598,19 +601,20 @@ impl KernelWgDevice {
         if self.handshake_seen.load(Ordering::Acquire) {
             return Ok(());
         }
-        if timeout(Duration::from_secs(3), &mut notified)
-            .await
-            .is_err()
-        {
+        let first_wait = max_wait.min(Duration::from_secs(3));
+        if timeout(first_wait, &mut notified).await.is_err() {
             if self.handshake_seen.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let retry_notified = self.handshake_rx.notified();
-            tokio::pin!(retry_notified);
-            let _ = udp
-                .send_to(&[0u8; 1], SocketAddr::from((server_ip, 9)))
-                .await;
-            let _ = timeout(Duration::from_secs(12), retry_notified).await;
+            let rem_wait = max_wait.saturating_sub(first_wait);
+            if !rem_wait.is_zero() {
+                let retry_notified = self.handshake_rx.notified();
+                tokio::pin!(retry_notified);
+                let _ = udp
+                    .send_to(&[0u8; 1], SocketAddr::from((server_ip, 9)))
+                    .await;
+                let _ = timeout(rem_wait, retry_notified).await;
+            }
         }
         if self.handshake_seen.load(Ordering::Acquire) {
             Ok(())

@@ -163,7 +163,6 @@ mod imp {
     ) -> Result<()> {
         let sysctls = [
             ("net.ipv4.ip_forward", "1"),
-            ("net.ipv4.icmp_echo_ignore_all", "1"),
             ("net.ipv4.icmp_ratelimit", "0"),
             ("net.core.rmem_max", "26214400"),
             ("net.core.wmem_max", "26214400"),

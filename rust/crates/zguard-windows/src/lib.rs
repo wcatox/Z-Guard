@@ -11,5 +11,6 @@ pub use processes::{
 };
 pub use routes::WindowsRoutes;
 pub use tun::{
-    flush_dns, restore_dns, set_dns, start_tunnel, start_tunnel_with_port, WindowsTunnel,
+    flush_dns, restore_dns, restore_dns_or_static, set_dns, start_tunnel,
+    start_tunnel_with_options, start_tunnel_with_port, WindowsTunnel,
 };
