@@ -279,7 +279,7 @@ return view.extend({
 
 		var map, section, o;
 
-		map = new form.Map('zguard', _('Z-Guard v2.5.0 (Z-Guardian)'),
+		map = new form.Map('zguard', _('Z-Guard v2.5.1 (Z-Guardian)'),
 			_('Routes selected domains or all traffic through the obfuscated Z-Guard tunnel.'));
 
 		section = map.section(form.NamedSection, 'main', 'zguard', _('Tunnel & Routing'));

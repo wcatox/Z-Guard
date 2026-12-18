@@ -190,7 +190,7 @@ select.inp option,select option{background:#15171C;color:#EDEEF1}
         <span class="logo-slot" data-size="24"></span>
         <span>Z-Guard</span>
       </div>
-      <span id="srvVer" class="brand-tag">v2.5.0 · Z-Guardian</span>
+      <span id="srvVer" class="brand-tag">v2.5.1 · Z-Guardian</span>
     </div>
     <div class="nav-lbl">Управление узлом</div>
     <nav class="nav">
@@ -689,7 +689,7 @@ function trLabel(t){
 
 async function refreshStatus(){
   state = await api('/api/status');
-  document.getElementById('srvVer').textContent = 'v' + (state.version || '2.5.0') + ' · Z-Guardian';
+  document.getElementById('srvVer').textContent = 'v' + (state.version || '2.5.1') + ' · Z-Guardian';
   document.getElementById('kOnline').textContent = state.online_count;
   document.getElementById('kTotal').textContent = 'из ' + state.clients.length;
   document.getElementById('kSpeed').textContent = fmtSpeed(state.total_rx_bps) + ' / ' + fmtSpeed(state.total_tx_bps);
