@@ -176,13 +176,13 @@ mod client {
         let subnet = Ipv4Addr::from(u32::from(client_ip) & 0xffff_ff00);
 
         let (device, routes, connected_endpoint, connected_mode, engine_label) = if is_udp_mode {
-            Self::try_connect_with_failover(&args, &profile, routing, logs.clone()).await?
+            try_connect_with_failover(&args, &profile, routing, logs.clone()).await?
         } else {
             let mode = requested_mode;
             enable_ping_group_range();
             let peer_ip = resolve_ipv4(&profile.endpoint, profile.port).await?;
             let endpoint = SocketAddr::from((peer_ip, profile.port));
-            let (device, routes, engine_label) = Self::build_and_handshake(
+            let (device, routes, engine_label) = build_and_handshake(
                 &args,
                 &profile,
                 mode,
@@ -199,6 +199,12 @@ mod client {
         };
 
         let peer_ip = connected_endpoint.ip();
+        let peer_ip_v4 = match peer_ip {
+            IpAddr::V4(ip) => ip,
+            IpAddr::V6(_) => {
+                return Err(anyhow!("connected endpoint is IPv6, only IPv4 supported"))
+            }
+        };
         let dyn_routes: Arc<dyn RouteSink> = routes.clone();
 
         let banner = format!(
@@ -214,7 +220,7 @@ mod client {
         let proxy = Arc::new(build_dns_proxy(
             &profile,
             lists.clone(),
-            peer_ip,
+            peer_ip_v4,
             server_ip,
             dyn_routes.clone(),
             &logs,
@@ -365,7 +371,7 @@ mod client {
                         TransportMode::UdpWgobfs => attempt.port,
                     },
                 ));
-                let device = Self::build_and_handshake(
+                let (device, routes, engine_label) = build_and_handshake(
                     args,
                     profile,
                     attempt.mode,
@@ -399,7 +405,7 @@ mod client {
                     logs.clone(),
                 )
                 .await?;
-                Ok((device, endpoint))
+                Ok((device, routes, engine_label, endpoint))
             };
 
             match timeout(timeout_dur, connect_fut).await {
@@ -551,7 +557,7 @@ mod client {
             ActiveDevice::Userspace(udev)
         };
 
-        Ok((device, routes, engine_label))
+        Ok((device, routes, engine_label.to_string()))
     }
 
     async fn build_device_with_obfs(
@@ -763,7 +769,7 @@ mod client {
         }
     }
 
-    fn cleanup(args: &Args, routes: &dyn RouteSink, routing: RoutingMode, endpoint_ip: Ipv4Addr) {
+    fn cleanup(args: &Args, routes: &LinuxRouteSink, routing: RoutingMode, endpoint_ip: Ipv4Addr) {
         routes.cleanup();
         if routing == RoutingMode::Full {
             routes::remove_full_routes(&args.ifname);
@@ -773,7 +779,11 @@ mod client {
             routes::teardown_nat(&args.ifname);
         }
         if args.dpi {
-            dpi::teardown_dpi_queue(dpi::DPI_QUEUE_NUM, &args.ifname);
+            dpi::teardown_dpi_queue(
+                dpi::DPI_QUEUE_NUM,
+                &args.ifname,
+                &dpi::load_strategy(&args.lists_dir),
+            );
         }
     }
 

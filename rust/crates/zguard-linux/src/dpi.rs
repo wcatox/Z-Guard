@@ -315,36 +315,32 @@ mod imp {
                                 routes.add_route(ip, 32, &format!("auto:{domain}"));
                             }
                         }
+                    }
+                }
+            }
+        }
 
-                        fn sweep_stalls(&mut self) {
-                            if !self.cfg.enabled {
-                                return;
-                            }
-                            let stall_dur = Duration::from_secs(self.cfg.stall_timeout_secs.max(2));
-                            let mut stalled = Vec::new();
-                            let mut st = self
-                                .pending
-                                .iter()
-                                .filter_map(|(k, v)| {
-                                    if v.started.elapsed() >= stall_dur {
-                                        Some((*k, v.domain.clone()))
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect::<Vec<_>>();
-                            for (key, domain_opt) in st.drain(..) {
-                                if let Some(domain) = domain_opt {
-                                    if self.pending.remove(&key).is_some() {
-                                        self.record_failure(
-                                            &domain,
-                                            key.dst_ip,
-                                            "TLS/QUIC stall timeout",
-                                        );
-                                    }
-                                }
-                            }
-                        }
+        fn sweep_stalls(&mut self) {
+            if !self.cfg.enabled {
+                return;
+            }
+            let stall_dur = Duration::from_secs(self.cfg.stall_timeout_secs.max(2));
+            let mut stalled = Vec::new();
+            let mut st = self
+                .pending
+                .iter()
+                .filter_map(|(k, v)| {
+                    if v.started.elapsed() >= stall_dur {
+                        Some((*k, v.domain.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            for (key, domain_opt) in st.drain(..) {
+                if let Some(domain) = domain_opt {
+                    if self.pending.remove(&key).is_some() {
+                        self.record_failure(&domain, key.dst_ip, "TLS/QUIC stall timeout");
                     }
                 }
             }
@@ -379,10 +375,11 @@ mod imp {
         let ifname = cfg.ifname.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let strategy_for_thread = strategy.clone();
         let handle = std::thread::Builder::new()
             .name("zguard-nfq-dpi".into())
             .spawn(move || {
-                run_loop(nl_fd, raw_fd, cfg, strategy, stop_bg);
+                run_loop(nl_fd, raw_fd, cfg, strategy_for_thread, stop_bg);
             })
             .context("spawn zguard-nfq-dpi thread")?;
 
@@ -395,7 +392,7 @@ mod imp {
         })
     }
 
-    fn load_strategy(dir: &std::path::Path) -> DpiStrategy {
+    pub fn load_strategy(dir: &std::path::Path) -> DpiStrategy {
         let path = dir.join(DPI_CONFIG_FILE);
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(s) = DpiStrategy::parse(&text) {
@@ -1210,4 +1207,4 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 #[allow(unused_imports)]
-pub use imp::{start, teardown_dpi_queue, LinuxDpiGuard};
+pub use imp::{load_strategy, start, teardown_dpi_queue, LinuxDpiGuard};
