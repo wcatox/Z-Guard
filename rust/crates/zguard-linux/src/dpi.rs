@@ -325,7 +325,6 @@ mod imp {
                 return;
             }
             let stall_dur = Duration::from_secs(self.cfg.stall_timeout_secs.max(2));
-            let mut stalled = Vec::new();
             let mut st = self
                 .pending
                 .iter()

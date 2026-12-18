@@ -245,7 +245,7 @@ mod client {
             match dpi::start(dpi::LinuxDpiConfig {
                 queue_num: dpi::DPI_QUEUE_NUM,
                 ifname: args.ifname.clone(),
-                vps_ip: peer_ip,
+                vps_ip: peer_ip_v4,
                 lists_dir: args.lists_dir.clone(),
                 lists: lists.clone(),
                 routes: Some(dyn_routes),
@@ -282,7 +282,7 @@ mod client {
             let _ = timeout(Duration::from_secs(2), task).await;
         }
         device.stop().await;
-        cleanup(&args, routes.as_ref(), routing, peer_ip);
+        cleanup(&args, routes.as_ref(), routing, peer_ip_v4);
         Ok(())
     }
 
