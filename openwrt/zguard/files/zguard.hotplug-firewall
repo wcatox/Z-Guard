@@ -18,8 +18,10 @@
 # Debounce: reload storms can fire this repeatedly.
 now=$(date +%s)
 last=$(cat /tmp/.zguard-fwhotplug 2>/dev/null)
-[ -n "$last" ] || last=0
-[ $((now - last)) -ge 10 ] || exit 0
+case "$last" in ''|*[!0-9]*) last=0 ;; esac
+if [ "$now" -ge "$last" ] && [ $((now - last)) -lt 10 ]; then
+	exit 0
+fi
 echo "$now" >/tmp/.zguard-fwhotplug
 
 if nft list table inet zguard_client >/dev/null 2>&1 &&
@@ -29,8 +31,8 @@ if nft list table inet zguard_client >/dev/null 2>&1 &&
 	if [ -n "$ifname" ]; then
 		logger -t zguard "firewall event (${ACTION:-reload}), restoring fw4 forward rules for $ifname"
 		if ! nft list chain inet fw4 forward 2>/dev/null | grep -q 'comment "zguard"'; then
-			nft insert rule inet fw4 forward oifname "$ifname" accept comment '"zguard"'
-			nft insert rule inet fw4 forward iifname "$ifname" accept comment '"zguard"'
+			nft insert rule inet fw4 forward oifname "\"$ifname\"" accept comment '"zguard"'
+			nft insert rule inet fw4 forward iifname "\"$ifname\"" accept comment '"zguard"'
 		fi
 		exit 0
 	fi

@@ -1,6 +1,7 @@
 //! Persistent desktop UI and behavior preferences (`ui-prefs.json`).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use iced::Font;
 use serde::{Deserialize, Serialize};
@@ -52,7 +53,7 @@ impl UiPrefs {
 
     pub fn save(&self, path: &Path) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            let _ = write_private_atomic(path, json.as_bytes());
         }
     }
 
@@ -79,7 +80,7 @@ impl UiPrefs {
         if !self.use_vps_ai_sync {
             return false;
         }
-        if synced.api_key.trim().is_empty() {
+        if !ai_config_has_credentials(synced) {
             return false;
         }
         let mut candidate = synced.clone();
@@ -91,6 +92,9 @@ impl UiPrefs {
     }
 
     pub fn normalize(&mut self) {
+        if !self.ui_scale.is_finite() {
+            self.ui_scale = 1.0;
+        }
         self.ui_scale = self.ui_scale.clamp(0.85, 1.35);
         self.font_offset = self.font_offset.clamp(-2, 6);
         if self.font_family != "mono" {
@@ -114,6 +118,82 @@ impl UiPrefs {
             Font::DEFAULT
         }
     }
+}
+
+pub(crate) fn is_loopback_base_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(after) = host_port.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(crate) fn ai_config_has_credentials(cfg: &AiConfig) -> bool {
+    !cfg.api_key.trim().is_empty()
+        || (cfg.provider == zguard_proto::AiProvider::Custom && is_loopback_base_url(&cfg.base_url))
+}
+
+pub(crate) fn write_private_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ui-prefs.json");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(body)?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -167,5 +247,44 @@ mod tests {
         };
         prefs.set_ai_local();
         assert!(!prefs.use_vps_ai_sync);
+    }
+
+    #[test]
+    fn normalize_replaces_non_finite_ui_scale() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut prefs = UiPrefs {
+                ui_scale: bad,
+                ..Default::default()
+            };
+            prefs.normalize();
+            assert_eq!(prefs.ui_scale, 1.0);
+        }
+    }
+
+    #[test]
+    fn custom_loopback_allows_empty_api_key() {
+        let local_ollama = AiConfig {
+            provider: zguard_proto::AiProvider::Custom,
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        assert!(ai_config_has_credentials(&local_ollama));
+
+        let local_v6 = AiConfig {
+            provider: zguard_proto::AiProvider::Custom,
+            base_url: "http://[::1]:1234/v1".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        assert!(ai_config_has_credentials(&local_v6));
+
+        let remote_custom = AiConfig {
+            provider: zguard_proto::AiProvider::Custom,
+            base_url: "https://api.example.com/v1".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        assert!(!ai_config_has_credentials(&remote_custom));
     }
 }

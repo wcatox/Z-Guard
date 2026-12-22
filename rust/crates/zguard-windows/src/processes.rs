@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 
+use zguard_core::is_unsafe_ip;
+
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const AF_INET: u32 = 2;
 const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
@@ -126,11 +128,11 @@ pub fn remote_ips_for_apps(apps: &[String]) -> Vec<Ipv4Addr> {
     }
 
     let mut size: u32 = 16 * 1024;
-    let mut buf = vec![0u8; size as usize];
+    let mut buf_u32 = vec![0u32; (size as usize).div_ceil(4)];
     for _ in 0..3 {
         let status = unsafe {
             GetExtendedTcpTable(
-                buf.as_mut_ptr(),
+                buf_u32.as_mut_ptr().cast(),
                 &mut size,
                 0,
                 AF_INET,
@@ -139,12 +141,21 @@ pub fn remote_ips_for_apps(apps: &[String]) -> Vec<Ipv4Addr> {
             )
         };
         if status == 0 {
-            return parse_tcp_table(&buf[..(size as usize).min(buf.len())], &pids);
+            let byte_len = (size as usize).min(buf_u32.len() * 4);
+            return parse_tcp_table(
+                unsafe { std::slice::from_raw_parts(buf_u32.as_ptr().cast::<u8>(), byte_len) },
+                &pids,
+            );
         }
         if status != ERROR_INSUFFICIENT_BUFFER {
             return Vec::new();
         }
-        buf.resize(size as usize + 1024, 0);
+        let new_len = (size as usize).saturating_add(1024).div_ceil(4);
+        buf_u32.resize(new_len, 0);
+        let Ok(new_size) = u32::try_from(new_len * 4) else {
+            return Vec::new();
+        };
+        size = new_size;
     }
     Vec::new()
 }
@@ -167,7 +178,7 @@ fn parse_tcp_table(buf: &[u8], pids: &HashSet<u32>) -> Vec<Ipv4Addr> {
             continue;
         }
         let ip = Ipv4Addr::new(row[12], row[13], row[14], row[15]);
-        if !ip.is_unspecified() && !ip.is_loopback() && seen.insert(ip) {
+        if !is_unsafe_ip(Ipv4Addr::UNSPECIFIED, ip) && seen.insert(ip) {
             out.push(ip);
         }
     }
@@ -180,11 +191,11 @@ pub fn process_for_tcp_flow(
     remote_port: u16,
 ) -> Option<String> {
     let mut size: u32 = 16 * 1024;
-    let mut buf = vec![0u8; size as usize];
+    let mut buf_u32 = vec![0u32; (size as usize).div_ceil(4)];
     for _ in 0..3 {
         let status = unsafe {
             GetExtendedTcpTable(
-                buf.as_mut_ptr(),
+                buf_u32.as_mut_ptr().cast(),
                 &mut size,
                 0,
                 AF_INET,
@@ -193,8 +204,9 @@ pub fn process_for_tcp_flow(
             )
         };
         if status == 0 {
+            let byte_len = (size as usize).min(buf_u32.len() * 4);
             let pid = find_pid_for_flow(
-                &buf[..(size as usize).min(buf.len())],
+                unsafe { std::slice::from_raw_parts(buf_u32.as_ptr().cast::<u8>(), byte_len) },
                 local_port,
                 remote_ip,
                 remote_port,
@@ -207,7 +219,10 @@ pub fn process_for_tcp_flow(
         if status != ERROR_INSUFFICIENT_BUFFER {
             return None;
         }
-        buf.resize(size as usize + 1024, 0);
+        let new_len = (size as usize).saturating_add(1024).div_ceil(4);
+        buf_u32.resize(new_len, 0);
+        let new_size = u32::try_from(new_len * 4).ok()?;
+        size = new_size;
     }
     None
 }

@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Z-Guard — Панель узла</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 1024 1024%22><path fill=%22%2310DC42%22 d=%22M282,378C268,416 242,443 214,443C146,443 98,348 98,252C98,154 176,105 420,105C590,105 718,136 785,198C830,240 848,286 848,342C848,432 790,498 690,545C595,592 455,630 348,668C322,682 305,712 307,752C312,818 380,858 510,865C655,873 792,860 852,816C884,792 890,762 888,728C885,682 864,650 832,650C806,650 784,660 770,676L766,664C786,634 812,620 844,620C902,620 932,670 932,735C932,836 864,888 745,904C665,915 585,918 505,914C365,906 270,862 258,765C252,714 268,666 318,630C392,576 535,535 655,488C752,450 798,402 798,342C798,292 782,250 742,216C680,164 565,155 420,155C215,155 142,188 142,255C142,332 180,410 218,412C242,413 262,398 274,378Z%22/><path fill=%22%230B0D10%22 d=%22M420,109C625,109 815,146 892,210C934,245 944,282 944,322C944,412 882,484 768,532C655,580 480,620 348,668C438,698 545,710 645,706C718,703 754,688 770,664C788,636 814,624 844,624C898,624 928,672 928,735C928,832 862,884 745,900C652,912 558,914 465,914C265,914 138,886 98,818C82,791 79,758 79,722C79,618 148,540 278,488C418,432 630,398 750,336C648,314 532,308 438,318C342,328 295,352 280,382C265,412 240,439 214,439C150,439 102,346 102,252C102,158 178,109 420,109Z%22/></svg>">
+<link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+
+<div id="insecureBanner" class="insecure-banner hidden">
+  Панель открыта по незащищённому HTTP с внешнего адреса: логин и сессия передаются в открытом виде. Используйте HTTPS или доступ с доверенного адреса.
+</div>
+
+<div id="loginView" class="login-wrap hidden">
+  <div class="login-card">
+    <div class="login-brand">
+      <span class="logo-slot logo-26"></span>
+      <span>Z-Guard</span>
+    </div>
+    <div class="login-sub">Единый Rust-узел (gotatun + Hybrid Obfs)</div>
+    <div id="loginErr" class="err-box hidden"></div>
+    <form id="loginForm">
+      <div class="field"><label>Логин</label><input id="inUser" class="inp" value="admin" autocomplete="username"></div>
+      <div class="field"><label>Пароль</label><input id="inPass" class="inp" type="password" autocomplete="current-password"></div>
+      <button class="btn primary btn-login" type="submit">Войти в панель</button>
+    </form>
+  </div>
+</div>
+
+<div id="appView" class="shell hidden">
+  <aside class="side">
+    <div class="brand">
+      <div class="brand-l">
+        <span class="logo-slot"></span>
+        <span>Z-Guard</span>
+      </div>
+      <span id="srvVer" class="brand-tag">v2.7.0 · Z-Guardian</span>
+    </div>
+    <div class="nav-lbl">Управление узлом</div>
+    <nav class="nav">
+      <button class="nav-item active" data-tab="overview">Обзор и устройства</button>
+      <button class="nav-item" data-tab="routing">Списки и DPI</button>
+      <button class="nav-item" data-tab="settings">Настройки сервера</button>
+      <button class="nav-item" data-tab="diag">Диагностика и логи</button>
+      <button class="nav-item" data-tab="ai">ИИ-агент</button>
+    </nav>
+    <div class="side-foot">
+      <div class="side-badge"><span>Движок</span><span class="mono txt-green">Rust · gotatun</span></div>
+      <button id="btnLogout" class="btn quiet w-full">Выйти</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-l">
+        <h1 id="pageTitle">Обзор и устройства</h1>
+        <span id="topStatusPill" class="pill ok"><span class="dot"></span><span>Узел активен</span></span>
+      </div>
+      <div class="row">
+        <button id="btnRefreshAll" class="btn sm quiet">Обновить</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- TAB: OVERVIEW -->
+      <section id="tab-overview" class="tab-section">
+        <div class="grid-4">
+          <div class="card">
+            <div class="k-lbl">Онлайн устройств</div>
+            <div class="k-val"><span id="kOnline">0</span><span class="pill" id="kTotal">из 0</span></div>
+            <div class="k-sub">Раздельные ключи на ПК и телефон</div>
+          </div>
+          <div class="card">
+            <div class="k-lbl">Скорость ↓ / ↑</div>
+            <div class="k-val mono" id="kSpeed">— / —</div>
+            <div class="k-sub" id="kSpeedUnit">бит/с (Kbps / Mbps)</div>
+          </div>
+          <div class="card">
+            <div class="k-lbl">Трафик за всё время</div>
+            <div class="k-val mono" id="kTotalTraffic">—</div>
+            <div class="k-sub">Σ RX + TX</div>
+          </div>
+          <div class="card">
+            <div class="k-lbl">Активные порты</div>
+            <div class="k-val mono" id="kPorts">—</div>
+            <div class="k-sub" id="kObfs">obfs_data: —</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">Гибридный режим транспорта (без перезагрузки)</div>
+              <div class="card-sub">В режиме «Гибрид» ПК и телефон могут использовать разные транспорты одновременно (ICMP CGNAT и UDP wgobfs).</div>
+            </div>
+            <div class="seg" id="trSeg">
+              <button data-tr="hybrid">Гибрид (ICMP + UDP)</button>
+              <button data-tr="icmp_cgnat">Только ICMP</button>
+              <button data-tr="udp_wgobfs">Только UDP</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">Устройства и профили <span class="mono">zguard://</span></div>
+              <div class="card-sub">Для одновременной работы ПК и телефона у каждого устройства должен быть свой отдельный профиль (разный IP <span class="mono">10.66.66.x</span>).</div>
+            </div>
+            <div class="row">
+              <input id="newDevName" class="inp inp-dev-name" placeholder="Например: Телефон">
+              <select id="newDevTr" class="inp inp-dev-tr">
+                <option value="icmp_cgnat">ICMP + wgobfs</option>
+                <option value="udp_wgobfs">UDP + wgobfs</option>
+              </select>
+              <button id="btnCreateClient" class="btn primary">+ Добавить устройство</button>
+            </div>
+          </div>
+          <div id="devList" class="dev-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB: ROUTING -->
+      <section id="tab-routing" class="tab-section hidden">
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">Синхронизация и голос Discord</div>
+              <div class="card-sub">Клиенты на ПК подтягивают эти списки автоматически по ссылке подписки.</div>
+            </div>
+            <div class="row">
+              <button id="btnDiscordVoice" class="btn">Голос Discord: —</button>
+              <button id="btnCopySubUrl" class="btn quiet">Копировать CloudSync URL</button>
+              <button id="btnSaveLists" class="btn primary">Сохранить все списки</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Через WireGuard VPN (<span class="mono">vpn-domains.txt</span>)</div></div></div>
+            <textarea id="edVpn" class="area" spellcheck="false"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Напрямую + DPI (<span class="mono">direct-dpi.txt</span>)</div></div></div>
+            <textarea id="edDirect" class="area" spellcheck="false"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Smart DNS (<span class="mono">smart-dns-domains.txt</span>)</div></div></div>
+            <textarea id="edSmart" class="area" spellcheck="false"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Автосписок (<span class="mono">autohostlist.txt</span>)</div></div></div>
+            <textarea id="edAuto" class="area" spellcheck="false"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Подсети CIDR в VPN</div></div></div>
+            <textarea id="edSubnets" class="area area-sm" spellcheck="false" placeholder="Например: 162.159.128.0/17"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-hd"><div><div class="card-title">Приложения (.exe для ПК)</div></div></div>
+            <textarea id="edApps" class="area area-sm" spellcheck="false" placeholder="Например: discord.exe"></textarea>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">Конфиг DPI (<span class="mono">dpi-config.lua</span> — совместим с zapret2 / winws2)</div>
+              <div id="dpiSummary" class="card-sub">Проверяется тем же Rust-парсером, что и в клиенте на ПК</div>
+            </div>
+            <button id="btnSaveListsDpi" class="btn primary">Проверить и сохранить</button>
+          </div>
+          <textarea id="edDpi" class="area area-lg" spellcheck="false"></textarea>
+        </div>
+      </section>
+
+      <!-- TAB: SETTINGS -->
+      <section id="tab-settings" class="tab-section hidden">
+        <div class="card">
+          <div class="card-hd"><div class="card-title">Настройки транспорта</div></div>
+          <div class="grid-2">
+            <div class="field">
+              <label>Основной UDP порт</label>
+              <input id="setPort" class="inp" type="number" min="1" max="65535" placeholder="51820">
+            </div>
+            <div class="field">
+              <label>Дополнительный UDP порт (Alt)</label>
+              <input id="setAltPort" class="inp" type="number" min="0" max="65535" placeholder="0 = выкл">
+            </div>
+            <div class="field">
+              <label>MTU</label>
+              <input id="setMtu" class="inp" type="number" min="576" max="4000" placeholder="1360">
+            </div>
+            <div class="field">
+              <label>Keepalive (сек)</label>
+              <input id="setKeepalive" class="inp" type="number" min="0" max="65535" placeholder="15">
+            </div>
+          </div>
+          <div class="row">
+            <label class="check-label">
+              <input id="setObfsData" type="checkbox"> <span>obfs_data — полная маскировка WG data-пакетов (type 4)</span>
+            </label>
+          </div>
+          <div class="field">
+            <label>DNS апстримы (через запятую, host:port)</label>
+            <input id="setDnsUpstreams" class="inp" placeholder="1.1.1.1:53,8.8.8.8:53,9.9.9.9:53">
+          </div>
+          <div class="card sub-card">
+            <div class="card-title mb-8">Политика подписки <span class="mono">/sub</span> (семья / друзья)</div>
+            <div class="field mb-8">
+              <label class="check-label t1">
+                <input id="setAllowSubPush" type="checkbox">
+                <span>Разрешить клиентам отправлять списки на VPS (<span class="mono">POST /sub/.../bundle.json</span>)</span>
+              </label>
+              <div class="card-sub">Включите для своих устройств и семьи. Выключите, если раздаёте профили друзьям.</div>
+            </div>
+            <div class="field mb-10">
+              <label class="check-label t1">
+                <input id="setShareAiKey" type="checkbox">
+                <span>Передавать API-ключ ИИ клиентам в подписке (<span class="mono">/sub</span>)</span>
+              </label>
+              <div class="card-sub">Если выключено, в подписке передаются только провайдер/модель/промпты без вашего ключа.</div>
+            </div>
+            <div class="row">
+              <button id="btnCopySubUrlSettings" class="btn quiet sm">Копировать /sub URL</button>
+              <button id="btnRotateSubToken" class="btn danger sm">Перевыпустить /sub токен</button>
+            </div>
+          </div>
+          <div class="row">
+            <button id="btnApplySettings" class="btn primary">Сохранить настройки сервера</button>
+            <button id="btnResetSettings" class="btn quiet">Сбросить форму</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd"><div class="card-title">Быстрые пресеты Alt-порт</div></div>
+          <div class="row">
+            <button class="btn quiet" data-alt-port="443">443</button>
+            <button class="btn quiet" data-alt-port="4500">4500</button>
+            <button class="btn quiet" data-alt-port="8443">8443</button>
+            <button class="btn quiet" data-alt-port="0">Выкл</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-hd">
+              <div>
+                <div class="card-title">Пароль администратора панели</div>
+                <div class="card-sub">Минимум 10 символов. После смены все остальные сессии будут сброшены.</div>
+              </div>
+            </div>
+            <div class="field">
+              <label>Новый пароль</label>
+              <input id="newPass" class="inp" type="password" autocomplete="new-password" placeholder="Минимум 10 символов">
+            </div>
+            <button id="btnChangePass" class="btn primary">Сменить пароль</button>
+          </div>
+
+          <div class="card">
+            <div class="card-hd">
+              <div>
+                <div class="card-title">Обновление узла (GitHub Releases)</div>
+                <div id="updStatus" class="card-sub mono">Нажмите «Проверить обновления»</div>
+              </div>
+            </div>
+            <div class="row">
+              <button id="btnCheckUpdate" class="btn quiet">Проверить обновления</button>
+              <button id="btnApplyUpdate" class="btn primary">Установить обновление</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: DIAG -->
+      <section id="tab-diag" class="tab-section hidden">
+        <div class="card">
+          <div class="card-hd">
+            <div><div class="card-title">Диагностика VPS</div></div>
+            <button id="btnRunDiag" class="btn primary">Проверить VPS</button>
+          </div>
+          <div id="diagChecks" class="dev-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div><div class="card-title">Журнал Rust-движка сервера</div></div>
+            <button id="btnLoadLogs" class="btn sm quiet">Обновить логи</button>
+          </div>
+          <div id="logBox" class="log-box">Нажмите «Обновить логи»</div>
+        </div>
+      </section>
+
+      <!-- TAB: AI -->
+      <section id="tab-ai" class="tab-section hidden">
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">Подключение ИИ и синхронизация на все устройства</div>
+              <div class="card-sub">Настройте провайдера, модель и API-ключ. При включённой синхронизации настройки раздадутся клиентам через /sub.</div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label class="check-label">
+                <input id="aiEnabled" type="checkbox"> <span>Включить ИИ-агент</span>
+              </label>
+            </div>
+            <div class="field">
+              <label class="check-label">
+                <input id="aiSyncPanel" type="checkbox"> <span>Синхронизировать настройки и ключ с ПК / телефонами через /sub</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Провайдер</label>
+            <select id="aiProvider" class="inp"></select>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label>Base URL</label>
+              <input id="aiBaseUrl" class="inp" placeholder="https://api.example.com/v1">
+            </div>
+            <div class="field">
+              <label>Модель</label>
+              <div class="row">
+                <input id="aiModel" class="inp flex-1 min-w-200" list="aiModelList" placeholder="Например: anthropic/claude-3.5-sonnet">
+                <button id="btnLoadAiModels" class="btn">Загрузить модели</button>
+              </div>
+              <datalist id="aiModelList"></datalist>
+              <div id="aiModelPills" class="row mt-6"></div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>API-ключ</label>
+            <div class="row">
+              <input id="aiApiKey" class="inp flex-1 min-w-280" type="password" placeholder="sk-..." autocomplete="off">
+              <span id="aiKeyBadge" class="pill mono hidden">Ключ сохранён: —</span>
+              <label class="check-label-sm">
+                <input id="aiClearKey" type="checkbox"> <span>Очистить ключ</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Temperature</label>
+            <div class="temp-row">
+              <input id="aiTemp" class="temp-range" type="range" min="0" max="1.5" step="0.1" value="0.2">
+              <input id="aiTempVal" class="inp mono temp-val" type="number" min="0" max="1.5" step="0.1" value="0.2">
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="check-label">
+              <input id="aiAutoResolve" type="checkbox"> <span>Авто-решатель хвостов (auto_resolve_tails)</span>
+            </label>
+          </div>
+
+          <div class="row">
+            <button id="btnSaveAiConfig" class="btn primary keep-enabled">Сохранить настройки ИИ</button>
+            <button id="btnTestAi" class="btn">Проверить соединение</button>
+            <button id="btnResetAllPrompts" class="btn quiet">Сбросить промпты по умолчанию</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-title">Настройка системных промптов (с лучшими дефолтами)</div>
+              <div class="card-sub">Четыре специализированных агента. Изменения применяются при сохранении общих настроек ИИ.</div>
+            </div>
+          </div>
+
+          <div class="seg mb-12" id="promptTabs">
+            <button class="active" data-prompt-tab="tail_resolver">Резолвер хвостов</button>
+            <button data-prompt-tab="dpi_trainer">Тренер DPI</button>
+            <button data-prompt-tab="routing_assistant">Умная маршрутизация</button>
+            <button data-prompt-tab="network_doctor">Сетевой доктор</button>
+          </div>
+
+          <textarea id="prompt_tail_resolver" class="area" spellcheck="false"></textarea>
+          <textarea id="prompt_dpi_trainer" class="area hidden" spellcheck="false"></textarea>
+          <textarea id="prompt_routing_assistant" class="area hidden" spellcheck="false"></textarea>
+          <textarea id="prompt_network_doctor" class="area hidden" spellcheck="false"></textarea>
+
+          <div class="row mt-10">
+            <button id="btnResetPrompt" class="btn quiet">Сбросить текущий по умолчанию</button>
+            <button id="btnSaveAiPrompts" class="btn primary">Сохранить все промпты</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div><div class="card-title">Инструменты ИИ на сервере</div></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-hd"><div><div class="card-title">Резолвер / починка сервиса</div></div></div>
+              <div class="field">
+                <label>Сервис или запрос (например: «discord», «github не работает», «включить ютуб»)</label>
+                <input id="aiResolveQuery" class="inp" placeholder="discord">
+              </div>
+              <div id="aiResolvePreview" class="ai-preview hidden"></div>
+              <div class="row mt-8">
+                <button id="btnAiResolve" class="btn primary">Подобрать домены</button>
+                <button id="aiResolveApply" class="btn hidden">Применить в списки</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-hd"><div><div class="card-title">Умная маршрутизация одной строкой</div></div></div>
+              <div class="field">
+                <label>Запрос на русском или английском (например: «туннелить весь трафик телеграм и стим», «добавить рутрекер в VPN»)</label>
+                <input id="aiRouteQuery" class="inp" placeholder="туннелить дискорд голос и ютуб">
+              </div>
+              <div id="aiRoutePreview" class="ai-preview hidden"></div>
+              <div class="row mt-8">
+                <button id="btnAiRoute" class="btn primary">Подобрать правила</button>
+                <button id="aiRouteApply" class="btn hidden">Применить</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-hd"><div><div class="card-title">ИИ-диагностика узла VPS</div></div></div>
+              <div class="field">
+                <button id="btnAiDiagnose" class="btn primary w-full">Запустить ИИ-диагностику</button>
+              </div>
+              <div id="aiDiagnoseResult" class="ai-diag-result hidden"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<!-- MODAL QR & CONF -->
+<div id="modalBg" class="modal-bg hidden">
+  <div class="modal">
+    <div class="card-hd mb-8">
+      <div class="card-title" id="modalTitle">Профиль устройства</div>
+      <button id="btnCloseModal" class="btn sm quiet">✕</button>
+    </div>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="/ui/qr.js" defer></script>
+<script src="/ui/app.js" defer></script>
+<script src="/ui/ai.js" defer></script>
+</body>
+</html>

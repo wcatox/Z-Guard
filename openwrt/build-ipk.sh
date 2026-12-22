@@ -7,7 +7,7 @@
 #   -b, --bin PATH      prebuilt zguard-client binary, or a directory holding them
 #   -a, --arch ARCH     build only this architecture (default: every known one)
 #   -o, --out DIR       output directory for .ipk files (default: ./out-ipk)
-#   -v, --version VER   package version (default: 2.0.1)
+#   -v, --version VER   package version (default: 2.7.0)
 #   -r, --release NUM   package release suffix (default: 1)
 #   -z, --zguard-only   skip luci-app-zguard
 #   -l, --luci-only     skip the zguard client packages
@@ -21,7 +21,7 @@
 
 set -eu
 
-VERSION=2.5.0
+VERSION=2.7.0
 RELEASE=1
 ARCHS="aarch64_cortex-a53 aarch64_generic arm_cortex-a7_neon-vfpv4 arm_cortex-a9 mipsel_24kc mips_24kc x86_64"
 SECTION=net
@@ -39,8 +39,8 @@ WANT_ZGUARD=1
 WANT_LUCI=1
 
 case "$(uname -s 2>/dev/null || echo unknown)" in
-Darwin) TARFLAGS="--format=gnutar" ;;
-*) TARFLAGS="--format=gnu" ;;
+Darwin) TARFLAGS="--format=gnutar --numeric-owner --uid=0 --gid=0" ;;
+*) TARFLAGS="--format=gnu --owner=0 --group=0 --numeric-owner" ;;
 esac
 
 die() {
@@ -157,8 +157,8 @@ build_zguard_ipk() {
 	cp "$FILES_DIR/zguard.init" "$data/etc/init.d/zguard"
 	chmod 755 "$data/etc/init.d/zguard"
 	cp "$FILES_DIR/zguard.config" "$data/etc/config/zguard"
-	chmod 644 "$data/etc/config/zguard"
-	chmod 755 "$data/etc/zguard"
+	chmod 600 "$data/etc/config/zguard"
+	chmod 700 "$data/etc/zguard"
 
 	# dnsmasq watchdog + firewall/iface hotplug: keep NAT/DPI/no-resolv alive
 	# across WAN re-dial and `fw4 reload`, and only publish no-resolv while the
@@ -197,7 +197,8 @@ EOF
 [ -n "$IPKG_INSTROOT" ] && exit 0
 
 mkdir -p /etc/zguard
-chmod 755 /etc/zguard
+chmod 700 /etc/zguard
+[ -f /etc/config/zguard ] && chmod 600 /etc/config/zguard
 
 # Autostart only when the user already enabled the service in UCI.
 /etc/init.d/zguard enable >/dev/null 2>&1 || true
@@ -244,7 +245,7 @@ Category: LuCI
 Architecture: all
 Maintainer: ${MAINTAINER:-wcatox}
 Source: https://github.com/wcatox/Z-Guard
-Depends: luci
+Depends: zguard, luci-base
 Description: ${LUCI_DESCRIPTION}
  Web UI to configure the Z-Guard tunnel: enable/disable, connection link,
  routing mode, transport override, DNS listen address and LAN masquerade.

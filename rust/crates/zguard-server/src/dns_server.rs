@@ -21,9 +21,25 @@ const CACHE_CAP: usize = 4096;
 const MIN_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
 const EWMA_ALPHA: f64 = 0.2;
+const FAILURE_EWMA_PENALTY: Duration = Duration::from_secs(3);
+const HEDGE_LOSS_PENALTY: Duration = Duration::from_millis(500);
 
-type CacheKey = (String, u16);
+type CacheKey = (String, u16, bool);
 type CacheVal = (Instant, Vec<u8>);
+
+fn dedup_upstreams(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(list.len());
+    for addr in list {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+fn is_healthy_response(resp: &[u8]) -> bool {
+    resp.len() >= 12 && (resp[3] & 0x0f) != 2
+}
 
 #[derive(Debug, Clone)]
 struct UpstreamState {
@@ -42,7 +58,7 @@ pub struct DnsForwarder {
 impl DnsForwarder {
     pub fn new(initial_upstreams: Vec<SocketAddr>, logs: Arc<LogBuffer>) -> Self {
         let now = Instant::now();
-        let upstreams: Vec<UpstreamState> = initial_upstreams
+        let upstreams: Vec<UpstreamState> = dedup_upstreams(initial_upstreams)
             .into_iter()
             .map(|addr| UpstreamState {
                 addr,
@@ -59,18 +75,19 @@ impl DnsForwarder {
     }
 
     pub async fn update_upstreams(&self, new_upstreams: Vec<SocketAddr>) {
-        if new_upstreams.is_empty() {
+        let deduped = dedup_upstreams(new_upstreams);
+        if deduped.is_empty() {
             return;
         }
         let mut guard = self.upstreams.write().await;
-        let unchanged = guard.len() == new_upstreams.len()
-            && guard.iter().all(|u| new_upstreams.contains(&u.addr));
+        let unchanged =
+            guard.len() == deduped.len() && guard.iter().all(|u| deduped.contains(&u.addr));
         if unchanged {
             return;
         }
         let now = Instant::now();
         let old = std::mem::take(&mut *guard);
-        *guard = new_upstreams
+        *guard = deduped
             .into_iter()
             .map(|addr| {
                 let ewma = old
@@ -85,12 +102,21 @@ impl DnsForwarder {
                 }
             })
             .collect();
+        self.cache.lock().await.clear();
         self.logs
             .log(format!("[DNS] апстримы обновлены: {} шт.", guard.len()));
     }
 
     async fn get_sorted_upstreams(&self) -> Vec<UpstreamState> {
+        let now = Instant::now();
         let mut upstreams = self.upstreams.read().await.clone();
+        for u in &mut upstreams {
+            if now.duration_since(u.last_update) >= Duration::from_secs(60)
+                && u.ewma_rtt > Duration::from_millis(50)
+            {
+                u.ewma_rtt = Duration::from_millis(50);
+            }
+        }
         upstreams.sort_by_key(|u| u.ewma_rtt);
         upstreams
     }
@@ -108,90 +134,114 @@ impl DnsForwarder {
         }
     }
 
-    async fn query_with_hedge(&self, request: &[u8]) -> Option<Vec<u8>> {
+    async fn query_upstream(
+        &self,
+        addr: SocketAddr,
+        request: &[u8],
+        use_tcp: bool,
+    ) -> Result<Vec<u8>> {
+        let start = Instant::now();
+        let result = if use_tcp {
+            query_tcp(addr, request).await
+        } else {
+            query_udp(addr, request).await
+        };
+        let elapsed = start.elapsed();
+        match &result {
+            Ok(resp) if is_healthy_response(resp) => {
+                self.update_ewma(addr, elapsed).await;
+            }
+            _ => {
+                self.update_ewma(addr, elapsed.max(FAILURE_EWMA_PENALTY))
+                    .await;
+            }
+        }
+        result
+    }
+
+    async fn query_with_hedge(&self, request: &[u8], is_tcp: bool) -> Option<Vec<u8>> {
         let upstreams = self.get_sorted_upstreams().await;
         if upstreams.is_empty() {
             return None;
         }
 
-        let is_tcp = request.len() > MAX_UDP_REQUEST;
+        let use_tcp = is_tcp || request.len() > MAX_UDP_REQUEST;
         let primary = upstreams[0].addr;
         let secondary = upstreams.get(1).map(|u| u.addr);
 
-        let primary_fut = async {
-            let start = Instant::now();
-            let result = if is_tcp {
-                query_tcp(primary, request).await
-            } else {
-                query_udp(primary, request).await
-            };
-            let elapsed = start.elapsed();
-            if let Ok(ref resp) = result {
-                if resp.len() >= 12 {
-                    self.update_ewma(primary, elapsed).await;
-                }
-            }
-            result
-        };
+        let primary_fut = self.query_upstream(primary, request, use_tcp);
 
-        match secondary {
+        let initial = match secondary {
             Some(sec_addr) => {
                 tokio::pin!(primary_fut);
                 match timeout(HEDGE_DELAY, &mut primary_fut).await {
-                    Ok(Ok(resp)) if resp.len() >= 12 => return Some(resp),
-                    Ok(_) => {
-                        let start = Instant::now();
-                        let res = if is_tcp {
-                            query_tcp(sec_addr, request).await
-                        } else {
-                            query_udp(sec_addr, request).await
-                        };
-                        if let Ok(ref resp) = res {
-                            if resp.len() >= 12 {
-                                self.update_ewma(sec_addr, start.elapsed()).await;
-                                return Some(resp.clone());
-                            }
-                        }
-                        return None;
+                    Ok(Ok(resp)) if is_healthy_response(&resp) => return Some(resp),
+                    Ok(first_res) => {
+                        let fallback = first_res.ok().filter(|r| r.len() >= 12);
+                        let sec_res = self
+                            .query_upstream(sec_addr, request, use_tcp)
+                            .await
+                            .ok()
+                            .filter(|r| r.len() >= 12);
+                        sec_res.or(fallback)
                     }
-                    Err(_) => {}
-                }
-
-                let sec_fut = async {
-                    let start = Instant::now();
-                    let result = if is_tcp {
-                        query_tcp(sec_addr, request).await
-                    } else {
-                        query_udp(sec_addr, request).await
-                    };
-                    let elapsed = start.elapsed();
-                    if let Ok(ref resp) = result {
-                        if resp.len() >= 12 {
-                            self.update_ewma(sec_addr, elapsed).await;
+                    Err(_) => {
+                        let sec_start = Instant::now();
+                        let sec_fut = self.query_upstream(sec_addr, request, use_tcp);
+                        tokio::pin!(sec_fut);
+                        tokio::select! {
+                            biased;
+                            res = &mut primary_fut => match res {
+                                Ok(resp) if is_healthy_response(&resp) => return Some(resp),
+                                other => {
+                                    let fallback = other.ok().filter(|r| r.len() >= 12);
+                                    sec_fut.await.ok().filter(|r| r.len() >= 12).or(fallback)
+                                }
+                            },
+                            res = &mut sec_fut => match res {
+                                Ok(resp) if is_healthy_response(&resp) => {
+                                    self.update_ewma(
+                                        primary,
+                                        HEDGE_DELAY + sec_start.elapsed() + HEDGE_LOSS_PENALTY,
+                                    )
+                                    .await;
+                                    return Some(resp);
+                                }
+                                other => {
+                                    let fallback = other.ok().filter(|r| r.len() >= 12);
+                                    primary_fut.await.ok().filter(|r| r.len() >= 12).or(fallback)
+                                }
+                            },
                         }
                     }
-                    result
-                };
-                tokio::pin!(sec_fut);
-                tokio::select! {
-                    biased;
-                    res = &mut primary_fut => match res {
-                        Ok(resp) if resp.len() >= 12 => Some(resp),
-                        _ => sec_fut.await.ok().filter(|r| r.len() >= 12),
-                    },
-                    res = &mut sec_fut => match res {
-                        Ok(resp) if resp.len() >= 12 => Some(resp),
-                        _ => primary_fut.await.ok().filter(|r| r.len() >= 12),
-                    },
                 }
             }
             None => primary_fut.await.ok().filter(|r| r.len() >= 12),
+        };
+
+        if let Some(ref resp) = initial {
+            if is_healthy_response(resp) {
+                return initial;
+            }
         }
+
+        let mut fallback = initial;
+        for extra in upstreams.iter().skip(2) {
+            if let Ok(resp) = self.query_upstream(extra.addr, request, use_tcp).await {
+                if is_healthy_response(&resp) {
+                    return Some(resp);
+                }
+                if resp.len() >= 12 && fallback.is_none() {
+                    fallback = Some(resp);
+                }
+            }
+        }
+        fallback
     }
 
-    async fn handle_request(&self, request: Vec<u8>) -> Option<Vec<u8>> {
+    async fn handle_request(&self, request: Vec<u8>, is_tcp: bool) -> Option<Vec<u8>> {
         let question = wire::parse_question(&request)?;
-        let key = (question.name.clone(), question.qtype);
+        let key = (question.name.to_ascii_lowercase(), question.qtype, is_tcp);
 
         {
             let mut cache_guard = self.cache.lock().await;
@@ -208,7 +258,9 @@ impl DnsForwarder {
             }
         }
 
-        let response = self.query_with_hedge(&request).await?;
+        let Some(response) = self.query_with_hedge(&request, is_tcp).await else {
+            return Some(build_servfail(&request, question.q_end));
+        };
 
         if should_cache(&response) {
             let ttl = extract_ttl(&response).clamp(MIN_CACHE_TTL, MAX_CACHE_TTL);
@@ -297,7 +349,29 @@ fn should_cache(response: &[u8]) -> bool {
         return false;
     }
     let rcode = response[3] & 0x0f;
-    rcode == 0
+    let truncated = (response[2] & 0x02) != 0;
+    rcode == 0 && !truncated
+}
+
+fn build_servfail(request: &[u8], q_end: usize) -> Vec<u8> {
+    let end = q_end.min(request.len());
+    let mut resp = if end >= 12 {
+        request[..end].to_vec()
+    } else {
+        vec![0u8; 12]
+    };
+    if request.len() >= 2 {
+        resp[0..2].copy_from_slice(&request[0..2]);
+    }
+    resp[2] = 0x81; // QR + RD
+    resp[3] = 0x82; // RA + SERVFAIL
+    if end >= 12 {
+        resp[4..6].copy_from_slice(&1u16.to_be_bytes());
+    } else {
+        resp[4..6].copy_from_slice(&0u16.to_be_bytes());
+    }
+    resp[6..12].fill(0);
+    resp
 }
 
 pub async fn spawn(
@@ -305,7 +379,9 @@ pub async fn spawn(
     logs: Arc<LogBuffer>,
     stop_rx: watch::Receiver<bool>,
     upstreams: Arc<RwLock<Vec<SocketAddr>>>,
+    dns_bound: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    dns_bound.store(false, std::sync::atomic::Ordering::Relaxed);
     let listen_ip: Ipv4Addr = format!("{subnet}.1")
         .parse()
         .unwrap_or(Ipv4Addr::new(10, 66, 66, 1));
@@ -330,6 +406,8 @@ pub async fn spawn(
             return;
         }
     };
+
+    dns_bound.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let initial_upstreams = upstreams.read().await.clone();
     let forwarder = Arc::new(DnsForwarder::new(initial_upstreams, logs.clone()));
@@ -379,7 +457,7 @@ pub async fn spawn(
                         };
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Some(response) = forwarder.handle_request(request).await {
+                            if let Some(response) = forwarder.handle_request(request, false).await {
                                 let _ = sock.send_to(&response, peer).await;
                             }
                         });
@@ -467,7 +545,7 @@ async fn handle_tcp_connection(
     let mut request = vec![0u8; length];
     timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut request)).await??;
 
-    if let Some(response) = forwarder.handle_request(request).await {
+    if let Some(response) = forwarder.handle_request(request, true).await {
         let length = u16::try_from(response.len()).unwrap_or(u16::MAX);
         timeout(TCP_IDLE_TIMEOUT, stream.write_all(&length.to_be_bytes())).await??;
         timeout(
@@ -478,4 +556,97 @@ async fn handle_tcp_connection(
         timeout(TCP_IDLE_TIMEOUT, stream.flush()).await??;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_cache_rejects_tc_and_errors() {
+        let mut resp = vec![0u8; 12];
+        assert!(should_cache(&resp));
+
+        // TC bit set
+        resp[2] |= 0x02;
+        assert!(!should_cache(&resp));
+
+        // Clear TC, set SERVFAIL (rcode=2)
+        resp[2] = 0;
+        resp[3] = 2;
+        assert!(!should_cache(&resp));
+
+        // NXDOMAIN (rcode=3)
+        resp[3] = 3;
+        assert!(!should_cache(&resp));
+    }
+
+    #[test]
+    fn update_upstreams_deduplicates_and_updates_ewma() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let logs = Arc::new(LogBuffer::new(16));
+            let a: SocketAddr = "1.1.1.1:53".parse().unwrap();
+            let b: SocketAddr = "8.8.8.8:53".parse().unwrap();
+            let fwd = DnsForwarder::new(vec![a, a, b], logs);
+            assert_eq!(fwd.get_sorted_upstreams().await.len(), 2);
+
+            fwd.update_ewma(a, FAILURE_EWMA_PENALTY).await;
+            let sorted = fwd.get_sorted_upstreams().await;
+            assert_eq!(sorted[0].addr, b);
+            assert_eq!(sorted[1].addr, a);
+
+            // Duplicate list with same unique entries should not wipe EWMA.
+            fwd.update_upstreams(vec![a, b, b]).await;
+            let sorted_after = fwd.get_sorted_upstreams().await;
+            assert_eq!(sorted_after[0].addr, b);
+        });
+    }
+
+    #[test]
+    fn query_with_hedge_falls_back_to_third_upstream() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            async fn spawn_mock_dns(rcode: u8) -> SocketAddr {
+                let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let addr = sock.local_addr().unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    if let Ok((len, peer)) = sock.recv_from(&mut buf).await {
+                        if len >= 12 {
+                            let mut resp = buf[..len].to_vec();
+                            resp[2] = 0x81;
+                            resp[3] = 0x80 | (rcode & 0x0f);
+                            let _ = sock.send_to(&resp, peer).await;
+                        }
+                    }
+                });
+                addr
+            }
+
+            let u1 = spawn_mock_dns(2).await; // SERVFAIL
+            let u2 = spawn_mock_dns(2).await; // SERVFAIL
+            let u3 = spawn_mock_dns(0).await; // NOERROR
+
+            let logs = Arc::new(LogBuffer::new(16));
+            let fwd = DnsForwarder::new(vec![u1, u2, u3], logs);
+
+            // Minimal valid DNS query header + qname "a.io" QTYPE=A QCLASS=IN
+            let req = vec![
+                0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, b'a',
+                0x02, b'i', b'o', 0x00, 0x00, 0x01, 0x00, 0x01,
+            ];
+            let resp = fwd
+                .query_with_hedge(&req, false)
+                .await
+                .expect("3rd upstream must succeed");
+            assert_eq!(resp[3] & 0x0f, 0);
+        });
+    }
 }

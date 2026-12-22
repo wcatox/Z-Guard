@@ -16,7 +16,9 @@ pub struct AiViewData<'a> {
     pub prefs: &'a UiPrefs,
     pub models: &'a [String],
     pub models_error: Option<&'a str>,
+    pub models_loading: bool,
     pub test_result: Option<&'a (String, bool)>,
+    pub test_running: bool,
     pub prompt_tab: usize,
     pub prompt_editors: &'a [text_editor::Content; 4],
 }
@@ -64,6 +66,20 @@ pub fn view_ai<'a>(data: AiViewData<'a>) -> Element<'a, Message> {
         .style(theme::segmented_wrap)
         .into();
 
+    let mut fetch_models_btn = button(
+        text(if data.models_loading {
+            "Загрузка…"
+        } else {
+            "Список моделей"
+        })
+        .font(font)
+        .size(p.font(12.0)),
+    )
+    .padding([p.px(6.0), p.px(12.0)])
+    .style(theme::secondary_btn);
+    if !data.models_loading {
+        fetch_models_btn = fetch_models_btn.on_press(Message::AiFetchModels);
+    }
     let model_row = row![
         text_input("Модель", &ai.model)
             .font(font)
@@ -72,10 +88,7 @@ pub fn view_ai<'a>(data: AiViewData<'a>) -> Element<'a, Message> {
             .style(theme::dark_input)
             .on_input(Message::AiModelChanged)
             .width(Fill),
-        button(text("Список моделей").font(font).size(p.font(12.0)))
-            .padding([p.px(6.0), p.px(12.0)])
-            .style(theme::secondary_btn)
-            .on_press(Message::AiFetchModels),
+        fetch_models_btn,
     ]
     .spacing(p.px(8.0))
     .align_y(Center);
@@ -121,7 +134,9 @@ pub fn view_ai<'a>(data: AiViewData<'a>) -> Element<'a, Message> {
         None => ai_status_el("Проверка соединения и API-ключа".to_string(), true, p),
     };
 
-    let prompt_tab = data.prompt_tab;
+    let prompt_tab = data
+        .prompt_tab
+        .min(data.prompt_editors.len().saturating_sub(1));
     let mut prompt_tabs = row![].spacing(p.px(4.0));
     for (index, label) in AI_PROMPT_TABS.iter().enumerate() {
         prompt_tabs = prompt_tabs.push(
@@ -161,6 +176,12 @@ pub fn view_ai<'a>(data: AiViewData<'a>) -> Element<'a, Message> {
                 .text_size(p.font(13.0))
                 .style(theme::brand_checkbox)
                 .on_toggle(Message::AiUseVpsSync),
+            checkbox(ai.auto_resolve_tails)
+                .label("Автоматически искать хвосты при пополнении автосписка")
+                .size(p.px(16.0))
+                .text_size(p.font(13.0))
+                .style(theme::brand_checkbox)
+                .on_toggle(Message::AiAutoResolveTails),
             divider(),
             setting_row(
                 "Провайдер",
@@ -205,10 +226,23 @@ pub fn view_ai<'a>(data: AiViewData<'a>) -> Element<'a, Message> {
             ]
             .spacing(p.px(4.0)),
             row![
-                button(text("Проверить ИИ").font(font).size(p.font(12.0)))
+                {
+                    let mut test_btn = button(
+                        text(if data.test_running {
+                            "Проверка…"
+                        } else {
+                            "Проверить ИИ"
+                        })
+                        .font(font)
+                        .size(p.font(12.0)),
+                    )
                     .padding([p.px(6.0), p.px(12.0)])
-                    .style(theme::secondary_btn)
-                    .on_press(Message::AiTest),
+                    .style(theme::secondary_btn);
+                    if !data.test_running {
+                        test_btn = test_btn.on_press(Message::AiTest);
+                    }
+                    test_btn
+                },
                 test_status,
             ]
             .spacing(p.px(12.0))

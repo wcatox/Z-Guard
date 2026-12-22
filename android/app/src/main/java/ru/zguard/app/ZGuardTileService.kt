@@ -66,25 +66,34 @@ class ZGuardTileService : TileService() {
         val state = TunnelState.state
 
         if (state == "connected" || state == "connecting") {
-            startService(Intent(this, ZGuardVpnService::class.java).apply {
-                action = ZGuardVpnService.ACTION_STOP
-            })
-
-            val tile = qsTile ?: return
-            tile.state = Tile.STATE_INACTIVE
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                tile.subtitle = "Отключено"
+            val sent = try {
+                startService(Intent(this, ZGuardVpnService::class.java).apply {
+                    action = ZGuardVpnService.ACTION_STOP
+                }) != null
+            } catch (_: Exception) {
+                false
             }
-            tile.updateTile()
+            if (sent) {
+                val tile = qsTile ?: return
+                tile.state = Tile.STATE_INACTIVE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    tile.subtitle = "Отключено"
+                }
+                tile.updateTile()
+            }
         } else {
             val prefs = ZGuardPrefs(this)
             val link = prefs.activeLink
 
             if (link.isNotBlank() && VpnService.prepare(this) == null) {
-                ContextCompat.startForegroundService(this, Intent(this, ZGuardVpnService::class.java).apply {
-                    action = ZGuardVpnService.ACTION_START
-                    putExtra(ZGuardVpnService.EXTRA_LINK, link)
-                })
+                try {
+                    ContextCompat.startForegroundService(this, Intent(this, ZGuardVpnService::class.java).apply {
+                        action = ZGuardVpnService.ACTION_START
+                        putExtra(ZGuardVpnService.EXTRA_LINK, link)
+                    })
+                } catch (_: Exception) {
+                    return
+                }
 
                 val tile = qsTile ?: return
                 tile.state = Tile.STATE_ACTIVE

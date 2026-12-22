@@ -17,8 +17,10 @@ esac
 # Debounce: a single link bounce fires iface hotplug several times.
 now=$(date +%s)
 last=$(cat /tmp/.zguard-hotplug 2>/dev/null)
-[ -n "$last" ] || last=0
-[ $((now - last)) -ge 10 ] || exit 0
+case "$last" in ''|*[!0-9]*) last=0 ;; esac
+if [ "$now" -ge "$last" ] && [ $((now - last)) -lt 10 ]; then
+	exit 0
+fi
 echo "$now" >/tmp/.zguard-hotplug
 
 logger -t zguard "WAN ($INTERFACE) is up, reloading Z-Guard routes/NAT"

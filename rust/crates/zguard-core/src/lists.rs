@@ -134,8 +134,13 @@ impl DomainSet {
     }
 
     pub fn matches(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.');
-        let mut candidate = host;
+        let host = host.trim().trim_end_matches('.');
+        let host_lower = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(host.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(host)
+        };
+        let mut candidate = host_lower.as_ref();
         loop {
             if self.names.contains(candidate) {
                 return true;
@@ -148,7 +153,7 @@ impl DomainSet {
     }
 
     pub fn contains(&self, host: &str) -> bool {
-        self.matches(&host.to_ascii_lowercase())
+        self.matches(host)
     }
 
     pub fn insert(&mut self, domain: String) -> bool {
@@ -178,7 +183,7 @@ fn parse_ip_set(text: &str) -> HashSet<Ipv4Addr> {
     for line in text.lines() {
         let tok = normalize_domain(line);
         if let Ok(ip) = tok.parse::<Ipv4Addr>() {
-            if !ip.is_unspecified() && !ip.is_loopback() {
+            if !crate::net::is_unsafe_ip(Ipv4Addr::UNSPECIFIED, ip) {
                 ips.insert(ip);
             }
         }
@@ -254,7 +259,13 @@ impl DnsIpCache {
         if map.len() >= IP_CACHE_MAX {
             map.retain(|_, v| now.duration_since(v.updated_at) < IP_CACHE_TTL);
             if map.len() >= IP_CACHE_MAX {
-                map.clear();
+                let mut by_age: Vec<(Ipv4Addr, Instant)> =
+                    map.iter().map(|(&ip, v)| (ip, v.updated_at)).collect();
+                by_age.sort_by_key(|&(_, ts)| ts);
+                let drop_count = (by_age.len() / 2).max(1);
+                for (ip, _) in by_age.into_iter().take(drop_count) {
+                    map.remove(&ip);
+                }
             }
         }
         for &ip in ips {
@@ -382,18 +393,98 @@ impl ListStore {
         lists
     }
 
+    fn sync_current_auto_from_buf(&self, buf: &AutoBuffer) {
+        let mut auto_names = HashSet::new();
+        let mut auto_ips = HashSet::new();
+        for entry in &buf.order {
+            if let Ok(ip) = entry.parse::<Ipv4Addr>() {
+                if !crate::net::is_unsafe_ip(Ipv4Addr::UNSPECIFIED, ip) {
+                    auto_ips.insert(ip);
+                }
+            } else if !entry.is_empty() {
+                auto_names.insert(entry.clone());
+            }
+        }
+        let mut cur = self.current.write().unwrap_or_else(|e| e.into_inner());
+        let mut updated = (**cur).clone();
+        updated.auto = DomainSet { names: auto_names };
+        updated.auto_ips = auto_ips;
+        *cur = Arc::new(updated);
+    }
+
     pub fn reload(&self) -> Arc<DomainLists> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let entries = read_auto_entries(self.dir.join(AUTO_FILE));
-        let members: HashSet<String> = entries.iter().cloned().collect();
+        let disk_entries = read_auto_entries(self.dir.join(AUTO_FILE));
+        let (reconciled, pending_len, evicted_len) = {
+            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            let evicted_set: HashSet<String> = buf.evicted.iter().cloned().collect();
+            let pending_len = buf.pending.len();
+            let evicted_len = buf.evicted.len();
+
+            let mut order = VecDeque::with_capacity(disk_entries.len() + pending_len);
+            let mut members = HashSet::with_capacity(disk_entries.len() + pending_len);
+            for entry in disk_entries {
+                if evicted_set.contains(&entry) {
+                    continue;
+                }
+                if members.insert(entry.clone()) {
+                    order.push_back(entry);
+                }
+            }
+            for item in &buf.pending {
+                if members.insert(item.clone()) {
+                    order.push_back(item.clone());
+                }
+            }
+            while order.len() > AUTO_MAX_ENTRIES {
+                if let Some(old) = order.pop_front() {
+                    members.remove(&old);
+                }
+            }
+            buf.order = order;
+            buf.members = members;
+            let vec: Vec<String> = buf.order.iter().cloned().collect();
+            (vec, pending_len, evicted_len)
+        };
+        let need_write = pending_len > 0 || evicted_len > 0;
+        let write_ok = need_write && self.write_auto_durable(&reconciled).is_ok();
+        let _ = self.reload_snapshot();
+        let lists = {
+            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            if write_ok {
+                let drain_p = pending_len.min(buf.pending.len());
+                buf.pending.drain(..drain_p);
+                let drain_e = evicted_len.min(buf.evicted.len());
+                buf.evicted.drain(..drain_e);
+                buf.last_write = Some(Instant::now());
+            }
+            // Re-apply in-memory auto buffer so concurrent append_auto() calls
+            // are never overwritten by the disk reload_snapshot().
+            self.sync_current_auto_from_buf(&buf);
+            self.current
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+        self.sync_generation.fetch_add(1, Ordering::Relaxed);
+        lists
+    }
+
+    /// Атомарно очищает `autohostlist.txt` и буфер в памяти под `write_lock`.
+    pub fn clear_auto(&self) -> io::Result<()> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_auto_durable(&[])?;
         {
             let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
-            buf.order = entries.into();
-            buf.members = members;
+            buf.order.clear();
+            buf.members.clear();
             buf.pending.clear();
             buf.evicted.clear();
+            buf.last_write = Some(Instant::now());
+            self.sync_current_auto_from_buf(&buf);
         }
-        self.reload_snapshot()
+        self.auto_generation.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn append_auto(&self, host: &str) -> io::Result<bool> {
@@ -410,7 +501,7 @@ impl ListStore {
                 return Ok(false);
             }
             buf.order.push_back(normalized.clone());
-            buf.pending.push(normalized.clone());
+            buf.pending.push(normalized);
             while buf.order.len() > AUTO_MAX_ENTRIES {
                 if let Some(old) = buf.order.pop_front() {
                     buf.members.remove(&old);
@@ -425,14 +516,9 @@ impl ListStore {
             {
                 should_flush = true;
             }
-        }
-
-        // Update in-memory snapshot immediately so routing reacts right away.
-        {
-            let mut cur = self.current.write().unwrap_or_else(|e| e.into_inner());
-            let mut updated = (**cur).clone();
-            updated.auto.names.insert(normalized);
-            *cur = Arc::new(updated);
+            // Update in-memory snapshot while holding `auto_buffer` so concurrent flushes
+            // and evictions stay strictly ordered.
+            self.sync_current_auto_from_buf(&buf);
         }
         self.auto_generation.fetch_add(1, Ordering::Relaxed);
 
@@ -443,20 +529,40 @@ impl ListStore {
     }
 
     fn write_auto_durable(&self, entries: &[String]) -> io::Result<()> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let path = self.dir.join(AUTO_FILE);
         let mut content = entries.join("\n");
         if !content.is_empty() {
             content.push('\n');
         }
-        let tmp = path.with_extension("tmp");
-        {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = self
+            .dir
+            .join(format!(".{AUTO_FILE}.tmp.{pid}.{nanos}.{seq}"));
+        let write_res = (|| -> io::Result<()> {
             use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
             file.write_all(content.as_bytes())?;
             file.flush()?;
             file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
-        fs::rename(&tmp, &path)?;
+        if let Err(err) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
         if let Ok(dir) = std::fs::File::open(self.dir.as_os_str()) {
             let _ = dir.sync_all();
         }
@@ -466,59 +572,98 @@ impl ListStore {
     /// Сбрасывает накопленные записи автосписка на диск (с учётом лимита `AUTO_MAX_ENTRIES`).
     pub fn flush_auto(&self) -> io::Result<()> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (entries, has_changes) = {
-            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let (entries, pending_len, evicted_len) = {
+            let buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
             if buf.pending.is_empty() && buf.evicted.is_empty() {
-                (Vec::new(), false)
+                (Vec::new(), 0usize, 0usize)
             } else {
-                buf.pending.clear();
-                buf.evicted.clear();
-                buf.last_write = Some(Instant::now());
-                (buf.order.iter().cloned().collect::<Vec<_>>(), true)
+                (
+                    buf.order.iter().cloned().collect::<Vec<_>>(),
+                    buf.pending.len(),
+                    buf.evicted.len(),
+                )
             }
         };
-        if !has_changes {
+        if pending_len == 0 && evicted_len == 0 {
             return Ok(());
         }
 
         self.write_auto_durable(&entries)?;
-        self.reload_snapshot();
+        {
+            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            let drain_p = pending_len.min(buf.pending.len());
+            buf.pending.drain(..drain_p);
+            let drain_e = evicted_len.min(buf.evicted.len());
+            buf.evicted.drain(..drain_e);
+            buf.last_write = Some(Instant::now());
+            self.sync_current_auto_from_buf(&buf);
+        }
         Ok(())
     }
 
     /// Объединяет входящий автосписок с локальным, не удаляя локальные записи.
     pub fn merge_auto(&self, incoming: &[String]) -> io::Result<bool> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (entries, added) = {
-            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut next_order, mut next_members, entries, prev_pending_len, added) = {
+            let buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next_order = buf.order.clone();
+            let mut next_members = buf.members.clone();
             let mut added = false;
             for item in incoming {
                 let normalized = normalize_domain(item);
-                if normalized.is_empty() || !buf.members.insert(normalized.clone()) {
+                if normalized.is_empty() {
                     continue;
                 }
-                buf.order.push_back(normalized);
-                while buf.order.len() > AUTO_MAX_ENTRIES {
-                    if let Some(old) = buf.order.pop_front() {
-                        buf.members.remove(&old);
+                if let Ok(ip) = normalized.parse::<Ipv4Addr>() {
+                    if crate::net::is_unsafe_ip(Ipv4Addr::UNSPECIFIED, ip) {
+                        continue;
+                    }
+                }
+                if !next_members.insert(normalized.clone()) {
+                    continue;
+                }
+                next_order.push_back(normalized);
+                while next_order.len() > AUTO_MAX_ENTRIES {
+                    if let Some(old) = next_order.pop_front() {
+                        next_members.remove(&old);
                     }
                 }
                 added = true;
             }
             if !added {
-                (Vec::new(), false)
+                (VecDeque::new(), HashSet::new(), Vec::new(), 0usize, false)
             } else {
-                buf.pending.clear();
-                buf.evicted.clear();
-                buf.last_write = Some(Instant::now());
-                (buf.order.iter().cloned().collect::<Vec<_>>(), true)
+                let entries = next_order.iter().cloned().collect::<Vec<_>>();
+                (next_order, next_members, entries, buf.pending.len(), true)
             }
         };
         if !added {
             return Ok(false);
         }
+
         self.write_auto_durable(&entries)?;
-        self.reload_snapshot();
+        {
+            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            let drain_p = prev_pending_len.min(buf.pending.len());
+            let concurrent_pending: Vec<String> = buf.pending.drain(drain_p..).collect();
+            buf.pending.clear();
+            for item in concurrent_pending {
+                if next_members.insert(item.clone()) {
+                    next_order.push_back(item.clone());
+                    while next_order.len() > AUTO_MAX_ENTRIES {
+                        if let Some(old) = next_order.pop_front() {
+                            next_members.remove(&old);
+                        }
+                    }
+                }
+                buf.pending.push(item);
+            }
+            buf.order = next_order;
+            buf.members = next_members;
+            buf.evicted.clear();
+            buf.last_write = Some(Instant::now());
+            self.sync_current_auto_from_buf(&buf);
+        }
         self.auto_generation.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
@@ -530,25 +675,47 @@ impl ListStore {
 
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let ip_str = ip.to_string();
-        let entries = {
-            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
-            if !buf.members.insert(ip_str.clone()) {
+        let (mut next_order, mut next_members, entries, prev_pending_len) = {
+            let buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            if buf.members.contains(&ip_str) {
                 return Ok(false);
             }
-            buf.order.push_back(ip_str);
-            while buf.order.len() > AUTO_MAX_ENTRIES {
-                if let Some(old) = buf.order.pop_front() {
-                    buf.members.remove(&old);
+            let mut next_order = buf.order.clone();
+            let mut next_members = buf.members.clone();
+            next_members.insert(ip_str.clone());
+            next_order.push_back(ip_str);
+            while next_order.len() > AUTO_MAX_ENTRIES {
+                if let Some(old) = next_order.pop_front() {
+                    next_members.remove(&old);
                 }
             }
-            buf.pending.clear();
-            buf.evicted.clear();
-            buf.last_write = Some(Instant::now());
-            buf.order.iter().cloned().collect::<Vec<_>>()
+            let entries = next_order.iter().cloned().collect::<Vec<_>>();
+            (next_order, next_members, entries, buf.pending.len())
         };
 
         self.write_auto_durable(&entries)?;
-        self.reload_snapshot();
+        {
+            let mut buf = self.auto_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            let drain_p = prev_pending_len.min(buf.pending.len());
+            let concurrent_pending: Vec<String> = buf.pending.drain(drain_p..).collect();
+            buf.pending.clear();
+            for item in concurrent_pending {
+                if next_members.insert(item.clone()) {
+                    next_order.push_back(item.clone());
+                    while next_order.len() > AUTO_MAX_ENTRIES {
+                        if let Some(old) = next_order.pop_front() {
+                            next_members.remove(&old);
+                        }
+                    }
+                }
+                buf.pending.push(item);
+            }
+            buf.order = next_order;
+            buf.members = next_members;
+            buf.evicted.clear();
+            buf.last_write = Some(Instant::now());
+            self.sync_current_auto_from_buf(&buf);
+        }
         self.auto_generation.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
@@ -693,5 +860,39 @@ mod tests {
         assert_eq!(cache.lookup(ip).as_deref(), Some("example.com"));
         assert_eq!(cache.lookup(Ipv4Addr::LOCALHOST), None);
         assert_eq!(cache.ips_for_domain("example.com"), vec![ip]);
+    }
+
+    #[test]
+    fn matches_is_case_insensitive_and_parse_ip_rejects_private() {
+        let set = DomainSet::from_text("Example.COM\n");
+        assert!(set.matches("WWW.EXAMPLE.COM."));
+        assert!(set.contains("Sub.Example.Com"));
+
+        let ips = parse_ip_set("192.168.1.1\n10.66.66.1\n169.254.169.254\n1.1.1.1\n");
+        assert!(ips.contains(&Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!ips.contains(&Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(!ips.contains(&Ipv4Addr::new(10, 66, 66, 1)));
+        assert!(!ips.contains(&Ipv4Addr::new(169, 254, 169, 254)));
+    }
+
+    #[test]
+    fn reload_bumps_sync_generation_and_merge_filters_private_ips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ListStore::new(dir.path()).unwrap();
+        let gen0 = store.sync_generation();
+        store.reload();
+        assert_eq!(store.sync_generation(), gen0 + 1);
+
+        assert!(store
+            .merge_auto(&[
+                "192.168.1.10".into(),
+                "8.8.4.4".into(),
+                "site.example".into()
+            ])
+            .unwrap());
+        let snap = store.snapshot();
+        assert!(!snap.has_auto_ip(Ipv4Addr::new(192, 168, 1, 10)));
+        assert!(snap.has_auto_ip(Ipv4Addr::new(8, 8, 4, 4)));
+        assert!(snap.auto.matches("SITE.EXAMPLE"));
     }
 }

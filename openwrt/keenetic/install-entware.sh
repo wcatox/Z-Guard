@@ -49,8 +49,11 @@ done
 
 echo "==> Installing zguard-client"
 mkdir -p "$STATE_DIR" /opt/bin
-cp "$BIN" /opt/bin/zguard-client
-chmod 755 /opt/bin/zguard-client
+chmod 700 "$STATE_DIR"
+TMP_BIN="/opt/bin/.zguard-client.tmp.$$"
+cp "$BIN" "$TMP_BIN"
+chmod 755 "$TMP_BIN"
+mv -f "$TMP_BIN" /opt/bin/zguard-client
 
 echo "==> Installing init script $INITD/S99zguard"
 cp "$SCRIPT_DIR/S99zguard" "$INITD/S99zguard"
@@ -76,17 +79,29 @@ DPI=1
 # auto-override router DNS in split mode, e.g. /opt/etc/dnsmasq.d/zguard.conf.
 #DNSMASQ_CONF=
 EOF
-	chmod 644 "$CONF"
+	chmod 600 "$CONF"
 fi
 
+chmod 600 "$CONF"
 if [ -n "${ZGUARD_LINK:-}" ]; then
+	case "$ZGUARD_LINK" in
+		zguard://*) ;;
+		*) echo "zguard: invalid ZGUARD_LINK (must start with zguard://)" >&2; exit 1 ;;
+	esac
+	case "$ZGUARD_LINK" in
+		*'
+'*) echo "zguard: invalid ZGUARD_LINK (contains newline)" >&2; exit 1 ;;
+	esac
 	echo "==> Storing ZGUARD_LINK in $CONF (the client imports it on first start)"
-	if grep -q '^LINK=' "$CONF" 2>/dev/null; then
-		tmp="$CONF.tmp"
-		sed "s#^LINK=.*#LINK='$ZGUARD_LINK'#" "$CONF" >"$tmp" && mv "$tmp" "$CONF"
-	else
-		printf "LINK='%s'\n" "$ZGUARD_LINK" >>"$CONF"
-	fi
+	esc_link="$(printf '%s' "$ZGUARD_LINK" | sed "s/'/'\\\\''/g")"
+	tmp="$CONF.tmp.$$"
+	(
+		umask 077
+		grep -v '^LINK=' "$CONF" >"$tmp" 2>/dev/null || true
+		printf "LINK='%s'\n" "$esc_link" >>"$tmp"
+	)
+	chmod 600 "$tmp"
+	mv -f "$tmp" "$CONF"
 fi
 
 # Best-effort autostart hook. Entware's own rc already runs every S?? script at
@@ -100,7 +115,7 @@ fi
 
 if [ "$ENABLE" = "1" ]; then
 	echo "==> Starting Z-Guard"
-	"$INITD/S99zguard" start || true
+	"$INITD/S99zguard" restart || true
 else
 	echo "==> ZGUARD_ENABLE=0, not starting (run: $INITD/S99zguard start)"
 fi

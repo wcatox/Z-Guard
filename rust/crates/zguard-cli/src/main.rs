@@ -67,8 +67,8 @@ async fn run(args: Args) -> Result<()> {
         .await
         .with_context(|| format!("resolve {}:{}", profile.endpoint, profile.port))?;
     let peer_addr: SocketAddr = resolved
-        .next()
-        .ok_or_else(|| anyhow!("no address for {}:{}", profile.endpoint, profile.port))?;
+        .find(|addr| addr.is_ipv4())
+        .ok_or_else(|| anyhow!("no IPv4 address for {}:{}", profile.endpoint, profile.port))?;
 
     let client_secret = StaticSecret::from(decode_key(&profile.wg.client_priv)?);
     let server_pub = PublicKey::from(decode_key(&profile.wg.server_pub)?);
@@ -91,7 +91,8 @@ async fn run(args: Args) -> Result<()> {
         .with_allowed_ip("0.0.0.0/0".parse().context("parse AllowedIPs")?);
     peer.keepalive = Some(profile.wg.keepalive.max(1));
 
-    let factory = ObfsTransportFactory::new(mode, profile.secret.clone(), peer_addr)?;
+    let factory = ObfsTransportFactory::new(mode, profile.secret.clone(), peer_addr)?
+        .with_data_obfs(profile.obfs_data);
     let (mut host, tun_tx, tun_rx) = tun_channel(64, profile.wg.mtu);
 
     println!(
@@ -183,7 +184,7 @@ async fn run_tun(args: Args, profile: Profile) -> Result<()> {
         .unwrap_or(Ipv4Addr::new(10, 66, 66, 1));
 
     println!(
-        "starting Wintun tunnel for {} via {mode:?} (stop the Go client first!)",
+        "starting Wintun tunnel for {} via {mode:?} (stop Z-Guard desktop first if running)",
         profile.name
     );
     let tunnel = zguard_windows::start_tunnel(
@@ -217,12 +218,17 @@ async fn run_tun(args: Args, profile: Profile) -> Result<()> {
 
 #[cfg(windows)]
 async fn run_dpi(args: Args, profile: Profile) -> Result<()> {
-    let vps_ip = profile.endpoint.parse::<Ipv4Addr>().with_context(|| {
-        format!(
-            "profile endpoint {} is not an IPv4 address",
-            profile.endpoint
-        )
-    })?;
+    let vps_ip = match profile.endpoint.parse::<Ipv4Addr>() {
+        Ok(ip) => ip,
+        Err(_) => tokio::net::lookup_host((profile.endpoint.as_str(), profile.port))
+            .await
+            .with_context(|| format!("resolve {}:{}", profile.endpoint, profile.port))?
+            .find_map(|addr| match addr.ip() {
+                std::net::IpAddr::V4(ip) => Some(ip),
+                std::net::IpAddr::V6(_) => None,
+            })
+            .ok_or_else(|| anyhow!("no IPv4 address for {}", profile.endpoint))?,
+    };
     let logs = Arc::new(LogBuffer::new(500));
     let config = zguard_dpi::DpiConfig {
         lists_dir: args.lists_dir.clone(),

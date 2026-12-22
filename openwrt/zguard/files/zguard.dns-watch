@@ -13,14 +13,77 @@ PROG=zguard-client
 INTERVAL="${ZGUARD_DNS_WATCH_INTERVAL:-3}"
 
 uci_get() { uci -q get "zguard.main.$1"; }
-restart_dnsmasq() { [ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true; }
+restart_dnsmasq() { [ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true; }
+
+parse_listen() {
+	local listen host port
+	listen="$(uci_get dns_listen)"
+	listen="${listen:-127.0.0.1:5353}"
+	case "$listen" in
+		\[*\]:*)
+			host="${listen#\[}"
+			host="${host%%\]:*}"
+			port="${listen##*\]:}"
+			[ "$host" = "::" ] && host="::1"
+			;;
+		*:*)
+			host="${listen%:*}"
+			port="${listen##*:}"
+			[ "$host" = "0.0.0.0" ] && host="127.0.0.1"
+			;;
+		*)
+			host="127.0.0.1"
+			port="$listen"
+			;;
+	esac
+	[ -n "$host" ] || host="127.0.0.1"
+	case "$port" in
+		''|*[!0-9]*) port="5353" ;;
+		*)
+			if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+				port="5353"
+			fi
+			;;
+	esac
+	LISTEN_HOST="$host"
+	LISTEN_PORT="$port"
+}
+
+is_dns_ready() {
+	local host="$1" port="$2" phex
+	phex="$(printf '%04X' "$port")"
+	case "$host" in
+		*:*)
+			[ -r /proc/net/udp6 ] || return 0
+			awk -v p=":$phex" 'NR>1 && $4=="07" && substr($2, length($2)-length(p)+1)==p { found=1; exit } END { exit !found }' /proc/net/udp6
+			;;
+		*)
+			[ -r /proc/net/udp ] || return 0
+			awk -v ip="$host" -v phex="$phex" '
+				NR>1 && $4=="07" {
+					split($2, a, ":")
+					if (a[2] != phex) next
+					if (a[1] == "00000000") { found=1; exit }
+					if (split(ip, o, ".") == 4) {
+						le = sprintf("%02X%02X%02X%02X", o[4], o[3], o[2], o[1])
+						be = sprintf("%02X%02X%02X%02X", o[1], o[2], o[3], o[4])
+						if (a[1] == le || a[1] == be) { found=1; exit }
+					} else {
+						found=1; exit
+					}
+				}
+				END { exit !found }
+			' /proc/net/udp
+			;;
+	esac
+}
 
 write_conf() {
-	local listen port
-	listen="$(uci_get dns_listen)"; listen="${listen:-127.0.0.1:5353}"
-	port="${listen##*:}"; [ -n "$port" ] || port="5353"
+	local host="$1" port="$2" tmp
 	mkdir -p /tmp/dnsmasq.d
-	printf 'no-resolv\nserver=127.0.0.1#%s\n' "$port" >"$CONF"
+	tmp="${CONF}.tmp.$$"
+	printf 'no-resolv\nserver=%s#%s\n' "$host" "$port" >"$tmp"
+	mv -f "$tmp" "$CONF"
 	restart_dnsmasq
 }
 
@@ -31,21 +94,23 @@ remove_conf() {
 }
 
 check() {
-	local mode redirect listen port want
-	mode="$(uci_get mode)"; mode="${mode:-split}"
+	local redirect want
 	redirect="$(uci_get dns_redirect)"; redirect="${redirect:-1}"
 
 	want=0
-	[ "$(uci_get enabled)" = "1" ] &&
+	if [ "$(uci_get enabled)" = "1" ] &&
 		pidof "$PROG" >/dev/null 2>&1 &&
-		[ "$redirect" = "1" ] && want=1
+		[ "$redirect" = "1" ]; then
+		parse_listen
+		if is_dns_ready "$LISTEN_HOST" "$LISTEN_PORT"; then
+			want=1
+		fi
+	fi
 
 	if [ "$want" = "1" ]; then
-		listen="$(uci_get dns_listen)"; listen="${listen:-127.0.0.1:5353}"
-		port="${listen##*:}"
 		# (re)apply only on a transition to avoid needless dnsmasq restarts.
-		if [ ! -f "$CONF" ] || ! grep -q "127.0.0.1#$port" "$CONF" 2>/dev/null; then
-			write_conf
+		if [ ! -f "$CONF" ] || ! grep -qxF "server=${LISTEN_HOST}#${LISTEN_PORT}" "$CONF" 2>/dev/null; then
+			write_conf "$LISTEN_HOST" "$LISTEN_PORT"
 		fi
 	else
 		remove_conf

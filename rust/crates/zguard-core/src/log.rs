@@ -20,6 +20,7 @@ impl Default for LogBuffer {
 
 impl LogBuffer {
     pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
         Self {
             lines: Mutex::new(VecDeque::with_capacity(capacity)),
             capacity,
@@ -83,5 +84,14 @@ mod tests {
         logs.log("x");
         logs.clear();
         assert!(logs.is_empty());
+    }
+
+    #[test]
+    fn zero_capacity_is_clamped_to_one() {
+        let logs = LogBuffer::new(0);
+        logs.log("a");
+        logs.log("b");
+        assert_eq!(logs.len(), 1);
+        assert!(logs.snapshot()[0].ends_with("b"));
     }
 }

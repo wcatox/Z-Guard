@@ -6,12 +6,12 @@
 				"zguard"
 			],
 			"file": {
-				"/etc/zguard/*": [
-					"read"
-				],
-				"/tmp/zguard-last.log": [
-					"read"
-				]
+				"/etc/zguard/vpn-domains.txt": [ "read" ],
+				"/etc/zguard/direct-dpi.txt": [ "read" ],
+				"/etc/zguard/autohostlist.txt": [ "read" ],
+				"/etc/zguard/smart-dns-domains.txt": [ "read" ],
+				"/etc/zguard/dpi-config.lua": [ "read" ],
+				"/tmp/zguard-last.log": [ "read" ]
 			},
 			"ubus": {
 				"service": [
@@ -30,9 +30,11 @@
 				"zguard"
 			],
 			"file": {
-				"/etc/zguard/*": [
-					"write"
-				]
+				"/etc/zguard/vpn-domains.txt": [ "write" ],
+				"/etc/zguard/direct-dpi.txt": [ "write" ],
+				"/etc/zguard/autohostlist.txt": [ "write" ],
+				"/etc/zguard/smart-dns-domains.txt": [ "write" ],
+				"/etc/zguard/dpi-config.lua": [ "write" ]
 			},
 			"ubus": {
 				"uci": [

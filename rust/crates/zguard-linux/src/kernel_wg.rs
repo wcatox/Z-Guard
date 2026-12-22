@@ -13,7 +13,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use zguard_core::{ObfsTransportFactory, TransportMode};
 
@@ -37,10 +37,11 @@ const WG_CMD_SET_DEVICE: u8 = 1;
 
 const WGDEVICE_A_IFNAME: u16 = 2;
 const WGDEVICE_A_PRIVATE_KEY: u16 = 3;
-const WGDEVICE_A_FLAGS: u16 = 4;
-const WGDEVICE_A_LISTEN_PORT: u16 = 5;
-const WGDEVICE_A_FWMARK: u16 = 6;
-const WGDEVICE_A_PEERS: u16 = 7 | NLA_F_NESTED;
+// WGDEVICE_A_PUBLIC_KEY = 4 per <uapi/linux/wireguard.h>
+const WGDEVICE_A_FLAGS: u16 = 5;
+const WGDEVICE_A_LISTEN_PORT: u16 = 6;
+const WGDEVICE_A_FWMARK: u16 = 7;
+const WGDEVICE_A_PEERS: u16 = 8 | NLA_F_NESTED;
 
 const WGDEVICE_F_REPLACE_PEERS: u32 = 1;
 
@@ -72,6 +73,13 @@ struct GenlMsghdr {
     cmd: u8,
     version: u8,
     reserved: u16,
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 fn nla_align(len: usize) -> usize {
@@ -128,6 +136,19 @@ impl NlSocket {
             unsafe { libc::close(fd) };
             return Err(io::Error::last_os_error()).context("bind netlink");
         }
+        let tv = libc::timeval {
+            tv_sec: 5,
+            tv_usec: 0,
+        };
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&tv as *const libc::timeval).cast(),
+                mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
         Ok(Self { fd })
     }
 
@@ -152,16 +173,22 @@ impl NlSocket {
 
     fn recv(&self, buf: &mut [u8]) -> Result<usize> {
         let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
-        let mut addr_len = mem::size_of::<libc::sockaddr_nl>() as u32;
-        let ret = unsafe {
-            libc::recvfrom(
-                self.fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-                0,
-                &mut addr as *mut _ as *mut libc::sockaddr,
-                &mut addr_len,
-            )
+        let ret = loop {
+            let mut addr_len = mem::size_of::<libc::sockaddr_nl>() as u32;
+            let r = unsafe {
+                libc::recvfrom(
+                    self.fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    0,
+                    &mut addr as *mut _ as *mut libc::sockaddr,
+                    &mut addr_len,
+                )
+            };
+            if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break r;
         };
         if ret < 0 {
             return Err(io::Error::last_os_error()).context("recvfrom netlink");
@@ -242,16 +269,21 @@ fn get_wireguard_family_id(sock: &NlSocket) -> Result<u16> {
     if resp.len() < NLMSG_HDRLEN {
         bail!("netlink response too short");
     }
-    let nlh = unsafe { &*(resp.as_ptr() as *const NlMsghdr) };
+    let nlh = unsafe { std::ptr::read_unaligned(resp.as_ptr() as *const NlMsghdr) };
     if nlh.nlmsg_type == NLMSG_ERROR {
         if resp.len() < NLMSG_HDRLEN + mem::size_of::<libc::c_int>() {
             bail!("NLMSG_ERROR too short");
         }
-        let err = unsafe { *(resp[NLMSG_HDRLEN..].as_ptr() as *const libc::c_int) };
+        let err = unsafe {
+            std::ptr::read_unaligned(resp[NLMSG_HDRLEN..].as_ptr() as *const libc::c_int)
+        };
         if err < 0 {
             return Err(io::Error::from_raw_os_error(-err)).context("CTRL_CMD_GETFAMILY failed");
         }
         bail!("unexpected NLMSG_ERROR ACK for CTRL_CMD_GETFAMILY");
+    }
+    if resp.len() < NLMSG_HDRLEN + GENL_HDRLEN {
+        bail!("netlink response too short for genl header");
     }
 
     let genl_data = &resp[NLMSG_HDRLEN + GENL_HDRLEN..];
@@ -364,7 +396,7 @@ fn set_device(
 ) -> Result<()> {
     let sock = NlSocket::new()?;
     let family_id = get_wireguard_family_id(&sock)?;
-    let msg = build_set_device_msg(
+    let mut msg = build_set_device_msg(
         family_id,
         ifname,
         priv_key,
@@ -372,7 +404,9 @@ fn set_device(
         listen_port,
         keepalive,
     );
-    sock.send(&msg)?;
+    let send_res = sock.send(&msg);
+    zeroize_bytes(&mut msg);
+    send_res?;
 
     let mut resp = vec![0u8; 4096];
     let n = sock.recv(&mut resp)?;
@@ -381,12 +415,14 @@ fn set_device(
     if resp.len() < NLMSG_HDRLEN {
         bail!("netlink response too short");
     }
-    let nlh = unsafe { &*(resp.as_ptr() as *const NlMsghdr) };
+    let nlh = unsafe { std::ptr::read_unaligned(resp.as_ptr() as *const NlMsghdr) };
     if nlh.nlmsg_type == NLMSG_ERROR {
         if resp.len() < NLMSG_HDRLEN + mem::size_of::<libc::c_int>() {
             bail!("NLMSG_ERROR too short");
         }
-        let err = unsafe { *(resp[NLMSG_HDRLEN..].as_ptr() as *const libc::c_int) };
+        let err = unsafe {
+            std::ptr::read_unaligned(resp[NLMSG_HDRLEN..].as_ptr() as *const libc::c_int)
+        };
         if err < 0 {
             return Err(io::Error::from_raw_os_error(-err)).context("WG_CMD_SET_DEVICE failed");
         }
@@ -443,6 +479,13 @@ impl KernelWgDevice {
             obfs_data,
             vps_endpoint,
         } = cfg;
+        struct PrivKeyGuard<T: AsMut<[u8]>>(T);
+        impl<T: AsMut<[u8]>> Drop for PrivKeyGuard<T> {
+            fn drop(&mut self) {
+                zeroize_bytes(self.0.as_mut());
+            }
+        }
+        let mut priv_key = PrivKeyGuard(priv_key);
         let _ = run_cmd("ip", &["link", "del", "dev", ifname]);
         run_cmd("ip", &["link", "add", "dev", ifname, "type", "wireguard"])?;
 
@@ -480,7 +523,9 @@ impl KernelWgDevice {
             let local_udp = UdpSocket::from_std(socket.into())?;
             let local_port = local_udp.local_addr()?.port();
 
-            set_device(ifname, &priv_key, &server_pub, local_port, keepalive)?;
+            let set_res = set_device(ifname, &priv_key.0, &server_pub, local_port, keepalive);
+            zeroize_bytes(&mut priv_key.0);
+            set_res?;
 
             let (obfs_send, mut obfs_recv) = ObfsTransportFactory::new(mode, secret, vps_endpoint)?
                 .with_data_obfs(obfs_data)
@@ -512,18 +557,20 @@ impl KernelWgDevice {
                                     if n == 0 {
                                         continue;
                                     }
-                                    if src.ip().is_loopback() {
-                                        wg_port_tx.compare_exchange(0, src.port(), Ordering::Release, Ordering::Relaxed).ok();
+                                    if src.ip().is_loopback() && src.port() != 0 {
+                                        wg_port_tx.store(src.port(), Ordering::Release);
                                     }
                                     let pkt = Packet::copy_from(&buf[..n]);
                                     if let Err(e) = obfs_send.send_to(pkt, vps_endpoint).await {
-                                        eprintln!("obfs send error: {e:#}");
-                                        break;
+                                        eprintln!("obfs send error (transient): {e:#}");
+                                        sleep(Duration::from_millis(10)).await;
+                                        continue;
                                     }
                                 }
                                 Err(e) => {
-                                    eprintln!("local_udp recv error: {e:#}");
-                                    break;
+                                    eprintln!("local_udp recv error (transient): {e:#}");
+                                    sleep(Duration::from_millis(10)).await;
+                                    continue;
                                 }
                             }
                         }
@@ -547,20 +594,24 @@ impl KernelWgDevice {
                                     let raw = pkt.as_ref();
                                     let port = wg_port_rx.load(Ordering::Acquire);
                                     if port != 0 {
-                                        if raw.len() >= 32 && matches!(raw[0], 2 | 4) {
+                                        if raw.len() >= 32
+                                            && matches!(&raw[..4], [2, 0, 0, 0] | [4, 0, 0, 0])
+                                        {
                                             handshake_seen_rx.store(true, Ordering::Release);
                                             handshake_rx_rx.notify_waiters();
                                         }
                                         let dst = SocketAddr::from(([127, 0, 0, 1], port));
                                         if let Err(e) = local_udp_rx.send_to(raw, dst).await {
-                                            eprintln!("local_udp send error: {e:#}");
-                                            break;
+                                            eprintln!("local_udp send error (transient): {e:#}");
+                                            sleep(Duration::from_millis(10)).await;
+                                            continue;
                                         }
                                     }
                                 }
                                 Err(e) => {
-                                    eprintln!("obfs recv error: {e:#}");
-                                    break;
+                                    eprintln!("obfs recv error (transient): {e:#}");
+                                    sleep(Duration::from_millis(10)).await;
+                                    continue;
                                 }
                             }
                         }
@@ -589,6 +640,7 @@ impl KernelWgDevice {
     pub async fn wait_handshake(&self, server_ip: Ipv4Addr, max_wait: Duration) -> Result<()> {
         let notified = self.handshake_rx.notified();
         tokio::pin!(notified);
+        notified.as_mut().enable();
 
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_nonblocking(true)?;
@@ -610,9 +662,13 @@ impl KernelWgDevice {
             if !rem_wait.is_zero() {
                 let retry_notified = self.handshake_rx.notified();
                 tokio::pin!(retry_notified);
+                retry_notified.as_mut().enable();
                 let _ = udp
                     .send_to(&[0u8; 1], SocketAddr::from((server_ip, 9)))
                     .await;
+                if self.handshake_seen.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 let _ = timeout(rem_wait, retry_notified).await;
             }
         }
@@ -625,10 +681,20 @@ impl KernelWgDevice {
         }
     }
 
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         let _ = self.stop_tx.send(true);
-        let _ = timeout(Duration::from_secs(2), self.rx_task).await;
-        let _ = timeout(Duration::from_secs(2), self.tx_task).await;
+        if timeout(Duration::from_secs(2), &mut self.rx_task)
+            .await
+            .is_err()
+        {
+            self.rx_task.abort();
+        }
+        if timeout(Duration::from_secs(2), &mut self.tx_task)
+            .await
+            .is_err()
+        {
+            self.tx_task.abort();
+        }
         let _ = run_cmd("ip", &["link", "del", "dev", &self.ifname]);
     }
 }
@@ -690,10 +756,11 @@ mod tests {
         );
 
         assert!(msg.len() >= NLMSG_HDRLEN + GENL_HDRLEN);
-        let nlh = unsafe { &*(msg.as_ptr() as *const NlMsghdr) };
+        let nlh = unsafe { std::ptr::read_unaligned(msg.as_ptr() as *const NlMsghdr) };
         assert_eq!(nlh.nlmsg_type, family_id);
         assert_eq!(nlh.nlmsg_flags, NLM_F_REQUEST | NLM_F_ACK);
-        let genl = unsafe { &*(msg[NLMSG_HDRLEN..].as_ptr() as *const GenlMsghdr) };
+        let genl =
+            unsafe { std::ptr::read_unaligned(msg[NLMSG_HDRLEN..].as_ptr() as *const GenlMsghdr) };
         assert_eq!(genl.cmd, WG_CMD_SET_DEVICE);
         assert_eq!(genl.version, WG_GENL_VERSION);
 

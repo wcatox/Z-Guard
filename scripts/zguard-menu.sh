@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -u
 
+if [ "$(id -u)" -ne 0 ]; then
+    echo "[ERROR] Запусти от root: sudo zguard" >&2
+    exit 1
+fi
+
 BIN="/opt/zguard/zguard-server"
 DATA="/opt/zguard/panel.json"
 CRED="/opt/zguard/panel-credentials.txt"
@@ -84,17 +89,62 @@ while true; do
                 3) MODE="udp_wgobfs" ;;
                 *) MODE="hybrid" ;;
             esac
-            "$BIN" --data "$DATA" --transport "$MODE" --init-only >/dev/null
-            systemctl restart zguard-server.service
-            echo -e "${GREEN}Готово: транспорт ${MODE}${NC}"
+            WAS_ACTIVE=0
+            if systemctl is-active --quiet zguard-server.service 2>/dev/null; then
+                WAS_ACTIVE=1
+                if ! systemctl stop zguard-server.service; then
+                    echo -e "${RED}Не удалось остановить zguard-server.service${NC}"
+                    pause_key
+                    continue
+                fi
+            fi
+            if "$BIN" --data "$DATA" --transport "$MODE" --init-only >/dev/null; then
+                if systemctl start zguard-server.service; then
+                    echo -e "${GREEN}Готово: транспорт ${MODE}${NC}"
+                else
+                    echo -e "${RED}Конфиг обновлён, но не удалось запустить zguard-server.service${NC}"
+                fi
+            else
+                echo -e "${RED}Ошибка смены транспорта${NC}"
+                [ "$WAS_ACTIVE" -eq 1 ] && systemctl start zguard-server.service || true
+            fi
             pause_key
             ;;
         4)
             echo ""
             read -rsp "Новый пароль (мин. 10 символов): " NP </dev/tty
             echo ""
-            if "$BIN" --data "$DATA" --reset-password "$NP"; then
-                echo -e "${GREEN}Пароль обновлён${NC}"
+            if [ "${#NP}" -lt 10 ]; then
+                NP=""
+                echo -e "${RED}Пароль должен быть не короче 10 символов${NC}"
+                pause_key
+                continue
+            fi
+            WAS_ACTIVE=0
+            if systemctl is-active --quiet zguard-server.service 2>/dev/null; then
+                WAS_ACTIVE=1
+                if ! systemctl stop zguard-server.service; then
+                    NP=""
+                    echo -e "${RED}Не удалось остановить zguard-server.service${NC}"
+                    pause_key
+                    continue
+                fi
+            fi
+            if printf '%s\n' "$NP" | "$BIN" --data "$DATA" --reset-password-stdin; then
+                NP=""
+                if [ "$WAS_ACTIVE" -eq 1 ]; then
+                    if systemctl start zguard-server.service; then
+                        echo -e "${GREEN}Пароль обновлён, сервис перезапущен${NC}"
+                    else
+                        echo -e "${RED}Пароль обновлён, но сервис не запустился${NC}"
+                    fi
+                else
+                    echo -e "${GREEN}Пароль обновлён${NC}"
+                fi
+            else
+                NP=""
+                echo -e "${RED}Не удалось обновить пароль${NC}"
+                [ "$WAS_ACTIVE" -eq 1 ] && systemctl start zguard-server.service || true
             fi
             pause_key
             ;;

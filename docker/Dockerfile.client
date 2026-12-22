@@ -11,6 +11,7 @@ WORKDIR /build
 
 COPY rust/Cargo.toml rust/Cargo.lock ./
 COPY rust/crates ./crates
+COPY rust/assets ./assets
 
 RUN cargo build --release --locked -p zguard-linux
 

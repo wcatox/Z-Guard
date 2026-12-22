@@ -24,7 +24,7 @@ set -euo pipefail
 
 REPO="${ZGUARD_REPO:-wcatox/Z-Guard}"
 BIN=""
-LINK=""
+LINK="${ZGUARD_LINK:-}"
 ARCH=""
 WANT_DEPS=1
 
@@ -149,21 +149,23 @@ and rerun with:  --bin rust/target/release/zguard-client"
             "$SUMS_TMP")"
         ACTUAL_SHA="$(sha256sum "$TMP" | awk '{print $1}')"
         if [ -z "$EXPECTED_SHA" ]; then
-            log "[WARN] $SERVICE-linux-$ARCH не найден в SHA256SUMS.txt — пропускаем проверку"
+            die "$SERVICE-linux-$ARCH не найден в SHA256SUMS.txt — установка прервана"
         elif [ "$(echo "$EXPECTED_SHA" | tr '[:upper:]' '[:lower:]')" != "$ACTUAL_SHA" ]; then
             die "SHA-256 скачанного бинарника не совпадает с SHA256SUMS.txt — установка прервана"
         else
             log "[OK] SHA-256 релиза сверен с SHA256SUMS.txt"
         fi
+    elif [ "${ZGUARD_ALLOW_UNSIGNED_INSTALL:-0}" = "1" ]; then
+        log "[WARN] SHA256SUMS.txt в релизе не найден — обход разрешён ZGUARD_ALLOW_UNSIGNED_INSTALL=1"
     else
-        log "[WARN] SHA256SUMS.txt в релизе не найден — целостность бинарника не проверена"
+        die "SHA256SUMS.txt в релизе не найден — установка без проверки целостности запрещена (для обхода: ZGUARD_ALLOW_UNSIGNED_INSTALL=1)"
     fi
     $SUDO install -m 755 "$TMP" "$BIN_DIR/$SERVICE"
     rm -f "$TMP" "$SUMS_TMP"
     trap - EXIT
 fi
 
-$SUDO mkdir -p "$CONF_DIR"
+$SUDO install -d -m 700 "$CONF_DIR"
 $SUDO chmod 700 "$CONF_DIR"
 
 # ------------------------------------------------------------- systemd unit
@@ -196,16 +198,23 @@ SyslogIdentifier=zguard-client
 WantedBy=multi-user.target
 EOF
 fi
+$SUDO tee /etc/sysctl.d/99-zguard-ping.conf >/dev/null <<'EOF'
+net.ipv4.ping_group_range=0 2147483647
+EOF
+$SUDO sysctl -w net.ipv4.ping_group_range="0 2147483647" >/dev/null 2>&1 || true
+
 $SUDO systemctl daemon-reload
 
 # ------------------------------------------------------------- profile
 
 if [ -n "$LINK" ]; then
     step "Importing the link into $PROFILE"
-    # The client writes the profile, then starts the tunnel; the timer stops the
-    # foreground run so systemd owns the connection from now on.
-    $SUDO timeout 15 "$BIN_DIR/$SERVICE" --link "$LINK" --profile "$PROFILE" --lists-dir "$CONF_DIR" \
-        >/dev/null 2>&1 || true
+    # Pass the link via stdin into the root shell environment so it never appears
+    # in /proc/*/cmdline, and use --init-only so no tunnel is started here.
+    printf '%s\n' "$LINK" | $SUDO sh -c \
+        'IFS= read -r ZGUARD_LINK; export ZGUARD_LINK; exec "$1" --init-only --profile "$2" --lists-dir "$3"' \
+        _ "$BIN_DIR/$SERVICE" "$PROFILE" "$CONF_DIR" \
+        || die "failed to import profile — is the link valid?"
     [ -f "$PROFILE" ] || die "profile was not created — is the link valid?"
     $SUDO chmod 600 "$PROFILE"
     log "profile saved: $PROFILE"
@@ -213,8 +222,13 @@ elif [ -f "$PROFILE" ]; then
     log "existing profile kept: $PROFILE"
 else
     log "[info] no profile yet — add one:"
-    log "       $SERVICE --link 'zguard://...' --profile $PROFILE --lists-dir $CONF_DIR"
+    log "       ZGUARD_LINK='zguard://...' $SERVICE --init-only --profile $PROFILE --lists-dir $CONF_DIR"
     log "       or copy your own JSON to $PROFILE"
+fi
+
+if $SUDO systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+    step "Restarting running $SERVICE service"
+    $SUDO systemctl restart "$SERVICE"
 fi
 
 # ------------------------------------------------------------- done

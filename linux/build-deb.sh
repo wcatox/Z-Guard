@@ -166,6 +166,43 @@ Description: Z-Guard obfuscated tunnel client for Linux
  Start it with: systemctl enable --now zguard-client.service
 EOF
 
+cat > "$ROOT/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+
+mkdir -p /etc/zguard
+chmod 700 /etc/zguard
+
+# Allow unprivileged ICMP DGRAM sockets for icmp_cgnat transport.
+if [ -d /etc/sysctl.d ]; then
+    printf 'net.ipv4.ping_group_range=0 2147483647\n' > /etc/sysctl.d/99-zguard-ping.conf
+fi
+sysctl -w net.ipv4.ping_group_range="0 2147483647" >/dev/null 2>&1 || true
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$1" = "configure" ] && systemctl is-active --quiet zguard-client.service 2>/dev/null; then
+        systemctl restart zguard-client.service >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0
+EOF
+
+cat > "$ROOT/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl stop zguard-client.service >/dev/null 2>&1 || true
+    systemctl disable zguard-client.service >/dev/null 2>&1 || true
+fi
+
+exit 0
+EOF
+
+chmod 755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/prerm"
+
 mkdir -p "$OUTDIR"
 DEST="$OUTDIR/${PACKAGE}_${PKG_VERSION}_${ARCH}.deb"
 rm -f "$DEST"

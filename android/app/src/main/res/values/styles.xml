@@ -2,9 +2,9 @@
 <resources>
     <style name="Theme.ZGuard" parent="Theme.Material3.Dark.NoActionBar">
         <item name="android:windowBackground">@color/zg_bg</item>
-        <item name="android:statusBarColor">@color/zg_topbar</item>
-        <item name="android:navigationBarColor">@color/zg_nav</item>
-        <item name="colorPrimary">@color/zg_green</item>
-        <item name="colorSecondary">@color/zg_green</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="colorPrimary">#FFFFFF</item>
+        <item name="colorSecondary">#7B7B7B</item>
     </style>
 </resources>

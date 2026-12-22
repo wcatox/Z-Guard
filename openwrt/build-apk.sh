@@ -35,6 +35,22 @@ if [ "$ARCH" = "all" ]; then
     cp "$SCRIPT_DIR/luci-app-zguard/htdocs/luci-static/resources/view/zguard/zguard.js" \
        "$ROOT/www/luci-static/resources/view/zguard/"
 
+    LUCI_POSTINST="$WORK/luci.post-install"
+    LUCI_POSTRM="$WORK/luci.post-deinstall"
+    cat >"$LUCI_POSTINST" <<'EOF'
+#!/bin/sh
+rm -rf /tmp/luci-modulecache /tmp/luci-indexcache
+[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+[ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd reload >/dev/null 2>&1 || true
+exit 0
+EOF
+    cat >"$LUCI_POSTRM" <<'EOF'
+#!/bin/sh
+rm -rf /tmp/luci-modulecache /tmp/luci-indexcache
+exit 0
+EOF
+    chmod 0755 "$LUCI_POSTINST" "$LUCI_POSTRM"
+
     OUT_FILE="$OUT_DIR/luci-app-zguard-${VERSION}-r1.apk"
     apk mkpkg \
         --info "name:luci-app-zguard" \
@@ -45,6 +61,8 @@ if [ "$ARCH" = "all" ]; then
         --info "origin:zguard" \
         --info "url:https://github.com/wcatox/Z-Guard" \
         --info "depends:zguard luci-base" \
+        --script "post-install:$LUCI_POSTINST" \
+        --script "post-deinstall:$LUCI_POSTRM" \
         --files "$ROOT" \
         --output "$OUT_FILE"
     echo "Built $OUT_FILE"
@@ -53,6 +71,7 @@ else
     ROOT="$WORK/pkg-root"
     mkdir -p "$ROOT/usr/bin" "$ROOT/usr/libexec" "$ROOT/etc/init.d" "$ROOT/etc/config" \
              "$ROOT/etc/zguard" "$ROOT/etc/hotplug.d/iface" "$ROOT/etc/hotplug.d/firewall"
+    chmod 0700 "$ROOT/etc/zguard"
     cp "$BIN_PATH" "$ROOT/usr/bin/zguard-client"
     chmod 0755 "$ROOT/usr/bin/zguard-client"
     cp "$SCRIPT_DIR/zguard/files/zguard.init" "$ROOT/etc/init.d/zguard"
@@ -66,6 +85,25 @@ else
     cp "$SCRIPT_DIR/zguard/files/zguard.hotplug-firewall" "$ROOT/etc/hotplug.d/firewall/95-zguard"
     chmod 0755 "$ROOT/etc/hotplug.d/firewall/95-zguard"
 
+    ZG_POSTINST="$WORK/zguard.post-install"
+    ZG_PRERM="$WORK/zguard.pre-deinstall"
+    cat >"$ZG_POSTINST" <<'EOF'
+#!/bin/sh
+mkdir -p /etc/zguard
+chmod 700 /etc/zguard
+[ -f /etc/config/zguard ] && chmod 600 /etc/config/zguard
+/etc/init.d/zguard enable >/dev/null 2>&1 || true
+[ "$(uci -q get zguard.main.enabled)" = "1" ] && /etc/init.d/zguard restart >/dev/null 2>&1 || true
+exit 0
+EOF
+    cat >"$ZG_PRERM" <<'EOF'
+#!/bin/sh
+/etc/init.d/zguard stop >/dev/null 2>&1 || true
+/etc/init.d/zguard disable >/dev/null 2>&1 || true
+exit 0
+EOF
+    chmod 0755 "$ZG_POSTINST" "$ZG_PRERM"
+
     OUT_FILE="$OUT_DIR/zguard-${VERSION}-r1-${ARCH}.apk"
     apk mkpkg \
         --info "name:zguard" \
@@ -76,6 +114,8 @@ else
         --info "origin:zguard" \
         --info "url:https://github.com/wcatox/Z-Guard" \
         --info "depends:kmod-tun nftables ip-full" \
+        --script "post-install:$ZG_POSTINST" \
+        --script "pre-deinstall:$ZG_PRERM" \
         --files "$ROOT" \
         --output "$OUT_FILE"
     echo "Built $OUT_FILE"

@@ -12,7 +12,7 @@ use gotatun::tun::MtuWatcher;
 mod imp {
     use super::*;
     use std::fs::OpenOptions;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt;
     use std::process::Command;
     use std::sync::Arc;
@@ -52,6 +52,9 @@ mod imp {
 
     /// Create `<ifname>`, assign `address` (CIDR), set `mtu` and bring it up.
     pub fn open_tun(ifname: &str, address: &str, mtu: u16) -> Result<(ClientTunTx, ClientTunRx)> {
+        if !(576..=4000).contains(&mtu) {
+            bail!("invalid TUN MTU {mtu} (expected 576..=4000)");
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -73,10 +76,7 @@ mod imp {
         if ret < 0 {
             return Err(io::Error::last_os_error()).context("ioctl TUNSETIFF");
         }
-        // The fd is owned by `file` up to here; take it into an OwnedFd that the
-        // AsyncFd below registers, so it is closed exactly once.
-        std::mem::forget(file);
-        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let owned = OwnedFd::from(file);
 
         run(
             "ip",
@@ -117,12 +117,18 @@ mod imp {
                 let mut guard = self.fd.writable().await?;
                 match guard.try_io(|inner| {
                     let fd = inner.get_ref().as_raw_fd();
-                    // SAFETY: `slice` is valid for `slice.len()` bytes for the call.
-                    let written = unsafe { libc::write(fd, slice.as_ptr().cast(), slice.len()) };
-                    if written < 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(written as usize)
+                    loop {
+                        // SAFETY: `slice` is valid for `slice.len()` bytes for the call.
+                        let written =
+                            unsafe { libc::write(fd, slice.as_ptr().cast(), slice.len()) };
+                        if written < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                        return Ok(written as usize);
                     }
                 }) {
                     Ok(result) => return result.map(|_| ()),
@@ -142,12 +148,17 @@ mod imp {
                 let mut guard = self.fd.readable().await?;
                 match guard.try_io(|inner| {
                     let fd = inner.get_ref().as_raw_fd();
-                    // SAFETY: `buf` is a live 4096-byte stack buffer.
-                    let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-                    if read < 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(read as usize)
+                    loop {
+                        // SAFETY: `buf` is a live 4096-byte stack buffer.
+                        let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                        if read < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                        return Ok(read as usize);
                     }
                 }) {
                     Ok(Ok(len)) if len > 0 => {
@@ -183,7 +194,6 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use super::*;
-    use anyhow::bail;
     use gotatun::packet::{Ip, Packet, PacketBufPool};
     use gotatun::tun::{IpRecv, IpSend};
 

@@ -1,8 +1,16 @@
 package ru.zguard.app
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 data class SavedProfile(
     val name: String,
@@ -18,12 +26,15 @@ data class AIConfig(
     val useCloudSync: Boolean = true,
     val provider: String = "openrouter",
     val apiKey: String = "",
+    val hasApiKey: Boolean = false,
+    val apiKeyMasked: String = "",
     val baseUrl: String = "https://openrouter.ai/api/v1",
     val model: String = "anthropic/claude-3.5-sonnet",
     val systemPromptTails: String = DEFAULT_TAILS_PROMPT,
     val systemPromptDpi: String = DEFAULT_DPI_PROMPT,
     val systemPromptRoutes: String = DEFAULT_ROUTES_PROMPT,
-    val systemPromptDoctor: String = DEFAULT_DOCTOR_PROMPT
+    val systemPromptDoctor: String = DEFAULT_DOCTOR_PROMPT,
+    val clearApiKey: Boolean = false
 ) {
     companion object {
         const val DEFAULT_TAILS_PROMPT = "You are a precise domain classifier for Z-Guard split-tunneling. Return ONLY strict JSON: {\"service\": \"name\", \"verdict\": \"vpn\"|\"dpi\"|\"junk\", \"dependencies\": [\"api.example.com\"], \"reason\": \"brief reason\"}. Never include root CDNs (googleapis.com, cloudfront.net, cloudflare.com, akamai.net, fastly.net) or .ru domains. No markdown."
@@ -33,11 +44,14 @@ data class AIConfig(
 
         fun fromJson(json: JSONObject?): AIConfig {
             if (json == null) return AIConfig()
+            val key = json.optString("apiKey", "")
             return AIConfig(
                 enabled = json.optBoolean("enabled", false),
                 useCloudSync = json.optBoolean("useCloudSync", true),
                 provider = json.optString("provider", "openrouter"),
-                apiKey = json.optString("apiKey", ""),
+                apiKey = key,
+                hasApiKey = json.optBoolean("hasApiKey", key.isNotBlank()),
+                apiKeyMasked = json.optString("apiKeyMasked", ""),
                 baseUrl = json.optString("baseUrl", "https://openrouter.ai/api/v1"),
                 model = json.optString("model", "anthropic/claude-3.5-sonnet"),
                 systemPromptTails = json.optString("systemPromptTails", DEFAULT_TAILS_PROMPT),
@@ -53,19 +67,95 @@ data class AIConfig(
         put("useCloudSync", useCloudSync)
         put("provider", provider)
         put("apiKey", apiKey)
+        put("hasApiKey", hasApiKey)
+        put("apiKeyMasked", apiKeyMasked)
         put("baseUrl", baseUrl)
         put("model", model)
         put("systemPromptTails", systemPromptTails)
         put("systemPromptDpi", systemPromptDpi)
         put("systemPromptRoutes", systemPromptRoutes)
         put("systemPromptDoctor", systemPromptDoctor)
+        if (clearApiKey) put("clearApiKey", true)
     }
 }
 
 class ZGuardPrefs(ctx: Context) {
     private val sp = ctx.getSharedPreferences("zguard_prefs", Context.MODE_PRIVATE)
 
+    private fun keystoreKey(): SecretKey? = synchronized(KEYSTORE_LOCK) {
+        try {
+            val alias = "zguard_prefs_aes256"
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            (ks.getKey(alias, null) as? SecretKey) ?: run {
+                val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+                kg.init(
+                    KeyGenParameterSpec.Builder(
+                        alias,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build()
+                )
+                kg.generateKey()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun encryptSecret(plain: String): String? {
+        if (plain.isEmpty()) return ""
+        return try {
+            val key = keystoreKey() ?: return null
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(iv.size + ct.size)
+            System.arraycopy(iv, 0, combined, 0, iv.size)
+            System.arraycopy(ct, 0, combined, iv.size, ct.size)
+            "enc1:" + Base64.encodeToString(combined, Base64.NO_WRAP)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun decryptSecret(stored: String): String? {
+        if (!stored.startsWith("enc1:")) return stored
+        return try {
+            val key = keystoreKey() ?: return null
+            val combined = Base64.decode(stored.removePrefix("enc1:"), Base64.NO_WRAP)
+            if (combined.size <= 12) return null
+            val iv = combined.copyOfRange(0, 12)
+            val ct = combined.copyOfRange(12, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun getSecretOrNull(key: String): String? {
+        val raw = sp.getString(key, null) ?: return ""
+        return decryptSecret(raw)
+    }
+
+    private fun getSecret(key: String, default: String = ""): String {
+        val raw = sp.getString(key, null) ?: return default
+        return decryptSecret(raw) ?: default
+    }
+
+    private fun putSecret(key: String, value: String): Boolean {
+        val enc = encryptSecret(value) ?: return false
+        sp.edit().putString(key, enc).apply()
+        return true
+    }
+
     companion object {
+        private val KEYSTORE_LOCK = Any()
         val DEFAULT_TG_DC_SUBNETS = listOf(
             "149.154.160.0/20",
             "91.108.4.0/22",
@@ -79,8 +169,10 @@ class ZGuardPrefs(ctx: Context) {
     }
 
     var activeLink: String
-        get() = sp.getString("link", "").orEmpty()
-        set(v) = sp.edit().putString("link", v.trim()).apply()
+        get() = getSecret("link", "")
+        set(v) {
+            putSecret("link", v.trim())
+        }
 
     var routingMode: String
         get() = sp.getString("routing_mode", "electrovelik").orEmpty().ifBlank { "electrovelik" }
@@ -98,6 +190,18 @@ class ZGuardPrefs(ctx: Context) {
     var autohostlistEnabled: Boolean
         get() = sp.getBoolean("autohostlist_enabled", true)
         set(v) = sp.edit().putBoolean("autohostlist_enabled", v).apply()
+
+    var hideProfileDetails: Boolean
+        get() = sp.getBoolean("hide_profile_details", true)
+        set(v) = sp.edit().putBoolean("hide_profile_details", v).apply()
+
+    var spaceMotionEnabled: Boolean
+        get() = sp.getBoolean("space_motion_enabled", true)
+        set(v) = sp.edit().putBoolean("space_motion_enabled", v).apply()
+
+    var fontDelta: Int
+        get() = sp.getInt("font_delta", 0).coerceIn(-1, 1)
+        set(v) = sp.edit().putInt("font_delta", v.coerceIn(-1, 1)).apply()
 
     var vpnDns: String
         get() = sp.getString("vpn_dns", "1.1.1.1").orEmpty().ifBlank { "1.1.1.1" }
@@ -128,8 +232,10 @@ class ZGuardPrefs(ctx: Context) {
         set(v) = sp.edit().putStringSet("excluded", v).apply()
 
     var aiConfigJson: String
-        get() = sp.getString("ai_config_json", "").orEmpty()
-        set(v) = sp.edit().putString("ai_config_json", v).apply()
+        get() = getSecret("ai_config_json", "")
+        set(v) {
+            putSecret("ai_config_json", v)
+        }
 
     fun getAIConfig(): AIConfig {
         val raw = aiConfigJson
@@ -140,11 +246,32 @@ class ZGuardPrefs(ctx: Context) {
 
     fun saveAIConfig(config: AIConfig) {
         aiConfigJson = config.toJson().toString()
+        if (config.apiKey.isNotBlank()) {
+            saveProviderAiKey(config.provider, config.apiKey)
+        }
     }
 
-    fun getSavedProfiles(): List<SavedProfile> {
-        val raw = sp.getString("profiles_json", "[]").orEmpty()
-        val arr = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
+    fun getProviderAiKey(provider: String): String {
+        val raw = getSecret("ai_provider_keys_json", "{}")
+        val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+        return obj.optString(provider.lowercase(), "")
+    }
+
+    fun saveProviderAiKey(provider: String, key: String) {
+        val p = provider.lowercase()
+        val raw = getSecretOrNull("ai_provider_keys_json") ?: return
+        val obj = try { JSONObject(raw.ifBlank { "{}" }) } catch (_: Exception) { JSONObject() }
+        if (key.isBlank()) {
+            obj.remove(p)
+        } else {
+            obj.put(p, key.trim())
+        }
+        putSecret("ai_provider_keys_json", obj.toString())
+    }
+
+    private fun getSavedProfilesOrNull(): List<SavedProfile>? {
+        val raw = getSecretOrNull("profiles_json") ?: return null
+        val arr = try { JSONArray(raw.ifBlank { "[]" }) } catch (_: Exception) { JSONArray() }
         val out = mutableListOf<SavedProfile>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -160,7 +287,7 @@ class ZGuardPrefs(ctx: Context) {
             )
         }
         if (out.isEmpty() && activeLink.isNotBlank()) {
-            val d = try { JSONObject(ZGuardNative.decodeProfile(activeLink)) } catch (_: Exception) { null }
+            val d = try { JSONObject(ZGuardNative.decodeProfile(activeLink).orEmpty()) } catch (_: Exception) { null }
             if (d != null && d.optBoolean("ok", false)) {
                 val p = SavedProfile(
                     name = d.optString("name", "Z-Guard"),
@@ -170,15 +297,33 @@ class ZGuardPrefs(ctx: Context) {
                     link = activeLink,
                     listsUrl = d.optString("lists_url", "")
                 )
-                saveProfile(p)
+                val migrated = JSONArray().put(JSONObject().apply {
+                    put("name", p.name)
+                    put("endpoint", p.endpoint)
+                    put("port", p.port)
+                    put("transport", p.transport)
+                    put("link", p.link)
+                    put("lists_url", p.listsUrl)
+                })
+                val encList = encryptSecret(migrated.toString())
+                val encLink = encryptSecret(p.link)
+                if (encList != null && encLink != null) {
+                    sp.edit()
+                        .putString("profiles_json", encList)
+                        .putString("link", encLink)
+                        .apply()
+                }
                 return listOf(p)
             }
         }
         return out
     }
 
+    fun getSavedProfiles(): List<SavedProfile> = getSavedProfilesOrNull() ?: emptyList()
+
     fun saveProfile(p: SavedProfile) {
-        val list = getSavedProfiles().filterNot { it.link == p.link }.toMutableList()
+        val current = getSavedProfilesOrNull() ?: return
+        val list = current.filterNot { it.link == p.link }.toMutableList()
         list.add(0, p)
         val arr = JSONArray()
         for (item in list.take(12)) {
@@ -191,11 +336,17 @@ class ZGuardPrefs(ctx: Context) {
                 put("lists_url", item.listsUrl)
             })
         }
-        sp.edit().putString("profiles_json", arr.toString()).putString("link", p.link).apply()
+        val encList = encryptSecret(arr.toString()) ?: return
+        val encLink = encryptSecret(p.link) ?: return
+        sp.edit()
+            .putString("profiles_json", encList)
+            .putString("link", encLink)
+            .apply()
     }
 
     fun removeProfile(link: String) {
-        val list = getSavedProfiles().filterNot { it.link == link }
+        val current = getSavedProfilesOrNull() ?: return
+        val list = current.filterNot { it.link == link }
         val arr = JSONArray()
         for (item in list) {
             arr.put(JSONObject().apply {
@@ -207,9 +358,12 @@ class ZGuardPrefs(ctx: Context) {
                 put("lists_url", item.listsUrl)
             })
         }
-        val ed = sp.edit().putString("profiles_json", arr.toString())
-        if (activeLink == link) {
-            ed.putString("link", list.firstOrNull()?.link ?: "")
+        val encList = encryptSecret(arr.toString()) ?: return
+        val ed = sp.edit().putString("profiles_json", encList)
+        val curLink = getSecretOrNull("link")
+        if (curLink == link) {
+            val encNext = encryptSecret(list.firstOrNull()?.link ?: "") ?: return
+            ed.putString("link", encNext)
         }
         ed.apply()
     }
@@ -230,13 +384,40 @@ class ZGuardPrefs(ctx: Context) {
     private fun parseCidr(cidr: String): Pair<String, Int>? {
         val s = cidr.trim()
         val parts = s.split('/')
+        if (parts.size > 2) return null
         val ip = parts[0].trim()
         val octets = ip.split('.')
-        if (octets.size != 4 || !octets.all { o -> o.toIntOrNull()?.let { it in 0..255 } == true }) {
-            return null
-        }
+        if (octets.size != 4) return null
+        val vals = octets.map { o -> o.toIntOrNull() ?: return null }
+        if (vals.any { it !in 0..255 }) return null
         val prefix = if (parts.size == 2) parts[1].trim().toIntOrNull() ?: return null else 32
-        if (prefix !in 1..32) return null
-        return ip to prefix
+        if (prefix !in 8..32) return null
+
+        val ipU = ((vals[0].toLong() shl 24) or (vals[1].toLong() shl 16) or (vals[2].toLong() shl 8) or vals[3].toLong()) and 0xFFFF_FFFFL
+        val mask = (0xFFFF_FFFFL shl (32 - prefix)) and 0xFFFF_FFFFL
+        val start = ipU and mask
+        val end = start or (mask xor 0xFFFF_FFFFL)
+
+        // Reject any CIDR overlapping private, loopback, CGNAT, link-local, or reserved ranges.
+        val reserved = listOf(
+            0x0000_0000L to 8,  // 0.0.0.0/8
+            0x0A00_0000L to 8,  // 10.0.0.0/8
+            0x6440_0000L to 10, // 100.64.0.0/10
+            0x7F00_0000L to 8,  // 127.0.0.0/8
+            0xA9FE_0000L to 16, // 169.254.0.0/16
+            0xAC10_0000L to 12, // 172.16.0.0/12
+            0xC0A8_0000L to 16, // 192.168.0.0/16
+            0xE000_0000L to 4,  // 224.0.0.0/4
+            0xF000_0000L to 4   // 240.0.0.0/4
+        )
+        for ((rBase, rPref) in reserved) {
+            val rMask = (0xFFFF_FFFFL shl (32 - rPref)) and 0xFFFF_FFFFL
+            val rStart = rBase and rMask
+            val rEnd = rStart or (rMask xor 0xFFFF_FFFFL)
+            if (start <= rEnd && rStart <= end) return null
+        }
+
+        val netIp = "${(start shr 24) and 0xFF}.${(start shr 16) and 0xFF}.${(start shr 8) and 0xFF}.${start and 0xFF}"
+        return netIp to prefix
     }
 }

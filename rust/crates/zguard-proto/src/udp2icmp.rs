@@ -87,8 +87,8 @@ impl IcmpMessage {
     /// Windows raw sockets deliver the IPv4 header, while Unix ping sockets
     /// deliver only the ICMP header. Both forms are accepted.
     pub fn parse(buf: &[u8]) -> Option<Self> {
-        let offset = ipv4_header_len(buf)?;
-        let icmp = buf.get(offset..)?;
+        let (offset, end) = ipv4_header_span(buf)?;
+        let icmp = buf.get(offset..end)?;
         if icmp.len() < ICMP_HEADER_LEN {
             return None;
         }
@@ -108,8 +108,8 @@ impl IcmpMessage {
     /// Zero-copy parse: verifies IPv4 header skip + ICMP checksum and returns
     /// `(icmp_type, code, id, seq, payload_slice)` without cloning the payload.
     pub fn parse_icmp_echo_slice(raw: &[u8]) -> Option<(u8, u8, u16, u16, &[u8])> {
-        let offset = ipv4_header_len(raw)?;
-        let icmp = raw.get(offset..)?;
+        let (offset, end) = ipv4_header_span(raw)?;
+        let icmp = raw.get(offset..end)?;
         if icmp.len() < ICMP_HEADER_LEN {
             return None;
         }
@@ -379,6 +379,14 @@ impl IcmpIdMap {
 
     /// Remember `id` for `key`, refreshing its timestamp.
     pub fn store(&mut self, key: FlowKey, id: u16, now: u64) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.id = id;
+            entry.seen = now;
+            if self.last_purge != Some(now) {
+                self.purge(now);
+            }
+            return;
+        }
         if self.entries.len() >= MAX_ICMP_MAP_ENTRIES {
             self.purge_expired(now);
             if self.entries.len() >= MAX_ICMP_MAP_ENTRIES {
@@ -434,9 +442,9 @@ impl IcmpIdMap {
     }
 }
 
-/// Returns the IPv4 header length when `buf` starts with an IPv4 header, `0`
-/// for a bare ICMP message, or `None` for IPv6/truncated input.
-fn ipv4_header_len(buf: &[u8]) -> Option<usize> {
+/// Returns `(offset, end)` for ICMP payload inside an IPv4 packet, `(0, buf.len())`
+/// for a bare ICMP message, or `None` for IPv6/fragmented/truncated input.
+fn ipv4_header_span(buf: &[u8]) -> Option<(usize, usize)> {
     match buf.first() {
         Some(first) if first >> 4 == 4 => {
             if buf.len() < 20 {
@@ -446,10 +454,22 @@ fn ipv4_header_len(buf: &[u8]) -> Option<usize> {
             if ihl < 20 || ihl > buf.len() {
                 return None;
             }
-            Some(ihl)
+            // Reject fragmented IPv4 packets (MF flag or non-zero fragment offset).
+            let flags_frag = u16::from_be_bytes([buf[6], buf[7]]);
+            if flags_frag & 0x3fff != 0 {
+                return None;
+            }
+            if buf[9] != 1 {
+                return None;
+            }
+            let total_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+            if total_len < ihl || total_len > buf.len() {
+                return None;
+            }
+            Some((ihl, total_len))
         }
         Some(first) if first >> 4 == 6 => None,
-        _ => Some(0),
+        _ => Some((0, buf.len())),
     }
 }
 
@@ -575,6 +595,8 @@ mod tests {
         let packet = IcmpMessage::new(8, 0, 0xabcd, 1, b"abc".to_vec()).to_bytes();
         let mut ip = vec![0u8; 20];
         ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&((20 + packet.len()) as u16).to_be_bytes());
+        ip[9] = 1;
         ip.extend_from_slice(&packet);
 
         let parsed = IcmpMessage::parse(&ip).unwrap();
@@ -638,6 +660,21 @@ mod tests {
     }
 
     #[test]
+    fn id_map_refresh_existing_at_cap_does_not_evict() {
+        let mut map = IcmpIdMap::new(60);
+        for i in 0..MAX_ICMP_MAP_ENTRIES {
+            let key = FlowKey::new([10, 0, 0, 1], [10, 0, 0, 2], i as u16, 51820);
+            map.store(key, i as u16, 1000);
+        }
+        let existing = FlowKey::new([10, 0, 0, 1], [10, 0, 0, 2], 42, 51820);
+        map.store(existing, 0x9999, 1005);
+        assert_eq!(map.len(), MAX_ICMP_MAP_ENTRIES);
+        assert_eq!(map.lookup(&existing, 1005), Some(0x9999));
+        let other = FlowKey::new([10, 0, 0, 1], [10, 0, 0, 2], 0, 51820);
+        assert_eq!(map.lookup(&other, 1005), Some(0));
+    }
+
+    #[test]
     fn encode_icmp_echo_into_writes_checksummed_packet() {
         let mut buf = Vec::new();
         IcmpMessage::encode_icmp_echo_into(&mut buf, ICMP_ECHO_REQUEST, 0, 0x1234, 0x5678, b"test");
@@ -666,6 +703,8 @@ mod tests {
 
         let mut ip = vec![0u8; 20];
         ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&((20 + packet.len()) as u16).to_be_bytes());
+        ip[9] = 1;
         ip.extend_from_slice(&packet);
         let (t, c, id, seq, payload) = IcmpMessage::parse_icmp_echo_slice(&ip).unwrap();
         assert_eq!(

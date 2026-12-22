@@ -11,6 +11,10 @@ WORKDIR /build
 
 COPY rust/Cargo.toml rust/Cargo.lock ./
 COPY rust/crates ./crates
+COPY rust/assets ./assets
+
+ARG ZGUARD_RELEASE_PUBKEY_HEX=""
+ENV ZGUARD_RELEASE_PUBKEY_HEX=${ZGUARD_RELEASE_PUBKEY_HEX}
 
 # Static-ish release build; the workspace keeps LTO on and strips symbols.
 RUN cargo build --release --locked -p zguard-server

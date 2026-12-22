@@ -136,12 +136,23 @@ impl UdpTransportFactory for ObfsTransportFactory {
     ) -> io::Result<(Self::Send, Self::Recv)> {
         match self.config.mode {
             TransportMode::UdpWgobfs => {
+                if !self.config.peer.is_ipv4() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "UDP transport requires an IPv4 peer address",
+                    ));
+                }
                 let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-                let _ = sock.set_reuse_address(true);
+                if params.port != 0 {
+                    let _ = sock.set_reuse_address(true);
+                }
                 configure_socket_buffers(&sock);
                 sock.set_nonblocking(true)?;
                 sock.bind(&SocketAddr::from(([0, 0, 0, 0], params.port)).into())?;
-                let socket = Arc::new(UdpSocket::from_std(sock.into())?);
+                let udp = UdpSocket::from_std(sock.into())?;
+                #[cfg(windows)]
+                disable_udp_connreset(&udp);
+                let socket = Arc::new(udp);
                 Ok((
                     ObfsSend::Udp(UdpObfsSend {
                         socket: socket.clone(),
@@ -159,9 +170,17 @@ impl UdpTransportFactory for ObfsTransportFactory {
                 ))
             }
             TransportMode::IcmpCgnat => {
+                if !self.config.peer.is_ipv4() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ICMP transport requires an IPv4 peer address",
+                    ));
+                }
                 let socket = Arc::new(open_icmp_socket()?);
-                let (tx, rx) = mpsc::channel(ICMP_CHANNEL_CAPACITY);
-                spawn_icmp_reader(socket.clone(), tx);
+                let (rx_tx, rx) = mpsc::channel(ICMP_CHANNEL_CAPACITY);
+                let (tx, tx_rx) = mpsc::channel(ICMP_CHANNEL_CAPACITY);
+                spawn_icmp_reader(socket.clone(), rx_tx)?;
+                spawn_icmp_writer(socket, tx_rx, self.config.peer)?;
 
                 let local_port = if params.port == 0 {
                     random_ephemeral_port()
@@ -170,13 +189,11 @@ impl UdpTransportFactory for ObfsTransportFactory {
                 };
                 Ok((
                     ObfsSend::Icmp(IcmpObfsSend {
-                        socket,
+                        tx,
                         obfs: self.obfs.clone(),
                         peer: self.config.peer,
                         local_port,
                         obfs_data: self.config.obfs_data,
-                        tx_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
-                        icmp_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
                     }),
                     ObfsRecv::Icmp(IcmpObfsRecv {
                         rx,
@@ -245,6 +262,9 @@ impl UdpSend for UdpObfsSend {
             let len = self
                 .obfs
                 .encode_into(packet.as_ref(), self.obfs_data, &mut tx_buf);
+            if len == 0 {
+                return Ok(());
+            }
             let wire = &tx_buf[..len];
 
             if trace_enabled() {
@@ -304,7 +324,23 @@ impl UdpRecv for UdpObfsRecv {
                 }
             }
 
-            let (length, source) = result?;
+            let (length, source) = match result {
+                Ok(pair) => pair,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let bytes = &self.buf[..length];
 
             let Some(len) = self.obfs.open_into(bytes, &mut self.rx_buf) else {
@@ -326,41 +362,43 @@ impl UdpRecv for UdpObfsRecv {
     }
 }
 
-/// ICMP/CGNAT send half.
+/// ICMP/CGNAT send half. Enqueues packets to a dedicated blocking TX thread
+/// so Tokio worker threads never block on raw ICMP `send_to`.
 #[derive(Clone)]
 pub struct IcmpObfsSend {
-    socket: Arc<Socket>,
+    tx: mpsc::Sender<Vec<u8>>,
     obfs: Arc<WgObfs>,
     peer: SocketAddr,
     local_port: u16,
     obfs_data: bool,
-    tx_buf: Arc<Mutex<Vec<u8>>>,
-    icmp_buf: Arc<Mutex<Vec<u8>>>,
 }
 
 impl UdpSend for IcmpObfsSend {
     type SendManyBuf = ();
 
     async fn send_to(&self, packet: Packet, _destination: SocketAddr) -> io::Result<()> {
-        let (result, wg_len, icmp_len) = {
-            let mut tx_buf = self.tx_buf.lock().unwrap_or_else(|e| e.into_inner());
-            let wg_len = self
-                .obfs
-                .encode_into(packet.as_ref(), self.obfs_data, &mut tx_buf);
-            let wg_payload = &tx_buf[..wg_len];
-
-            let mut icmp_buf = self.icmp_buf.lock().unwrap_or_else(|e| e.into_inner());
-            encode_client_icmp_into(
-                &mut icmp_buf,
-                self.local_port,
-                self.peer.port(),
-                wg_payload,
-                true,
-            );
-
-            let address = socket2::SockAddr::from(self.peer);
-            let result = self.socket.send_to(&icmp_buf, &address);
-            (result, wg_len, icmp_buf.len())
+        let mut tx_buf = Vec::with_capacity(packet.as_ref().len() + 64);
+        let wg_len = self
+            .obfs
+            .encode_into(packet.as_ref(), self.obfs_data, &mut tx_buf);
+        if wg_len == 0 {
+            return Ok(());
+        }
+        let mut icmp_packet = Vec::with_capacity(wg_len + 16);
+        encode_client_icmp_into(
+            &mut icmp_packet,
+            self.local_port,
+            self.peer.port(),
+            &tx_buf[..wg_len],
+            true,
+        );
+        let icmp_len = icmp_packet.len();
+        let result = match self.tx.try_send(icmp_packet) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ICMP writer closed",
+            )),
         };
 
         if trace_enabled() {
@@ -376,8 +414,7 @@ impl UdpSend for IcmpObfsSend {
                 result.as_ref().err()
             );
         }
-        result?;
-        Ok(())
+        result
     }
 }
 
@@ -457,10 +494,60 @@ fn open_icmp_socket() -> io::Result<Socket> {
     configure_icmp_socket(socket)
 }
 
+#[cfg(windows)]
+pub(crate) fn disable_udp_connreset(socket: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const u32,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut u8,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut u8,
+            lp_completion_routine: *const u8,
+        ) -> i32;
+    }
+
+    let raw = socket.as_raw_socket() as usize;
+    let enable: u32 = 0;
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            &enable,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+    }
+}
+
 #[cfg(unix)]
 fn open_icmp_socket() -> io::Result<Socket> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))?;
-    configure_icmp_socket(socket)
+    match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
+        Ok(socket) => configure_icmp_socket(socket),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+            ) =>
+        {
+            let raw = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))?;
+            configure_icmp_socket(raw)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -478,11 +565,14 @@ fn configure_icmp_socket(socket: Socket) -> io::Result<Socket> {
     Ok(socket)
 }
 
-fn spawn_icmp_reader(socket: Arc<Socket>, tx: mpsc::Sender<(Vec<u8>, SocketAddr)>) {
+fn spawn_icmp_reader(
+    socket: Arc<Socket>,
+    tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+) -> io::Result<()> {
     std::thread::Builder::new()
         .name("zguard-icmp-rx".to_string())
         .spawn(move || {
-            let mut buf = [MaybeUninit::<u8>::uninit(); 65_536];
+            let mut buf = vec![MaybeUninit::<u8>::uninit(); 65_536];
             loop {
                 match socket.recv_from(&mut buf) {
                     Ok((length, address)) => {
@@ -522,8 +612,29 @@ fn spawn_icmp_reader(socket: Arc<Socket>, tx: mpsc::Sender<(Vec<u8>, SocketAddr)
                     }
                 }
             }
-        })
-        .expect("spawn ICMP reader thread");
+        })?;
+    Ok(())
+}
+
+fn spawn_icmp_writer(
+    socket: Arc<Socket>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    peer: SocketAddr,
+) -> io::Result<()> {
+    let address = socket2::SockAddr::from(peer);
+    std::thread::Builder::new()
+        .name("zguard-icmp-tx".to_string())
+        .spawn(move || {
+            while let Some(icmp_packet) = rx.blocking_recv() {
+                let result = socket.send_to(&icmp_packet, &address);
+                if trace_enabled() {
+                    if let Err(ref e) = result {
+                        eprintln!("[transport] icmp send error to {peer}: {e}");
+                    }
+                }
+            }
+        })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -662,5 +773,36 @@ mod tests {
                 assert_eq!(pkt.as_ref(), exp.as_slice());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn icmp_send_is_nonblocking_and_handles_backpressure() {
+        let peer: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+        let obfs = Arc::new(WgObfs::new("icmp-tx-secret").unwrap());
+        let (tx, mut rx) = mpsc::channel(1);
+        let sender = IcmpObfsSend {
+            tx,
+            obfs,
+            peer,
+            local_port: 41234,
+            obfs_data: false,
+        };
+        let pkt = handshake(HandshakeKind::Initiation);
+        sender
+            .send_to(Packet::copy_from(pkt.as_slice()), peer)
+            .await
+            .unwrap();
+        // Second send hits Full channel -> drops cleanly without blocking.
+        sender
+            .send_to(Packet::copy_from(pkt.as_slice()), peer)
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_ok());
+        drop(rx);
+        let err = sender
+            .send_to(Packet::copy_from(pkt.as_slice()), peer)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }

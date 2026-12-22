@@ -40,13 +40,95 @@ restart_dnsmasq() {
 	return 0
 }
 
+LOG_MAX_BYTES="${LOG_MAX_BYTES:-524288}"
+
+parse_dns_listen() {
+	local listen="${DNS_LISTEN:-127.0.0.1:5353}" host port
+	case "$listen" in
+		\[*\]:*)
+			host="${listen#\[}"
+			host="${host%%\]:*}"
+			port="${listen##*\]:}"
+			[ "$host" = "::" ] && host="::1"
+			;;
+		*:*)
+			host="${listen%:*}"
+			port="${listen##*:}"
+			[ "$host" = "0.0.0.0" ] && host="127.0.0.1"
+			;;
+		*)
+			host="127.0.0.1"
+			port="$listen"
+			;;
+	esac
+	[ -n "$host" ] || host="127.0.0.1"
+	case "$port" in
+		''|*[!0-9]*) port="5353" ;;
+		*) [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || port="5353" ;;
+	esac
+	DNS_HOST="$host"
+	DNS_PORT="$port"
+}
+
+is_dns_ready() {
+	local host="$1" port="$2" phex
+	phex="$(printf '%04X' "$port")"
+	case "$host" in
+		*:*)
+			[ -r /proc/net/udp6 ] || return 0
+			awk -v p=":$phex" 'NR>1 && $4=="07" && substr($2, length($2)-length(p)+1)==p { found=1; exit } END { exit !found }' /proc/net/udp6
+			;;
+		*)
+			[ -r /proc/net/udp ] || return 0
+			awk -v ip="$host" -v phex="$phex" '
+				NR>1 && $4=="07" {
+					split($2, a, ":")
+					if (a[2] != phex) next
+					if (a[1] == "00000000") { found=1; exit }
+					if (split(ip, o, ".") == 4) {
+						le = sprintf("%02X%02X%02X%02X", o[4], o[3], o[2], o[1])
+						be = sprintf("%02X%02X%02X%02X", o[1], o[2], o[3], o[4])
+						if (a[1] == le || a[1] == be) { found=1; exit }
+					} else {
+						found=1; exit
+					}
+				}
+				END { exit !found }
+			' /proc/net/udp
+			;;
+	esac
+}
+
+rotate_log() {
+	[ -f "$LOG" ] || return 0
+	local sz
+	sz=$(wc -c <"$LOG" 2>/dev/null || echo 0)
+	case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+	if [ "$sz" -ge "$LOG_MAX_BYTES" ]; then
+		mv -f "$LOG" "${LOG}.1" 2>/dev/null || : >"$LOG"
+	fi
+}
+
 dns_apply() {
 	[ -n "$DNSMASQ_CONF" ] || return 0
 	[ "$DNS_REDIRECT" = "1" ] || { dns_clear; return 0; }
-	local port
-	port="${DNS_LISTEN##*:}"; [ -n "$port" ] || port="5353"
+	parse_dns_listen
+	local i=0 ready=0
+	while [ "$i" -lt 5 ]; do
+		if is_dns_ready "$DNS_HOST" "$DNS_PORT"; then
+			ready=1
+			break
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ "$ready" != "1" ]; then
+		echo "zguard: DNS proxy ${DNS_HOST}:${DNS_PORT} not ready, skipping dnsmasq override" >&2
+		return 0
+	fi
 	mkdir -p "$(dirname "$DNSMASQ_CONF")"
-	printf 'no-resolv\nserver=127.0.0.1#%s\n' "$port" >"$DNSMASQ_CONF"
+	printf 'no-resolv\nserver=%s#%s\n' "$DNS_HOST" "$DNS_PORT" >"${DNSMASQ_CONF}.tmp.$$"
+	mv -f "${DNSMASQ_CONF}.tmp.$$" "$DNSMASQ_CONF"
 	restart_dnsmasq
 }
 
@@ -59,10 +141,19 @@ dns_clear() {
 
 running_pid() {
 	[ -f "$PIDFILE" ] || return 1
-	local pid
+	local pid comm
 	pid=$(cat "$PIDFILE" 2>/dev/null)
-	[ -n "$pid" ] || return 1
+	case "$pid" in
+		''|*[!0-9]*) return 1 ;;
+	esac
 	kill -0 "$pid" 2>/dev/null || return 1
+	if [ -r "/proc/$pid/comm" ]; then
+		comm=$(cat "/proc/$pid/comm" 2>/dev/null || true)
+		case "$comm" in
+			zguard-client*) ;;
+			*) return 1 ;;
+		esac
+	fi
 	echo "$pid"
 }
 
@@ -82,17 +173,28 @@ start() {
 	sysctl -w net.ipv4.ping_group_range="0 2147483647" >/dev/null 2>&1 || true
 	mkdir -p "$LISTS_DIR" "$(dirname "$LOG")"
 
+	rotate_log
 	set -- --profile "$PROFILE" --lists-dir "$LISTS_DIR" \
 		--ifname "$IFNAME" --mode "$MODE" --dns-listen "$DNS_LISTEN"
-	[ -n "${LINK:-}" ] && set -- "$@" --link "$LINK"
 	[ "$TRANSPORT" != "auto" ] && set -- "$@" --transport "$TRANSPORT"
 	[ "$ENGINE" != "auto" ] && set -- "$@" --engine "$ENGINE"
 	[ -n "$UPSTREAM_DNS" ] && set -- "$@" --upstream-dns "$UPSTREAM_DNS"
 	[ "$ROUTER_NAT" = "1" ] && set -- "$@" --router-nat
 	[ "$DPI" = "1" ] && set -- "$@" --dpi
 
-	nohup "$PROG" "$@" >>"$LOG" 2>&1 &
+	if [ -n "${LINK:-}" ]; then
+		ZGUARD_LINK="$LINK" nohup "$PROG" "$@" >>"$LOG" 2>&1 &
+	else
+		nohup "$PROG" "$@" >>"$LOG" 2>&1 &
+	fi
 	echo $! >"$PIDFILE"
+	sleep 1
+	if ! running_pid >/dev/null; then
+		rm -f "$PIDFILE"
+		dns_clear
+		echo "zguard: failed to start (check $LOG)" >&2
+		return 1
+	fi
 	dns_apply
 	echo "zguard: started (pid $(cat "$PIDFILE"))"
 }

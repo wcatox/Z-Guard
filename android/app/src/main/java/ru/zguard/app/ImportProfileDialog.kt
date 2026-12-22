@@ -1,17 +1,15 @@
 package ru.zguard.app
 
 import android.app.Dialog
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
+import android.graphics.drawable.StateListDrawable
 import android.text.InputType
-import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
-import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
@@ -20,7 +18,6 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import androidx.core.content.ContextCompat
 
 object ImportProfileDialog {
 
@@ -28,153 +25,120 @@ object ImportProfileDialog {
         ctx: Context,
         currentLink: String,
         onSave: (String) -> Unit
-    ) {
+    ): Dialog {
         val dialog = Dialog(ctx)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         dialog.setCancelable(true)
         dialog.setCanceledOnTouchOutside(true)
 
+        val d: (Int) -> Int = { value -> dp(ctx, value) }
+
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(20), dp(20))
-            val bg = GradientDrawable().apply {
-                setColor(Color.parseColor("#181A1D"))
-                setCornerRadius(dp(16).toFloat())
-                setStroke(dp(1), Color.parseColor("#2E3238"))
+            setPadding(d(20), d(20), d(20), d(18))
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = d(22).toFloat()
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {
-                background = bg
-            } else {
-                @Suppress("DEPRECATION")
-                setBackgroundDrawable(bg)
-            }
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-
-        val headerRow = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
 
         val title = TextView(ctx).apply {
-            text = "Импорт ключа / профиля"
-            textSize = 16f
-            setTextColor(Color.parseColor("#EFEFF1"))
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            text = "Импорт профиля"
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#0F0F0F"))
         }
-
-        val closeBtn = TextView(ctx).apply {
-            text = "✕"
-            textSize = 20f
-            setTextColor(Color.parseColor("#9EA3AD"))
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            gravity = Gravity.CENTER
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { dialog.dismiss() }
-            setOnLongClickListener { true }
-            background = createRippleBg(Color.parseColor("#2A2E34"))
-        }
-
-        headerRow.addView(title)
-        headerRow.addView(closeBtn)
-        root.addView(headerRow)
-
         val subtitle = TextView(ctx).apply {
-            text = "Вставьте ссылку zguard://... из панели сервера"
+            text = "Вставьте ссылку zguard:// из панели сервера"
             textSize = 12f
-            setTextColor(Color.parseColor("#9EA3AD"))
-            setPadding(0, dp(8), 0, dp(12))
+            setTextColor(Color.parseColor("#5C5C5C"))
+            setPadding(0, d(2), 0, d(12))
         }
+        root.addView(title)
         root.addView(subtitle)
 
         val input = EditText(ctx).apply {
-            setBackground(createInputBg())
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            setTextColor(Color.parseColor("#EFEFF1"))
             hint = "zguard://..."
-            setHintTextColor(Color.parseColor("#6E737D"))
-            textSize = 12.5f
-            typeface = android.graphics.Typeface.MONOSPACE
-            gravity = Gravity.START or Gravity.TOP
+            setHintTextColor(Color.parseColor("#9A9A9A"))
+            setTextColor(Color.parseColor("#0F0F0F"))
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
             minLines = 3
             maxLines = 5
-            setSingleLine(false)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            if (currentLink.isNotBlank()) {
-                setText(currentLink.trim())
-                setSelection(length())
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            setPadding(d(12), d(10), d(12), d(10))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F2F2F2"))
+                cornerRadius = d(14).toFloat()
+                setStroke(d(1), Color.parseColor("#D5D5D5"))
             }
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            if (currentLink.isNotBlank()) {
+                setText(currentLink)
+            }
         }
-        root.addView(input)
+        root.addView(input, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = d(10) })
 
         val pasteBtn = Button(ctx).apply {
             text = "Вставить из буфера"
-            textSize = 13f
-            setTextColor(Color.parseColor("#EFEFF1"))
-            setAllCaps(false)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, dp(12), 0, 0)
-            }
-            background = createButtonBg(Color.parseColor("#212428"), Color.parseColor("#343942"))
-            isFocusable = true
-            isClickable = true
+            isAllCaps = false
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#0F0F0F"))
+            background = createButtonBg(ctx, Color.parseColor("#F2F2F2"), Color.parseColor("#E0E0E0"))
             setOnClickListener {
-                val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val text = clipboard.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim().orEmpty()
-                if (text.isNotBlank()) {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val text = try {
+                    val clip = cm?.primaryClip
+                    if (clip != null && clip.itemCount > 0) {
+                        clip.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim().orEmpty()
+                    } else {
+                        ""
+                    }
+                } catch (_: Exception) {
+                    ""
+                }
+                if (text.isNotEmpty()) {
                     input.setText(text)
-                    input.setSelection(input.length())
-                    Toast.makeText(ctx, "Вставлено из буфера", Toast.LENGTH_SHORT).show()
+                    input.setSelection(text.length)
                 } else {
                     Toast.makeText(ctx, "Буфер обмена пуст", Toast.LENGTH_SHORT).show()
                 }
             }
         }
-        root.addView(pasteBtn)
+        root.addView(pasteBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            d(42)
+        ).apply { bottomMargin = d(10) })
 
         val btnRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, dp(16), 0, 0)
-            }
+            gravity = Gravity.CENTER_VERTICAL
         }
-
         val cancelBtn = Button(ctx).apply {
             text = "Отмена"
+            isAllCaps = false
             textSize = 13f
-            setTextColor(Color.parseColor("#EFEFF1"))
-            setAllCaps(false)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                setMargins(0, 0, dp(5), 0)
-            }
-            background = createButtonBg(Color.parseColor("#212428"), Color.parseColor("#343942"))
-            isFocusable = true
-            isClickable = true
+            setTextColor(Color.parseColor("#0F0F0F"))
+            background = createButtonBg(ctx, Color.WHITE, Color.parseColor("#EEEEEE"), Color.parseColor("#D5D5D5"))
+            layoutParams = LinearLayout.LayoutParams(0, d(44), 1f).apply { rightMargin = d(5) }
             setOnClickListener { dialog.dismiss() }
         }
-
         val saveBtn = Button(ctx).apply {
             text = "Сохранить"
+            isAllCaps = false
             textSize = 13f
-            setTextColor(Color.parseColor("#09110D"))
-            setAllCaps(false)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                setMargins(dp(5), 0, 0, 0)
-            }
-            background = createButtonBg(Color.parseColor("#10E07A"), Color.parseColor("#0BC469"))
-            isFocusable = true
-            isClickable = true
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = createButtonBg(ctx, Color.parseColor("#0F0F0F"), Color.parseColor("#2A2A2A"))
+            layoutParams = LinearLayout.LayoutParams(0, d(44), 1f).apply { leftMargin = d(5) }
             setOnClickListener {
                 val link = input.text.toString().trim()
                 if (link.isBlank()) {
@@ -185,7 +149,6 @@ object ImportProfileDialog {
                 }
             }
         }
-
         btnRow.addView(cancelBtn)
         btnRow.addView(saveBtn)
         root.addView(btnRow)
@@ -196,26 +159,31 @@ object ImportProfileDialog {
             setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
             setGravity(Gravity.CENTER)
         }
-
         dialog.show()
+        return dialog
     }
 
-    private fun dp(value: Int): Int = (value * android.util.DisplayMetrics().density).toInt()
+    private fun dp(ctx: Context, value: Int): Int =
+        (value * ctx.resources.displayMetrics.density).toInt()
 
-    private fun createInputBg(): GradientDrawable = GradientDrawable().apply {
-        setColor(Color.parseColor("#0F1012"))
-        setCornerRadius(dp(10).toFloat())
-        setStroke(dp(1), Color.parseColor("#2A2E34"))
-    }
-
-    private fun createButtonBg(normal: Int, pressed: Int): GradientDrawable = GradientDrawable().apply {
-        setColor(normal)
-        setCornerRadius(dp(10).toFloat())
-        setStroke(dp(1), Color.parseColor("#343942"))
-    }
-
-    private fun createRippleBg(color: Int): GradientDrawable = GradientDrawable().apply {
-        setColor(color)
-        setCornerRadius(dp(8).toFloat())
+    private fun createButtonBg(
+        ctx: Context,
+        normal: Int,
+        pressed: Int,
+        stroke: Int = Color.TRANSPARENT
+    ): StateListDrawable {
+        val radius = dp(ctx, 13).toFloat()
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), GradientDrawable().apply {
+                setColor(pressed)
+                cornerRadius = radius
+                if (stroke != Color.TRANSPARENT) setStroke(dp(ctx, 1), stroke)
+            })
+            addState(intArrayOf(), GradientDrawable().apply {
+                setColor(normal)
+                cornerRadius = radius
+                if (stroke != Color.TRANSPARENT) setStroke(dp(ctx, 1), stroke)
+            })
+        }
     }
 }

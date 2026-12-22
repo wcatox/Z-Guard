@@ -24,6 +24,7 @@ use super::wire;
 use super::{query_tcp, query_udp, TCP_CONNECT_TIMEOUT, TCP_IO_TIMEOUT};
 
 const BOOTSTRAP_TTL: Duration = Duration::from_secs(300);
+const BOOTSTRAP_CACHE_CAP: usize = 1024;
 const MAX_DOH_BODY: usize = 65_536;
 
 #[derive(Debug, Clone)]
@@ -72,7 +73,8 @@ impl SmartResolver {
             return Ok(ip);
         }
 
-        let query = wire::build_a_query(&host);
+        let query = wire::try_build_query(&host, wire::TYPE_A)
+            .ok_or_else(|| anyhow!("invalid bootstrap hostname"))?;
         for upstream in upstreams {
             match query_udp(*upstream, &query).await {
                 Ok(response) => {
@@ -101,11 +103,19 @@ impl SmartResolver {
     }
 
     fn remember(&self, host: &str, ip: IpAddr) {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        let now = Instant::now();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= BOOTSTRAP_CACHE_CAP {
+            cache.retain(|_, entry| entry.expires > now);
+            if cache.len() >= BOOTSTRAP_CACHE_CAP {
+                cache.clear();
+            }
+        }
+        cache.insert(
             host.to_string(),
             CacheEntry {
                 ip,
-                expires: Instant::now() + BOOTSTRAP_TTL,
+                expires: now + BOOTSTRAP_TTL,
             },
         );
     }
@@ -130,14 +140,19 @@ impl SmartResolver {
             bail!("Smart DNS target is empty");
         }
 
-        if target.starts_with("https://") || target.starts_with("http://") {
+        let is_https =
+            target.len() >= 8 && target.as_bytes()[..8].eq_ignore_ascii_case(b"https://");
+        let is_http = target.len() >= 7 && target.as_bytes()[..7].eq_ignore_ascii_case(b"http://");
+        if is_https || is_http {
             return self.query_doh(target, request, upstreams).await;
         }
 
-        let (target, force_tls) = match target.strip_prefix("tls://") {
-            Some(rest) => (rest, true),
-            None => (target, false),
-        };
+        let (target, force_tls) =
+            if target.len() >= 6 && target.as_bytes()[..6].eq_ignore_ascii_case(b"tls://") {
+                (&target[6..], true)
+            } else {
+                (target, false)
+            };
         let target = target.split('/').next().unwrap_or(target);
         let (host, explicit_port) = split_host_port(target);
 
@@ -203,7 +218,8 @@ impl SmartResolver {
         request: &[u8],
         upstreams: &[SocketAddr],
     ) -> Result<Vec<u8>> {
-        let url = Url::parse(target).with_context(|| format!("parse DoH URL {target}"))?;
+        let safe_target = redact_smart_target(target);
+        let url = Url::parse(target).with_context(|| format!("parse DoH URL {safe_target}"))?;
         let host = url
             .host_str()
             .ok_or_else(|| anyhow!("DoH URL has no host"))?
@@ -214,7 +230,7 @@ impl SmartResolver {
             bail!("unsupported DoH scheme {scheme}");
         }
 
-        let ip = if let Ok(ip) = host.parse::<IpAddr>() {
+        let ip = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
             ip
         } else {
             self.resolve(&host, upstreams).await?
@@ -245,30 +261,38 @@ impl SmartResolver {
                 .map_err(|_| anyhow!("DoH TLS handshake timeout with {host}"))?
                 .with_context(|| format!("DoH TLS handshake with {host}"))?;
 
-            http::request(
-                &mut tls,
-                "POST",
-                &path,
-                &host_header,
-                Some("application/dns-message"),
-                Some("application/dns-message"),
-                request,
-                MAX_DOH_BODY,
+            timeout(
+                TCP_IO_TIMEOUT,
+                http::request(
+                    &mut tls,
+                    "POST",
+                    &path,
+                    &host_header,
+                    Some("application/dns-message"),
+                    Some("application/dns-message"),
+                    request,
+                    MAX_DOH_BODY,
+                ),
             )
-            .await?
+            .await
+            .map_err(|_| anyhow!("DoH I/O timeout with {host}"))??
         } else {
             let mut tcp = tcp;
-            http::request(
-                &mut tcp,
-                "POST",
-                &path,
-                &host_header,
-                Some("application/dns-message"),
-                Some("application/dns-message"),
-                request,
-                MAX_DOH_BODY,
+            timeout(
+                TCP_IO_TIMEOUT,
+                http::request(
+                    &mut tcp,
+                    "POST",
+                    &path,
+                    &host_header,
+                    Some("application/dns-message"),
+                    Some("application/dns-message"),
+                    request,
+                    MAX_DOH_BODY,
+                ),
             )
-            .await?
+            .await
+            .map_err(|_| anyhow!("DoH I/O timeout with {host}"))??
         };
 
         if response.status != 200 {
@@ -277,7 +301,32 @@ impl SmartResolver {
         if response.body.len() < 12 {
             bail!("short DoH response");
         }
+        if request.len() >= 2 && response.body[0..2] != request[0..2] {
+            bail!("DoH transaction ID mismatch");
+        }
         Ok(response.body)
+    }
+}
+
+/// Redact private path/query tokens from DoH URLs before writing logs or errors.
+pub(crate) fn redact_smart_target(target: &str) -> String {
+    let trimmed = target.trim();
+    let Ok(url) = Url::parse(trimmed) else {
+        if let Some(pos) = trimmed.find(['/', '?', '#']) {
+            if trimmed.contains("://") {
+                return format!("{}[REDACTED]", &trimmed[..pos.saturating_add(1)]);
+            }
+            return "<invalid-doh-url>[REDACTED]".to_string();
+        }
+        return trimmed.to_string();
+    };
+    let host = url.host_str().unwrap_or("");
+    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let has_secret_path = (url.path() != "" && url.path() != "/") || url.query().is_some();
+    if has_secret_path {
+        format!("{}://{host}{port}/[REDACTED]", url.scheme())
+    } else {
+        format!("{}://{host}{port}", url.scheme())
     }
 }
 
@@ -293,10 +342,11 @@ fn tls_config(alpn_protocols: Vec<Vec<u8>>) -> Arc<ClientConfig> {
 }
 
 fn server_name(host: &str) -> Result<ServerName<'static>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    let clean = host.trim().trim_matches(['[', ']']);
+    if let Ok(ip) = clean.parse::<IpAddr>() {
         return Ok(ServerName::IpAddress(ip.into()));
     }
-    ServerName::try_from(host.to_string()).map_err(|_| anyhow!("invalid TLS server name {host}"))
+    ServerName::try_from(clean.to_string()).map_err(|_| anyhow!("invalid TLS server name {host}"))
 }
 
 /// Split `host`, `host:port`, `[::1]` or `[::1]:853`.
@@ -338,8 +388,43 @@ mod tests {
     #[test]
     fn builds_ip_and_dns_server_names() {
         assert!(server_name("1.1.1.1").is_ok());
+        assert!(server_name("[::1]").is_ok());
+        assert!(server_name("[2606:4700:4700::1111]").is_ok());
         assert!(server_name("dns.google").is_ok());
         assert!(server_name("bad name").is_err());
+    }
+
+    #[tokio::test]
+    async fn doh_rejects_txid_mismatch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let bad_dns = [0xFFu8; 16];
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    bad_dns.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&bad_dns).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let resolver = SmartResolver::new().unwrap();
+        let mut query = wire::build_a_query("doh.example");
+        query[0] = 0x12;
+        query[1] = 0x34;
+        let err = resolver
+            .forward_smart(&format!("http://{addr}/dns-query"), &query, false, &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("transaction ID"));
     }
 
     #[tokio::test]

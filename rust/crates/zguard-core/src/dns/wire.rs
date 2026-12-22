@@ -72,15 +72,63 @@ pub fn build_a_query(host: &str) -> Vec<u8> {
     build_query(host, TYPE_A)
 }
 
+fn next_txid() -> [u8; 2] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let id = (hasher.finish() as u16).max(1);
+    id.to_be_bytes()
+}
+
+/// Build a recursive query of an arbitrary type, returning `None` if any label
+/// exceeds 63 bytes or the encoded wire name exceeds 255 bytes.
+pub fn try_build_query(host: &str, qtype: u16) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(12 + host.len() + 6);
+    out.extend_from_slice(&next_txid());
+    out.extend_from_slice(&[0x01, 0x00]); // RD
+    out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // QD=1
+
+    let mut wire_len = 1usize; // root zero byte
+    for label in host.trim_end_matches('.').split('.') {
+        if label.is_empty() {
+            continue;
+        }
+        if label.len() > 63 {
+            return None;
+        }
+        wire_len = wire_len.saturating_add(1 + label.len());
+        if wire_len > 255 {
+            return None;
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    if wire_len == 1 {
+        return None;
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&CLASS_IN.to_be_bytes());
+    Some(out)
+}
+
 /// Build a recursive query of an arbitrary type.
 pub fn build_query(host: &str, qtype: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + host.len() + 6);
-    out.extend_from_slice(&[0x12, 0x34, 0x01, 0x00]); // id, RD
+    out.extend_from_slice(&next_txid());
+    out.extend_from_slice(&[0x01, 0x00]); // RD
     out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // QD=1
 
     for label in host.trim_end_matches('.').split('.') {
-        if label.is_empty() || label.len() > 63 {
+        if label.is_empty() {
             continue;
+        }
+        if label.len() > 63 {
+            out.truncate(12);
+            break;
         }
         out.push(label.len() as u8);
         out.extend_from_slice(label.as_bytes());
@@ -171,6 +219,9 @@ pub fn skip_name(msg: &[u8], mut offset: usize) -> Option<usize> {
                 return None;
             }
             return (offset + 2 <= msg.len()).then_some(offset + 2);
+        }
+        if length & 0xc0 != 0 {
+            return None;
         }
         let next = offset.checked_add(1 + length as usize)?;
         if next > msg.len() {
@@ -379,5 +430,13 @@ mod tests {
             resp[ttl_offset + 3],
         ]);
         assert_eq!(ttl, 10);
+    }
+
+    #[test]
+    fn skip_name_rejects_reserved_label_types() {
+        let bad = [0x40u8, b'a', 0x00];
+        assert_eq!(skip_name(&bad, 0), None);
+        let bad2 = [0x80u8, b'a', 0x00];
+        assert_eq!(skip_name(&bad2, 0), None);
     }
 }

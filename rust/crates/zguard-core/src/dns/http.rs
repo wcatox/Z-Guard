@@ -1,9 +1,8 @@
-//! Tiny HTTP/1.1 client used for DoH and panel list sync.
+//! Minimal, hardened HTTP/1.1 client used for DoH, panel list sync, and AI APIs.
 //!
 //! Deliberately minimal: one request per connection, `Content-Length`,
-//! chunked transfer encoding and EOF-delimited bodies. No redirects, no
-//! compression, no HTTP/2. This is enough for the Go panel and public DoH
-//! endpoints, and avoids pulling in a full HTTP stack.
+//! chunked transfer encoding and EOF-delimited bodies. Every line, header block,
+//! chunk header, trailer block, and body is strictly bounded before allocation.
 
 use std::collections::HashMap;
 
@@ -12,6 +11,9 @@ use tokio::io::{
 };
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+const MAX_TRAILER_BYTES: usize = 8 * 1024;
+const MAX_INITIAL_ALLOC: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
@@ -31,6 +33,82 @@ pub enum HttpError {
     Status(u16),
 }
 
+fn has_ctl(value: &str) -> bool {
+    value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+/// Send one HTTP/1.1 request with custom headers and read the bounded response body.
+pub async fn request_with_headers<S>(
+    stream: &mut S,
+    method: &str,
+    path: &str,
+    host: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    max_body: usize,
+) -> Result<HttpResponse, HttpError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if method.is_empty()
+        || path.is_empty()
+        || host.is_empty()
+        || has_ctl(method)
+        || has_ctl(path)
+        || has_ctl(host)
+        || method.bytes().any(|b| b.is_ascii_whitespace())
+        || path.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(HttpError::Protocol("invalid request line or host"));
+    }
+
+    let mut has_user_agent = false;
+    let mut has_content_length = false;
+    let mut has_connection = false;
+    for (k, v) in extra_headers {
+        if k.is_empty()
+            || has_ctl(k)
+            || has_ctl(v)
+            || k.bytes().any(|b| b.is_ascii_whitespace() || b == b':')
+        {
+            return Err(HttpError::Protocol("invalid request header"));
+        }
+        if k.eq_ignore_ascii_case("user-agent") {
+            has_user_agent = true;
+        } else if k.eq_ignore_ascii_case("content-length") {
+            has_content_length = true;
+        } else if k.eq_ignore_ascii_case("connection") {
+            has_connection = true;
+        }
+    }
+
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    if !has_user_agent {
+        head.push_str("User-Agent: zguard/0.1\r\n");
+    }
+    for (k, v) in extra_headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    if !has_content_length && (method == "POST" || !body.is_empty()) {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    if !has_connection {
+        head.push_str("Connection: close\r\n");
+    }
+    head.push_str("\r\n");
+
+    stream.write_all(head.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await?;
+
+    read_response(stream, max_body).await
+}
+
 /// Send one HTTP request and read the response body.
 #[allow(clippy::too_many_arguments)]
 pub async fn request<S>(
@@ -46,26 +124,14 @@ pub async fn request<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
-    head.push_str("User-Agent: zguard/0.1\r\n");
+    let mut headers = Vec::with_capacity(2);
     if let Some(accept) = accept {
-        head.push_str(&format!("Accept: {accept}\r\n"));
+        headers.push(("Accept", accept));
     }
     if let Some(content_type) = content_type {
-        head.push_str(&format!("Content-Type: {content_type}\r\n"));
+        headers.push(("Content-Type", content_type));
     }
-    if method == "POST" || !body.is_empty() {
-        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    head.push_str("Connection: close\r\n\r\n");
-
-    stream.write_all(head.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await?;
-
-    read_response(stream, max_body).await
+    request_with_headers(stream, method, path, host, &headers, body, max_body).await
 }
 
 async fn read_response<S>(stream: &mut S, max_body: usize) -> Result<HttpResponse, HttpError>
@@ -76,13 +142,13 @@ where
     let mut header_bytes = 0usize;
 
     let mut line = String::new();
-    read_line_limited(&mut reader, &mut line, &mut header_bytes).await?;
+    read_header_line(&mut reader, &mut line, &mut header_bytes).await?;
     let status = parse_status(&line)?;
 
     let mut headers: HashMap<String, String> = HashMap::new();
     loop {
         line.clear();
-        read_line_limited(&mut reader, &mut line, &mut header_bytes).await?;
+        read_header_line(&mut reader, &mut line, &mut header_bytes).await?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -106,9 +172,7 @@ where
         if length > max_body {
             return Err(HttpError::TooLarge);
         }
-        let mut body = vec![0u8; length];
-        reader.read_exact(&mut body).await?;
-        body
+        read_exact_incremental(&mut reader, length).await?
     } else {
         read_to_end_limited(&mut reader, max_body).await?
     };
@@ -129,7 +193,47 @@ fn parse_status(line: &str) -> Result<u16, HttpError> {
         .map_err(|_| HttpError::Protocol("bad status code"))
 }
 
-async fn read_line_limited<R>(
+/// Read a single LF-terminated line while strictly enforcing `max_bytes` before allocation.
+async fn read_line_bounded<R>(
+    reader: &mut R,
+    line: &mut String,
+    max_bytes: usize,
+) -> Result<usize, HttpError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    line.clear();
+    let mut raw = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if raw.is_empty() {
+                return Err(HttpError::Protocol("unexpected eof"));
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if raw.len().saturating_add(take) > max_bytes {
+                return Err(HttpError::TooLarge);
+            }
+            raw.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = available.len();
+        if raw.len().saturating_add(take) > max_bytes {
+            return Err(HttpError::TooLarge);
+        }
+        raw.extend_from_slice(available);
+        reader.consume(take);
+    }
+    let len = raw.len();
+    *line = String::from_utf8_lossy(&raw).into_owned();
+    Ok(len)
+}
+
+async fn read_header_line<R>(
     reader: &mut R,
     line: &mut String,
     header_bytes: &mut usize,
@@ -137,16 +241,32 @@ async fn read_line_limited<R>(
 where
     R: AsyncBufRead + Unpin,
 {
-    line.clear();
-    let read = reader.read_line(line).await?;
-    if read == 0 {
-        return Err(HttpError::Protocol("unexpected eof"));
-    }
-    *header_bytes = header_bytes.saturating_add(read);
-    if *header_bytes > MAX_HEADER_BYTES {
+    let remaining = MAX_HEADER_BYTES.saturating_sub(*header_bytes);
+    if remaining == 0 {
         return Err(HttpError::TooLarge);
     }
+    let read = read_line_bounded(reader, line, remaining).await?;
+    *header_bytes = header_bytes.saturating_add(read);
     Ok(())
+}
+
+async fn read_exact_incremental<R>(reader: &mut R, length: usize) -> Result<Vec<u8>, HttpError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut body = Vec::with_capacity(length.min(MAX_INITIAL_ALLOC));
+    let mut buf = [0u8; 8192];
+    let mut left = length;
+    while left > 0 {
+        let want = left.min(buf.len());
+        let n = reader.read(&mut buf[..want]).await?;
+        if n == 0 {
+            return Err(HttpError::Protocol("unexpected eof in body"));
+        }
+        body.extend_from_slice(&buf[..n]);
+        left -= n;
+    }
+    Ok(body)
 }
 
 async fn read_chunked<R>(reader: &mut R, max_body: usize) -> Result<Vec<u8>, HttpError>
@@ -154,22 +274,36 @@ where
     R: AsyncBufRead + Unpin,
 {
     let mut body = Vec::new();
+    let mut scratch = [0u8; 8192];
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 {
-            return Err(HttpError::Protocol("unexpected eof in chunk size"));
+        match read_line_bounded(reader, &mut line, MAX_CHUNK_LINE_BYTES).await {
+            Ok(_) => {}
+            Err(HttpError::Protocol("unexpected eof")) => {
+                return Err(HttpError::Protocol("unexpected eof in chunk size"));
+            }
+            Err(err) => return Err(err),
         }
         let size_text = line.trim().split(';').next().unwrap_or("");
         let size = usize::from_str_radix(size_text, 16)
             .map_err(|_| HttpError::Protocol("bad chunk size"))?;
         if size == 0 {
-            // Consume optional trailers.
+            // Consume optional trailers with a strict total byte cap.
+            let mut trailer_bytes = 0usize;
             loop {
-                let mut trailer = String::new();
-                let read = reader.read_line(&mut trailer).await?;
-                if read == 0 || trailer.trim().is_empty() {
-                    break;
+                let remaining = MAX_TRAILER_BYTES.saturating_sub(trailer_bytes);
+                if remaining == 0 {
+                    return Err(HttpError::TooLarge);
+                }
+                match read_line_bounded(reader, &mut line, remaining).await {
+                    Ok(read) => {
+                        trailer_bytes = trailer_bytes.saturating_add(read);
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    Err(HttpError::Protocol("unexpected eof")) => break,
+                    Err(err) => return Err(err),
                 }
             }
             break;
@@ -178,9 +312,16 @@ where
         if size > remaining {
             return Err(HttpError::TooLarge);
         }
-        let mut chunk = vec![0u8; size];
-        reader.read_exact(&mut chunk).await?;
-        body.extend_from_slice(&chunk);
+        let mut left = size;
+        while left > 0 {
+            let want = left.min(scratch.len());
+            let n = reader.read(&mut scratch[..want]).await?;
+            if n == 0 {
+                return Err(HttpError::Protocol("unexpected eof in chunk"));
+            }
+            body.extend_from_slice(&scratch[..n]);
+            left -= n;
+        }
 
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).await?;
@@ -215,13 +356,13 @@ mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncReadExt};
 
-    async fn serve_once(response: &'static [u8]) -> tokio::io::DuplexStream {
-        let (client, mut server) = duplex(8192);
+    async fn serve_once(response: Vec<u8>) -> tokio::io::DuplexStream {
+        let (client, mut server) = duplex(16 * 1024);
         tokio::spawn(async move {
             let mut scratch = [0u8; 1024];
             let _ = server.read(&mut scratch).await;
-            server.write_all(response).await.unwrap();
-            server.shutdown().await.unwrap();
+            let _ = server.write_all(&response).await;
+            let _ = server.shutdown().await;
         });
         client
     }
@@ -229,7 +370,8 @@ mod tests {
     #[tokio::test]
     async fn reads_content_length_body() {
         let mut client = serve_once(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nbody",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nbody"
+                .to_vec(),
         )
         .await;
 
@@ -252,7 +394,7 @@ mod tests {
     #[tokio::test]
     async fn reads_chunked_body() {
         let mut client = serve_once(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n".to_vec(),
         )
         .await;
 
@@ -273,7 +415,7 @@ mod tests {
 
     #[tokio::test]
     async fn reads_eof_delimited_body() {
-        let mut client = serve_once(b"HTTP/1.1 200 OK\r\n\r\nuntil-eof").await;
+        let mut client = serve_once(b"HTTP/1.1 200 OK\r\n\r\nuntil-eof".to_vec()).await;
         let resp = request(&mut client, "GET", "/", "example", None, None, b"", 1024)
             .await
             .unwrap();
@@ -282,14 +424,14 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_bad_status_and_large_body() {
-        let mut client = serve_once(b"NOT-HTTP\r\n\r\n").await;
+        let mut client = serve_once(b"NOT-HTTP\r\n\r\n".to_vec()).await;
         assert!(matches!(
             request(&mut client, "GET", "/", "h", None, None, b"", 1024).await,
             Err(HttpError::Protocol(_))
         ));
 
         let mut client =
-            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789").await;
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789".to_vec()).await;
         assert!(matches!(
             request(&mut client, "GET", "/", "h", None, None, b"", 4).await,
             Err(HttpError::TooLarge)
@@ -298,9 +440,48 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_huge_chunk_header_without_allocating() {
-        let huge_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFF\r\n";
+        let huge_chunk =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFF\r\n".to_vec();
         let mut client = serve_once(huge_chunk).await;
         let result = request(&mut client, "GET", "/", "h", None, None, b"", 1024).await;
         assert!(matches!(result, Err(HttpError::TooLarge)));
+    }
+
+    #[tokio::test]
+    async fn rejects_unbounded_header_line_without_newline() {
+        let mut payload = b"HTTP/1.1 200 OK\r\nX-Spam: ".to_vec();
+        payload.extend(std::iter::repeat_n(b'A', MAX_HEADER_BYTES + 1024));
+        let mut client = serve_once(payload).await;
+        let result = request(&mut client, "GET", "/", "h", None, None, b"", 1024).await;
+        assert!(matches!(result, Err(HttpError::TooLarge)));
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_chunk_trailers() {
+        let mut payload = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();
+        for _ in 0..400 {
+            payload.extend_from_slice(b"X-Trailer: 0123456789abcdef0123456789abcdef\r\n");
+        }
+        payload.extend_from_slice(b"\r\n");
+        let mut client = serve_once(payload).await;
+        let result = request(&mut client, "GET", "/", "h", None, None, b"", 1024).await;
+        assert!(matches!(result, Err(HttpError::TooLarge)));
+    }
+
+    #[tokio::test]
+    async fn rejects_crlf_injection_in_request() {
+        let (mut client, _server) = duplex(1024);
+        let res = request(
+            &mut client,
+            "GET",
+            "/ok\r\nEvil: 1",
+            "example.com",
+            None,
+            None,
+            b"",
+            1024,
+        )
+        .await;
+        assert!(matches!(res, Err(HttpError::Protocol(_))));
     }
 }

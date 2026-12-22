@@ -28,7 +28,12 @@ pub const MAX_TCP_RESPONSE: usize = 65535;
 
 /// Forward a raw DNS message over UDP.
 pub async fn query_udp(server: SocketAddr, request: &[u8]) -> Result<Vec<u8>> {
-    let socket = UdpSocket::bind(("0.0.0.0", 0))
+    let bind_addr: SocketAddr = if server.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    };
+    let socket = UdpSocket::bind(bind_addr)
         .await
         .context("bind UDP DNS socket")?;
     socket
@@ -37,12 +42,28 @@ pub async fn query_udp(server: SocketAddr, request: &[u8]) -> Result<Vec<u8>> {
         .with_context(|| format!("connect UDP DNS {server}"))?;
     socket.send(request).await.context("send UDP DNS query")?;
 
+    let expected_txid = (request.len() >= 2).then(|| [request[0], request[1]]);
+    let deadline = tokio::time::Instant::now() + UDP_TIMEOUT;
     let mut buf = vec![0u8; MAX_UDP_RESPONSE];
-    let n = timeout(UDP_TIMEOUT, socket.recv(&mut buf))
-        .await
-        .map_err(|_| anyhow!("UDP DNS timeout from {server}"))?
-        .context("recv UDP DNS response")?;
-    Ok(buf[..n].to_vec())
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("UDP DNS timeout from {server}");
+        }
+        let n = timeout(remaining, socket.recv(&mut buf))
+            .await
+            .map_err(|_| anyhow!("UDP DNS timeout from {server}"))?
+            .context("recv UDP DNS response")?;
+        if n < 12 {
+            continue;
+        }
+        if let Some(txid) = expected_txid {
+            if buf[0..2] != txid {
+                continue;
+            }
+        }
+        return Ok(buf[..n].to_vec());
+    }
 }
 
 /// Forward a raw DNS message over TCP (2-byte length prefix).

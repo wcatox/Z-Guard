@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach binaries to (e.g. v2.5.0)"
+        description: "Release tag to attach binaries to (e.g. v2.7.0)"
         required: true
-        default: "v2.5.0"
+        default: "v2.7.0"
+      allow_unsigned:
+        description: "Allow publishing release without Ed25519 signature (manual override)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -21,12 +26,20 @@ jobs:
     steps:
       - name: Resolve tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
           fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9._-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
@@ -55,8 +68,8 @@ jobs:
       - name: Ensure GitHub Release exists
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
 
   build-server:
@@ -73,12 +86,20 @@ jobs:
     steps:
       - name: Resolve tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
           fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9._-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
@@ -95,9 +116,10 @@ jobs:
       - name: Upload zguard-server to Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          FILE="zguard-server-linux-${{ matrix.arch }}"
+          FILE="zguard-server-linux-${ARCH}"
           cp rust/target/release/zguard-server "$FILE"
           chmod +x "$FILE"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
@@ -117,12 +139,20 @@ jobs:
     steps:
       - name: Resolve tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
           fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9._-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
@@ -137,13 +167,14 @@ jobs:
       - name: Package .deb and upload
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           VER="${TAG#v}"
-          BIN="zguard-client-linux-${{ matrix.arch }}"
+          BIN="zguard-client-linux-${ARCH}"
           cp rust/target/release/zguard-client "$BIN"
           chmod +x "$BIN"
-          bash linux/build-deb.sh -v "$VER" -a "${{ matrix.arch }}" -b "$BIN" -o out-deb
+          bash linux/build-deb.sh -v "$VER" -a "$ARCH" -b "$BIN" -o out-deb
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
           gh release upload "$TAG" "$BIN" out-deb/*.deb --clobber
 
@@ -153,12 +184,20 @@ jobs:
     steps:
       - name: Resolve tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
           fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9._-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
@@ -204,8 +243,9 @@ jobs:
           done
 
       - name: Package .ipk (OpenWrt 23.05 / 24.10)
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           VER="${TAG#v}"
           mkdir -p out-openwrt
           sh openwrt/build-ipk.sh -l -v "$VER" -o out-openwrt
@@ -216,25 +256,26 @@ jobs:
 
       - name: Package .apk (OpenWrt 25.x / snapshot)
         continue-on-error: true
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           VER="${TAG#v}"
-          docker run --rm -v "$PWD:/work" -w /work alpine:edge sh -c '
+          docker run --rm -e VER="$VER" -v "$PWD:/work" -w /work alpine:edge sh -c '
             set -e
             apk add --no-cache bash apk-tools >/dev/null
             apk mkpkg --help >/dev/null 2>&1 || exit 1
-            bash openwrt/build-apk.sh "'"$VER"'" all - out-openwrt
+            bash openwrt/build-apk.sh "$VER" all - out-openwrt
             for f in openwrt-bins/zguard-client-*; do
               ARCH="${f##*zguard-client-}"
-              bash openwrt/build-apk.sh "'"$VER"'" "$ARCH" "$f" out-openwrt
+              bash openwrt/build-apk.sh "$VER" "$ARCH" "$f" out-openwrt
             done
           '
 
       - name: Upload OpenWrt .ipk and .apk packages to Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
           FILES=$(ls out-openwrt/*.ipk out-openwrt/*.apk 2>/dev/null || true)
           [ -n "$FILES" ] && gh release upload "$TAG" $FILES --clobber
@@ -247,12 +288,20 @@ jobs:
       - name: Resolve tag
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
           fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9._-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
@@ -288,9 +337,11 @@ jobs:
 
       - name: Package Z-Guard-windows-x64.zip
         shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $ver = $tag -replace '^v', ''
+          $ErrorActionPreference = "Stop"
+          $ver = $env:TAG -replace '^v', ''
           $stage = "stage-windows"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           # Only the app binary + required drivers; never personal configs.
@@ -303,10 +354,11 @@ jobs:
 
       - name: Build Windows installer (Inno Setup)
         shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $ver = $tag -replace '^v', ''
+          $ver = $env:TAG -replace '^v', ''
           $stage = "stage-windows"
           $ico = Get-ChildItem -Path "rust/target/release/build" -Filter "zguard.ico" -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $ico) { throw "zguard.ico not found in Cargo build output" }
@@ -335,8 +387,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           VER="${TAG#v}"
           ZIP="Z-Guard-${VER}-windows-x64.zip"
           SETUP="Z-Guard-${VER}-windows-x64-setup.exe"
@@ -350,12 +402,20 @@ jobs:
     steps:
       - name: Resolve tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
           fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9._-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
@@ -400,14 +460,24 @@ jobs:
         working-directory: android
         run: gradle assembleRelease --no-daemon
 
-      - name: Upload Android APK to Release
+      - name: Verify and upload Android APK to Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           VER="${TAG#v}"
           APK="$(ls android/app/build/outputs/apk/release/*.apk 2>/dev/null | head -n1)"
           [ -n "$APK" ] || { echo "no APK produced" >&2; exit 1; }
+          case "$APK" in
+            *-unsigned.apk)
+              echo "ERROR: refusing to publish unsigned APK ($APK). Configure ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PROPS secrets." >&2
+              exit 1
+              ;;
+          esac
+          APKSIGNER="$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK"
+          fi
           OUT="Z-Guard-${VER}-android.apk"
           cp "$APK" "$OUT"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Z-Guard $TAG" --notes "Release $TAG" || true
@@ -420,12 +490,20 @@ jobs:
     steps:
       - name: Resolve tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
           fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9._-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
@@ -434,10 +512,11 @@ jobs:
       - name: Download all release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           mkdir -p assets
-          gh release download "$TAG" -R "${{ github.repository }}" -D assets
+          gh release download "$TAG" -R "$REPO" -D assets
           cp scripts/zguard-menu.sh assets/zguard-menu.sh
           rm -f assets/SHA256SUMS.txt assets/SHA256SUMS.txt.sig assets/zguard-release.pub
 
@@ -449,26 +528,41 @@ jobs:
       - name: Sign SHA256SUMS.txt (Ed25519)
         env:
           ZGUARD_RELEASE_SIGNING_KEY: ${{ secrets.ZGUARD_RELEASE_SIGNING_KEY }}
+          ALLOW_UNSIGNED: ${{ github.event.inputs.allow_unsigned }}
         run: |
-          if [ -n "$ZGUARD_RELEASE_SIGNING_KEY" ]; then
-            if printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | grep -q -- "-----BEGIN"; then
-              printf '%s\n' "$ZGUARD_RELEASE_SIGNING_KEY" | tr -d '\r' > signing-key.pem
-            else
-              printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | tr -d '\r\n ' | base64 -d > signing-key.pem
+          if [ -z "$ZGUARD_RELEASE_SIGNING_KEY" ]; then
+            if [ "$ALLOW_UNSIGNED" = "true" ]; then
+              echo "WARNING: ZGUARD_RELEASE_SIGNING_KEY is empty — publishing unsigned release by manual override" >&2
+              exit 0
             fi
-            openssl pkey -in signing-key.pem -pubout -out zguard-release.pub
-            openssl pkeyutl -sign -inkey signing-key.pem -rawin \
-              -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
-            rm -f signing-key.pem
+            echo "ERROR: ZGUARD_RELEASE_SIGNING_KEY secret is not configured — refusing to publish unsigned release" >&2
+            exit 1
           fi
+          if printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | grep -q -- "-----BEGIN"; then
+            printf '%s\n' "$ZGUARD_RELEASE_SIGNING_KEY" | tr -d '\r' > signing-key.pem
+          else
+            printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | tr -d '\r\n ' | base64 -d > signing-key.pem
+          fi
+          chmod 600 signing-key.pem
+          openssl pkey -in signing-key.pem -pubout -out zguard-release.pub
+          openssl pkeyutl -sign -inkey signing-key.pem -rawin \
+            -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+          rm -f signing-key.pem
 
       - name: Upload SHA256SUMS + signature to Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+          ALLOW_UNSIGNED: ${{ github.event.inputs.allow_unsigned }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 || gh release create "$TAG" -R "${{ github.repository }}" --title "Z-Guard $TAG" --notes "Release $TAG" || true
-          FILES="SHA256SUMS.txt assets/zguard-menu.sh"
-          [ -f zguard-release.pub ] && FILES="$FILES zguard-release.pub"
-          [ -f SHA256SUMS.txt.sig ] && FILES="$FILES SHA256SUMS.txt.sig"
-          gh release upload "$TAG" -R "${{ github.repository }}" $FILES --clobber
+          gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || gh release create "$TAG" -R "$REPO" --title "Z-Guard $TAG" --notes "Release $TAG" || true
+          FILES=(SHA256SUMS.txt assets/zguard-menu.sh)
+          [ -f zguard-release.pub ] && FILES+=(zguard-release.pub)
+          if [ -f SHA256SUMS.txt.sig ]; then
+            FILES+=(SHA256SUMS.txt.sig)
+          elif [ "$ALLOW_UNSIGNED" != "true" ]; then
+            echo "ERROR: SHA256SUMS.txt.sig missing" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" -R "$REPO" "${FILES[@]}" --clobber

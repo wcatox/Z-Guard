@@ -52,6 +52,10 @@ start_service() {
 	transport="$(sanitize_param "$(uci_get transport)")"; transport="${transport:-auto}"
 	engine="$(sanitize_param "$(uci_get engine)")"; engine="${engine:-auto}"
 	ifname="$(sanitize_param "$(uci_get ifname)")"; ifname="${ifname:-zg0}"
+	case "$ifname" in
+		-*|*[!A-Za-z0-9_.-]*) ifname="zg0" ;;
+	esac
+	[ "${#ifname}" -le 15 ] || ifname="zg0"
 	dns_listen="$(sanitize_param "$(uci_get dns_listen)")"; dns_listen="${dns_listen:-127.0.0.1:5353}"
 	dns_redirect="$(sanitize_param "$(uci_get dns_redirect)")"; dns_redirect="${dns_redirect:-1}"
 	upstream_dns="$(sanitize_param "$(uci_get upstream_dns)")"; upstream_dns="${upstream_dns:-77.88.8.8}"
@@ -65,7 +69,6 @@ start_service() {
 	set -- --profile "$PROFILE" --lists-dir "$STATE_DIR" \
 		--ifname "$ifname" --mode "$mode" --dns-listen "$dns_listen"
 
-	[ -n "$link" ] && set -- "$@" --link "$link"
 	[ "$transport" != "auto" ] && set -- "$@" --transport "$transport"
 	[ "$engine" != "auto" ] && set -- "$@" --engine "$engine"
 	[ -n "$upstream_dns" ] && set -- "$@" --upstream-dns "$upstream_dns"
@@ -74,6 +77,7 @@ start_service() {
 
 	procd_open_instance zguard
 	procd_set_param command "$PROG" "$@"
+	[ -n "$link" ] && procd_set_param env ZGUARD_LINK="$link"
 	procd_set_param respawn
 	procd_set_param term_timeout 10
 	procd_set_param stdout 1
@@ -92,13 +96,13 @@ start_service() {
 }
 
 
-stop_service() {
-	teardown_dnsmasq
+service_stopped() {
 	local i=0
 	while pidof zguard-client >/dev/null 2>&1 && [ "$i" -lt 6 ]; do
 		sleep 1
 		i=$((i + 1))
 	done
+	teardown_dnsmasq
 }
 
 reload_service() {

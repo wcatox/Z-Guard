@@ -33,10 +33,12 @@ impl DpiLists {
     }
 
     pub fn tls_action(&self, host: &str) -> TlsAction {
-        if self.auto.matches(host) {
-            TlsAction::SplitOnly
+        if self.vpn.matches(host) {
+            TlsAction::Pass
         } else if self.direct.matches(host) {
             TlsAction::FakeAndSplit
+        } else if self.auto.matches(host) {
+            TlsAction::SplitOnly
         } else {
             TlsAction::Pass
         }

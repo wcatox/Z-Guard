@@ -32,7 +32,7 @@ fn main() {
 fn single_instance() -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     let name: Vec<u16> = OsStr::new("Global\\ZGuardDesktop")
@@ -43,5 +43,11 @@ fn single_instance() -> bool {
     if handle.is_null() {
         return false;
     }
-    unsafe { GetLastError() != ERROR_ALREADY_EXISTS }
+    if unsafe { GetLastError() == ERROR_ALREADY_EXISTS } {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return false;
+    }
+    true
 }

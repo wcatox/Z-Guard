@@ -158,8 +158,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: bash -n (shell scripts)
-        run: bash -n install.sh scripts/zguard-menu.sh linux/*.sh openwrt/*.sh
+      - name: Shell syntax (bash -n / sh -n)
+        run: |
+          bash -n install.sh scripts/zguard-menu.sh linux/*.sh openwrt/build-apk.sh
+          sh -n openwrt/build-ipk.sh openwrt/keenetic/install-entware.sh openwrt/zguard/files/zguard.init openwrt/zguard/files/zguard.dns-watch openwrt/zguard/files/zguard.hotplug-firewall openwrt/zguard/files/zguard.hotplug-iface openwrt/keenetic/S99zguard
 
       - uses: actions/setup-python@v5
         with:

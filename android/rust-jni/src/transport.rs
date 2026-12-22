@@ -115,9 +115,11 @@ impl UdpTransportFactory for ProtectedObfsFactory {
                     return Err(io::Error::other("VpnService.protect(icmp_fd) failed"));
                 }
                 let socket = Arc::new(socket);
-                let (tx, rx) = mpsc::channel(ICMP_CHANNEL_CAPACITY);
+                let (rx_tx, rx) = mpsc::channel(ICMP_CHANNEL_CAPACITY);
+                let (tx_tx, tx_rx) = mpsc::channel(ICMP_CHANNEL_CAPACITY);
                 let stop_flag = Arc::new(AtomicBool::new(false));
-                spawn_icmp_reader(socket.clone(), tx, stop_flag.clone());
+                spawn_icmp_reader(socket.clone(), rx_tx, stop_flag.clone())?;
+                spawn_icmp_writer(socket, tx_rx, stop_flag.clone())?;
                 let local_port = if params.port == 0 {
                     random_ephemeral_port()
                 } else {
@@ -125,13 +127,12 @@ impl UdpTransportFactory for ProtectedObfsFactory {
                 };
                 Ok((
                     AndroidSend::Icmp {
-                        socket,
+                        icmp_tx: tx_tx,
                         obfs: self.obfs.clone(),
                         peer: self.peer,
                         local_port,
                         obfs_data: self.obfs_data,
                         wg_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
-                        tx_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
                     },
                     AndroidRecv::Icmp {
                         rx,
@@ -162,13 +163,12 @@ pub enum AndroidSend {
         tx_buf: Arc<Mutex<Vec<u8>>>,
     },
     Icmp {
-        socket: Arc<Socket>,
+        icmp_tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
         obfs: Arc<WgObfs>,
         peer: SocketAddr,
         local_port: u16,
         obfs_data: bool,
         wg_buf: Arc<Mutex<Vec<u8>>>,
-        tx_buf: Arc<Mutex<Vec<u8>>>,
     },
 }
 
@@ -212,38 +212,42 @@ impl UdpSend for AndroidSend {
                     }
                 };
                 match fast {
-                    Some(res) => {
-                        res?;
-                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) if is_transient_udp_error(&e) => {}
+                    Some(Err(e)) => return Err(e),
                     None => {
                         if let Some(wire) = owned_fallback {
-                            socket.send_to(&wire, destination).await?;
+                            if let Err(e) = socket.send_to(&wire, destination).await {
+                                if !is_transient_udp_error(&e) {
+                                    return Err(e);
+                                }
+                            }
                         }
                     }
                 }
                 Ok(())
             }
             Self::Icmp {
-                socket,
+                icmp_tx,
                 obfs,
                 peer,
                 local_port,
                 obfs_data,
                 wg_buf,
-                tx_buf,
             } => {
-                let mut wg_guard = wg_buf.lock().unwrap_or_else(|e| e.into_inner());
-                let len = obfs.encode_into(packet.as_ref(), *obfs_data, &mut wg_guard);
-                let mut icmp_guard = tx_buf.lock().unwrap_or_else(|e| e.into_inner());
-                encode_client_icmp_into(
-                    &mut icmp_guard,
-                    *local_port,
-                    peer.port(),
-                    &wg_guard[..len],
-                    true,
-                );
-                let addr = SockAddr::from(*peer);
-                socket.send_to(&icmp_guard, &addr)?;
+                let mut wire = Vec::with_capacity(packet.len() + 64);
+                {
+                    let mut wg_guard = wg_buf.lock().unwrap_or_else(|e| e.into_inner());
+                    let len = obfs.encode_into(packet.as_ref(), *obfs_data, &mut wg_guard);
+                    encode_client_icmp_into(
+                        &mut wire,
+                        *local_port,
+                        peer.port(),
+                        &wg_guard[..len],
+                        true,
+                    );
+                }
+                let _ = icmp_tx.try_send((wire, *peer));
                 Ok(())
             }
         }
@@ -261,7 +265,11 @@ impl UdpRecv for AndroidRecv {
                 buf,
                 rx_buf,
             } => loop {
-                let (len, source) = socket.recv_from(buf).await?;
+                let (len, source) = match socket.recv_from(buf).await {
+                    Ok(pair) => pair,
+                    Err(e) if is_transient_udp_error(&e) => continue,
+                    Err(e) => return Err(e),
+                };
                 let bytes = &buf[..len];
                 if let Some(out_len) = obfs.open_into(bytes, rx_buf) {
                     return Ok((Packet::copy_from(&rx_buf[..out_len]), source));
@@ -301,15 +309,49 @@ impl UdpRecv for AndroidRecv {
     }
 }
 
+fn is_transient_udp_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkDown
+    )
+}
+
+fn spawn_icmp_writer(
+    socket: Arc<Socket>,
+    mut rx: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
+    stop_flag: Arc<AtomicBool>,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("zguard-android-icmp-tx".into())
+        .spawn(move || {
+            while let Some((packet, peer)) = rx.blocking_recv() {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let addr = SockAddr::from(peer);
+                let _ = socket.send_to(&packet, &addr);
+            }
+        })
+        .map(|_| ())
+}
+
 fn spawn_icmp_reader(
     socket: Arc<Socket>,
     tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
     stop_flag: Arc<AtomicBool>,
-) {
-    let _ = std::thread::Builder::new()
+) -> io::Result<()> {
+    std::thread::Builder::new()
         .name("zguard-android-icmp-rx".into())
         .spawn(move || {
-            let mut buf = [MaybeUninit::<u8>::uninit(); ICMP_SCRATCH_SIZE];
+            let mut buf = vec![MaybeUninit::<u8>::uninit(); ICMP_SCRATCH_SIZE];
             loop {
                 if stop_flag.load(Ordering::Relaxed) {
                     break;
@@ -349,7 +391,8 @@ fn spawn_icmp_reader(
                     }
                 }
             }
-        });
+        })
+        .map(|_| ())
 }
 
 impl Drop for AndroidRecv {

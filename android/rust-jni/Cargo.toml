@@ -17,6 +17,7 @@ jni = "0.21"
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 socket2 = "0.6"
 # Userspace TCP/UDP relay for the direct-probe Fake-IP pool (198.19.0.0/16).
 smoltcp = { version = "0.12", default-features = false, features = [
@@ -28,5 +29,7 @@ smoltcp = { version = "0.12", default-features = false, features = [
     "socket-udp",
 ] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 zguard-core = { path = "../../rust/crates/zguard-core" }
 zguard-proto = { path = "../../rust/crates/zguard-proto" }

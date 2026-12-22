@@ -7,11 +7,59 @@ use gotatun::packet::{Ip, Packet, PacketBufPool};
 use gotatun::tun::{IpRecv, IpSend, MtuWatcher};
 use zguard_core::LogBuffer;
 
+pub const MIN_TUN_MTU: u16 = 576;
+pub const MAX_TUN_MTU: u16 = 4000;
+
+pub fn is_valid_ifname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+pub fn is_valid_subnet_prefix(subnet: &str) -> bool {
+    let parts: Vec<&str> = subnet.split('.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    parts.iter().all(|part| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u8>().is_ok()
+    })
+}
+
+fn validate_tun_params(ifname: &str, subnet: &str, mtu: u16) -> Result<()> {
+    if !is_valid_ifname(ifname) {
+        anyhow::bail!("invalid TUN interface name: {ifname:?}");
+    }
+    if !is_valid_subnet_prefix(subnet) {
+        anyhow::bail!("invalid subnet prefix: {subnet:?}");
+    }
+    if !(MIN_TUN_MTU..=MAX_TUN_MTU).contains(&mtu) {
+        anyhow::bail!("invalid TUN MTU {mtu} (expected {MIN_TUN_MTU}..={MAX_TUN_MTU})");
+    }
+    Ok(())
+}
+
+fn validate_net_params(tun_if: &str, wan_if: &str, subnet: &str) -> Result<()> {
+    if !is_valid_ifname(tun_if) {
+        anyhow::bail!("invalid TUN interface name: {tun_if:?}");
+    }
+    if !is_valid_ifname(wan_if) {
+        anyhow::bail!("invalid WAN interface name: {wan_if:?}");
+    }
+    if !is_valid_subnet_prefix(subnet) {
+        anyhow::bail!("invalid subnet prefix: {subnet:?}");
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
     use std::fs::OpenOptions;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt;
     use std::process::Command;
 
@@ -41,6 +89,7 @@ mod imp {
     }
 
     pub fn open_tun(ifname: &str, subnet: &str, mtu: u16) -> Result<(LinuxTunTx, LinuxTunRx)> {
+        validate_tun_params(ifname, subnet, mtu)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -62,8 +111,7 @@ mod imp {
         if ret < 0 {
             return Err(io::Error::last_os_error()).context("ioctl TUNSETIFF");
         }
-        std::mem::forget(file);
-        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let owned = OwnedFd::from(file);
 
         run_cmd(
             "ip",
@@ -112,7 +160,11 @@ mod imp {
                         Ok(n as usize)
                     }
                 }) {
-                    Ok(res) => return res.map(|_| ()),
+                    Ok(res) => match res {
+                        Ok(n) => return Ok(n).map(|_| ()),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    },
                     Err(_would_block) => continue,
                 }
             }
@@ -142,6 +194,7 @@ mod imp {
                         }
                     }
                     Ok(Ok(_)) => continue,
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Ok(Err(e)) => return Err(e),
                     Err(_would_block) => continue,
                 }
@@ -161,13 +214,12 @@ mod imp {
         alt_port: u16,
         logs: &LogBuffer,
     ) -> Result<()> {
+        validate_net_params(tun_if, wan_if, subnet)?;
         let sysctls = [
             ("net.ipv4.ip_forward", "1"),
             ("net.ipv4.icmp_ratelimit", "0"),
             ("net.core.rmem_max", "26214400"),
             ("net.core.wmem_max", "26214400"),
-            ("net.core.default_qdisc", "fq"),
-            ("net.ipv4.tcp_congestion_control", "bbr"),
             ("net.core.netdev_max_backlog", "16384"),
         ];
         for (k, v) in sysctls {
@@ -271,7 +323,8 @@ mod imp {
         mtu: MtuWatcher,
     }
 
-    pub fn open_tun(_ifname: &str, _subnet: &str, mtu: u16) -> Result<(LinuxTunTx, LinuxTunRx)> {
+    pub fn open_tun(ifname: &str, subnet: &str, mtu: u16) -> Result<(LinuxTunTx, LinuxTunRx)> {
+        validate_tun_params(ifname, subnet, mtu)?;
         let _ = MtuWatcher::new(mtu);
         bail!("zguard-server TUN runtime requires Linux")
     }
@@ -299,13 +352,14 @@ mod imp {
     }
 
     pub fn setup_kernel_network(
-        _tun_if: &str,
-        _wan_if: &str,
-        _subnet: &str,
+        tun_if: &str,
+        wan_if: &str,
+        subnet: &str,
         _primary_port: u16,
         _alt_port: u16,
         _logs: &LogBuffer,
     ) -> Result<()> {
+        validate_net_params(tun_if, wan_if, subnet)?;
         Ok(())
     }
 
@@ -313,3 +367,30 @@ mod imp {
 }
 
 pub use imp::{open_tun, setup_kernel_network, teardown_kernel_network, LinuxTunRx, LinuxTunTx};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_ifname_against_nft_injection() {
+        assert!(is_valid_ifname("zg0"));
+        assert!(is_valid_ifname("ens3"));
+        assert!(is_valid_ifname("eth0.100"));
+        assert!(!is_valid_ifname(""));
+        assert!(!is_valid_ifname("-bad"));
+        assert!(!is_valid_ifname("eth0\"; drop"));
+        assert!(!is_valid_ifname("eth0\nadd rule"));
+        assert!(!is_valid_ifname("very_long_interface_name"));
+    }
+
+    #[test]
+    fn validates_subnet_prefix_strictly() {
+        assert!(is_valid_subnet_prefix("10.66.66"));
+        assert!(is_valid_subnet_prefix("192.168.100"));
+        assert!(!is_valid_subnet_prefix("10.66.66.0"));
+        assert!(!is_valid_subnet_prefix("10.66.256"));
+        assert!(!is_valid_subnet_prefix("10.66.66; drop"));
+        assert!(!is_valid_subnet_prefix(""));
+    }
+}

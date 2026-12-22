@@ -2,6 +2,7 @@
 'require fs';
 'require rpc';
 'require uci';
+'require ui';
 'require form';
 'require view';
 
@@ -27,6 +28,23 @@ var callInitAction = rpc.declare({
 });
 
 var ZGUARD_DIR = '/etc/zguard';
+var _reloadTimer = null;
+
+function scheduleZguardReload() {
+	if (_reloadTimer)
+		window.clearTimeout(_reloadTimer);
+	_reloadTimer = window.setTimeout(function() {
+		_reloadTimer = null;
+		L.resolveDefault(callInitAction('zguard', 'reload'), null);
+	}, 250);
+}
+
+function writeAndReload(path, content) {
+	return fs.write(path, (content || '').replace(/\r\n/g, '\n')).then(function(res) {
+		scheduleZguardReload();
+		return res;
+	});
+}
 
 var ZG_CSS = [
 	'.zg-panel { display: flex; flex-direction: column; margin-bottom: 16px; color: #EFEFF1; font-size: 13px; }',
@@ -209,10 +227,12 @@ function renderStatus(status, dev, counts, lastLog) {
 				ev.target.blur();
 				ev.target.disabled = true;
 				fs.write(ZGUARD_DIR + '/autohostlist.txt', '').then(function() {
-					L.notice(_('Z-Guard'), _('AutoHostList cleared.'));
-					return L.refresh();
+					return L.resolveDefault(callInitAction('zguard', 'reload'), null);
+				}).then(function() {
+					ui.addNotification(_('Z-Guard'), E('p', _('AutoHostList cleared.')), 'info');
+					window.location.reload();
 				}, function(e) {
-					L.notice(_('Z-Guard'), _('Failed to clear autohostlist: %s').format(e));
+					ui.addNotification(_('Z-Guard'), E('p', _('Failed to clear autohostlist: %s').format(e)), 'error');
 					ev.target.disabled = false;
 				});
 			}
@@ -225,14 +245,14 @@ function renderStatus(status, dev, counts, lastLog) {
 				ev.target.blur();
 				ev.target.disabled = true;
 				callInitAction('zguard', 'restart').then(function() {
-					L.notice(_('Z-Guard'), _('Service restart requested.'));
+					ui.addNotification(_('Z-Guard'), E('p', _('Service restart requested.')), 'info');
 					return new Promise(function(resolve) {
 						window.setTimeout(resolve, 1800);
 					}).then(function() {
-						return L.refresh();
+						window.location.reload();
 					});
 				}, function(e) {
-					L.notice(_('Z-Guard'), _('Restart failed: %s').format(e));
+					ui.addNotification(_('Z-Guard'), E('p', _('Restart failed: %s').format(e)), 'error');
 					ev.target.disabled = false;
 				});
 			}
@@ -279,7 +299,7 @@ return view.extend({
 
 		var map, section, o;
 
-		map = new form.Map('zguard', _('Z-Guard v2.5.1 (Z-Guardian)'),
+		map = new form.Map('zguard', _('Z-Guard v2.7.0 (Z-Guardian)'),
 			_('Routes selected domains or all traffic through the obfuscated Z-Guard tunnel.'));
 
 		section = map.section(form.NamedSection, 'main', 'zguard', _('Tunnel & Routing'));
@@ -332,8 +352,12 @@ return view.extend({
 			_('Address and port of the built-in DNS proxy, e.g. 127.0.0.1:5353.'));
 		o.default = '127.0.0.1:5353';
 		o.validate = function(section_id, value) {
-			if (!value || !value.match(/^[^\s\[\]]+:\d{1,5}$|^\[[0-9a-fA-F:.]+\]:\d{1,5}$/))
+			var m = value && value.match(/^(?:[^\s\[\]:]+|\[[0-9a-fA-F:.]+\]):(\d{1,5})$/);
+			if (!m)
 				return _('Expected address:port, e.g. 127.0.0.1:5353');
+			var port = parseInt(m[1], 10);
+			if (isNaN(port) || port < 1 || port > 65535)
+				return _('Port must be between 1 and 65535');
 			return true;
 		};
 
@@ -343,14 +367,24 @@ return view.extend({
 		o.validate = function(section_id, value) {
 			if (value === '')
 				return true;
-			if (!value.match(/^\d{1,3}(\.\d{1,3}){3}$/))
+			var m = value.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+			if (!m)
 				return _('Expected IPv4 address, e.g. 77.88.8.8');
+			for (var i = 1; i <= 4; i++) {
+				if (parseInt(m[i], 10) > 255)
+					return _('Expected valid IPv4 address (octets 0-255)');
+			}
 			return true;
 		};
 
 		o = section.option(form.Value, 'ifname', _('TUN interface name'),
 			_('Linux TUN interface created by Z-Guard (default: zg0).'));
 		o.default = 'zg0';
+		o.validate = function(section_id, value) {
+			if (!value || !value.match(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$/))
+				return _('Expected Linux interface name (1-15 chars: A-Za-z0-9_.-, e.g. zg0)');
+			return true;
+		};
 
 		var listsSec = map.section(form.NamedSection, 'main', 'zguard', _('Domain Lists (/etc/zguard)'));
 		listsSec.addremove = false;
@@ -360,7 +394,7 @@ return view.extend({
 		o.rows = 8;
 		o.cfgvalue = function() { return vpnDomains; };
 		o.write = function(section_id, formvalue) {
-			return fs.write(ZGUARD_DIR + '/vpn-domains.txt', (formvalue || '').replace(/\r\n/g, '\n'));
+			return writeAndReload(ZGUARD_DIR + '/vpn-domains.txt', formvalue);
 		};
 		o.remove = function() {};
 
@@ -369,7 +403,7 @@ return view.extend({
 		o.rows = 6;
 		o.cfgvalue = function() { return directDpiDomains; };
 		o.write = function(section_id, formvalue) {
-			return fs.write(ZGUARD_DIR + '/direct-dpi.txt', (formvalue || '').replace(/\r\n/g, '\n'));
+			return writeAndReload(ZGUARD_DIR + '/direct-dpi.txt', formvalue);
 		};
 		o.remove = function() {};
 
@@ -378,7 +412,7 @@ return view.extend({
 		o.rows = 6;
 		o.cfgvalue = function() { return autoDomains; };
 		o.write = function(section_id, formvalue) {
-			return fs.write(ZGUARD_DIR + '/autohostlist.txt', (formvalue || '').replace(/\r\n/g, '\n'));
+			return writeAndReload(ZGUARD_DIR + '/autohostlist.txt', formvalue);
 		};
 		o.remove = function() {};
 
@@ -387,7 +421,7 @@ return view.extend({
 		o.rows = 6;
 		o.cfgvalue = function() { return smartDomains; };
 		o.write = function(section_id, formvalue) {
-			return fs.write(ZGUARD_DIR + '/smart-dns-domains.txt', (formvalue || '').replace(/\r\n/g, '\n'));
+			return writeAndReload(ZGUARD_DIR + '/smart-dns-domains.txt', formvalue);
 		};
 		o.remove = function() {};
 
@@ -400,7 +434,7 @@ return view.extend({
 		o.rows = 16;
 		o.cfgvalue = function() { return dpiConfig; };
 		o.write = function(section_id, formvalue) {
-			return fs.write(ZGUARD_DIR + '/dpi-config.lua', (formvalue || '').replace(/\r\n/g, '\n'));
+			return writeAndReload(ZGUARD_DIR + '/dpi-config.lua', formvalue);
 		};
 		o.remove = function() {};
 

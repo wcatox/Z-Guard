@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,7 +43,8 @@ pub struct WgEngine {
     transport: TransportControl,
     logs: Arc<LogBuffer>,
     live_stats: Arc<Mutex<HashMap<String, LivePeerStats>>>,
-    _stats_guard: Option<tokio::task::JoinHandle<()>>,
+    dirty_stats: Arc<AtomicBool>,
+    stats_guard: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl WgEngine {
@@ -50,60 +52,115 @@ impl WgEngine {
         let mode = ServerTransportMode::parse(&cfg.server.transport)
             .unwrap_or(ServerTransportMode::Hybrid);
 
-        let (tun_tx, tun_rx) = open_tun("zg0", &cfg.server.subnet, cfg.server.mtu)?;
-        setup_kernel_network(
-            "zg0",
-            &cfg.server.wan_iface,
-            &cfg.server.subnet,
-            cfg.server.port,
-            cfg.server.alt_port,
-            &logs,
-        )?;
+        let unix_now = crate::store::unix_now();
+        let has_due_at_start = cfg.clients.iter().any(|c| {
+            if !c.enabled {
+                return false;
+            }
+            let (quota_exceeded, expired) = client_quota_or_expired(c, unix_now);
+            quota_exceeded || expired
+        });
+        let effective_cfg = if has_due_at_start {
+            let mut startup_disabled: Vec<(String, bool, bool)> = Vec::new();
+            match store.write(|mutable| {
+                for c in &mut mutable.clients {
+                    if !c.enabled {
+                        continue;
+                    }
+                    let (quota_exceeded, expired) = client_quota_or_expired(c, unix_now);
+                    if quota_exceeded || expired {
+                        c.enabled = false;
+                        startup_disabled.push((c.name.clone(), quota_exceeded, expired));
+                    }
+                }
+                Ok(())
+            }) {
+                Ok(()) => {
+                    for (name, quota_exceeded, expired) in startup_disabled {
+                        logs.log(format!(
+                            "[QUOTA] пир {name} отключён при запуске: quota_exceeded={quota_exceeded} expired={expired}"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    logs.log(format!(
+                        "[QUOTA] не удалось сохранить отключение просроченных пиров при запуске: {err}"
+                    ));
+                }
+            }
+            store.snapshot()
+        } else {
+            store.snapshot()
+        };
 
-        let server_priv = StaticSecret::from(decode_key_32(&cfg.server.server_priv)?);
+        let server_priv = StaticSecret::from(decode_key_32(&effective_cfg.server.server_priv)?);
         let mut peers = Vec::new();
-        for c in &cfg.clients {
+        for c in &effective_cfg.clients {
             if !c.enabled {
                 continue;
             }
-            if let Ok(peer) = build_peer(c) {
+            let (quota_exceeded, expired) = client_quota_or_expired(c, unix_now);
+            if quota_exceeded || expired {
+                continue;
+            }
+            if let Ok(peer) = build_peer(c, effective_cfg.server.keepalive) {
                 peers.push(peer);
             }
         }
+        let active_peers = peers.len();
 
         let (factory, transport) = ServerObfsFactory::new(
             mode,
-            &cfg.server.secret,
-            cfg.server.port,
-            cfg.server.alt_port,
+            &effective_cfg.server.secret,
+            effective_cfg.server.port,
+            effective_cfg.server.alt_port,
             logs.clone(),
         )?;
 
-        let device = Arc::new(
-            DeviceBuilder::new()
-                .with_udp(factory)
-                .with_private_key(server_priv)
-                .with_peers(peers)
-                .with_ip_pair(tun_tx, tun_rx)
-                .build()
-                .await
-                .context("build gotatun server device")?,
-        );
+        let (tun_tx, tun_rx) = open_tun(
+            "zg0",
+            &effective_cfg.server.subnet,
+            effective_cfg.server.mtu,
+        )?;
+        setup_kernel_network(
+            "zg0",
+            &effective_cfg.server.wan_iface,
+            &effective_cfg.server.subnet,
+            effective_cfg.server.port,
+            effective_cfg.server.alt_port,
+            &logs,
+        )?;
+
+        let device = match DeviceBuilder::new()
+            .with_udp(factory)
+            .with_private_key(server_priv)
+            .with_peers(peers)
+            .with_ip_pair(tun_tx, tun_rx)
+            .build()
+            .await
+        {
+            Ok(dev) => Arc::new(dev),
+            Err(err) => {
+                teardown_kernel_network();
+                return Err(err).context("build gotatun server device");
+            }
+        };
 
         logs.log(format!(
-            "[WG] Rust gotatun активен: zg0 {subnet}.1/24 порт={} alt_port={} пиров={}",
-            cfg.server.port,
-            cfg.server.alt_port,
-            cfg.clients.iter().filter(|c| c.enabled).count(),
-            subnet = cfg.server.subnet
+            "[WG] Rust gotatun активен: zg0 {subnet}.1/24 порт={} alt_port={} пиров={active_peers}",
+            effective_cfg.server.port,
+            effective_cfg.server.alt_port,
+            subnet = effective_cfg.server.subnet
         ));
 
         let live_stats = Arc::new(Mutex::new(HashMap::new()));
+        let dirty_stats = Arc::new(AtomicBool::new(false));
         let stats_guard = Self::spawn_stats_ticker(
             device.clone(),
             store.clone(),
             logs.clone(),
             live_stats.clone(),
+            dirty_stats.clone(),
         );
         Ok(Self {
             device,
@@ -111,7 +168,8 @@ impl WgEngine {
             transport,
             logs,
             live_stats,
-            _stats_guard: Some(stats_guard),
+            dirty_stats,
+            stats_guard: Mutex::new(Some(stats_guard)),
         })
     }
 
@@ -120,12 +178,13 @@ impl WgEngine {
         store: Arc<Store>,
         logs: Arc<LogBuffer>,
         live_stats: Arc<Mutex<HashMap<String, LivePeerStats>>>,
+        dirty_stats: Arc<AtomicBool>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut interval = interval(Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_sample = Instant::now();
             let mut last_disk_flush = Instant::now();
-            let mut dirty_stats = false;
             let mut prev_stats: HashMap<String, (u64, u64)> = HashMap::new();
 
             loop {
@@ -143,11 +202,17 @@ impl WgEngine {
                     let pub_b64 = STANDARD.encode(peer.peer.public_key.as_bytes());
                     let rx_bytes = peer.stats.rx_bytes as u64;
                     let tx_bytes = peer.stats.tx_bytes as u64;
-                    let (prev_rx, prev_tx) = prev_stats
-                        .entry(pub_b64.clone())
-                        .or_insert((rx_bytes, tx_bytes));
-                    let delta_rx = rx_bytes.saturating_sub(*prev_rx);
-                    let delta_tx = tx_bytes.saturating_sub(*prev_tx);
+                    let (prev_rx, prev_tx) = prev_stats.entry(pub_b64.clone()).or_insert((0, 0));
+                    let delta_rx = if rx_bytes >= *prev_rx {
+                        rx_bytes - *prev_rx
+                    } else {
+                        rx_bytes
+                    };
+                    let delta_tx = if tx_bytes >= *prev_tx {
+                        tx_bytes - *prev_tx
+                    } else {
+                        tx_bytes
+                    };
                     *prev_rx = rx_bytes;
                     *prev_tx = tx_bytes;
 
@@ -164,18 +229,23 @@ impl WgEngine {
                     );
                 }
 
+                prev_stats.retain(|k, _| current_live.contains_key(k));
+
                 {
                     let mut live = live_stats.lock().unwrap_or_else(|e| e.into_inner());
                     *live = current_live;
                 }
 
                 let snap = store.snapshot();
-                let has_expiry_due = snap
-                    .clients
-                    .iter()
-                    .any(|c| c.enabled && c.expires_at > 0 && unix_time > c.expires_at);
+                let has_quota_or_expiry_due = snap.clients.iter().any(|c| {
+                    if !c.enabled {
+                        return false;
+                    }
+                    let (quota_exceeded, expired) = client_quota_or_expired(c, unix_time);
+                    quota_exceeded || expired
+                });
 
-                let disabled = if any_traffic || has_expiry_due {
+                let disabled = if any_traffic || has_quota_or_expiry_due {
                     match store.write_in_memory(|cfg| {
                         let mut disabled: Vec<(String, String, bool, bool)> = Vec::new();
                         for client in &mut cfg.clients {
@@ -184,10 +254,8 @@ impl WgEngine {
                                 client.total_tx = client.total_tx.saturating_add(*delta_tx);
                             }
 
-                            let used = client.total_rx.saturating_add(client.total_tx);
-                            let quota_exceeded = client.traffic_limit_gb > 0
-                                && used >= client.traffic_limit_gb.saturating_mul(1_073_741_824);
-                            let expired = client.expires_at > 0 && unix_time > client.expires_at;
+                            let (quota_exceeded, expired) =
+                                client_quota_or_expired(client, unix_time);
 
                             if client.enabled && (quota_exceeded || expired) {
                                 client.enabled = false;
@@ -203,7 +271,7 @@ impl WgEngine {
                     }) {
                         Ok(disabled) => {
                             if any_traffic {
-                                dirty_stats = true;
+                                dirty_stats.store(true, Ordering::Release);
                             }
                             disabled
                         }
@@ -217,12 +285,13 @@ impl WgEngine {
                 };
 
                 if !disabled.is_empty()
-                    || (dirty_stats && last_disk_flush.elapsed() >= Duration::from_secs(60))
+                    || (dirty_stats.load(Ordering::Acquire)
+                        && last_disk_flush.elapsed() >= Duration::from_secs(60))
                 {
                     if let Err(err) = store.save() {
                         logs.log(format!("[WG] не удалось сохранить статистику: {err}"));
                     } else {
-                        dirty_stats = false;
+                        dirty_stats.store(false, Ordering::Release);
                         last_disk_flush = Instant::now();
                     }
                 }
@@ -248,7 +317,8 @@ impl WgEngine {
     }
 
     pub async fn add_peer(&self, client: &Client) -> Result<()> {
-        let peer = build_peer(client)?;
+        let keepalive = self.store.snapshot().server.keepalive;
+        let peer = build_peer(client, keepalive)?;
         self.device
             .add_peer(peer)
             .await
@@ -323,31 +393,83 @@ impl WgEngine {
         out
     }
 
-    pub async fn stop(self) {
-        let WgEngine {
-            device,
-            store,
-            logs,
-            _stats_guard: stats_guard,
-            ..
-        } = self;
-        if let Some(stats_guard) = stats_guard {
+    pub async fn stop_shared(&self) {
+        let guard = self
+            .stats_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(stats_guard) = guard {
             stats_guard.abort();
             let _ = stats_guard.await;
         }
-        let _ = store.save();
-        match Arc::try_unwrap(device) {
+        if self.dirty_stats.swap(false, Ordering::AcqRel) {
+            let _ = self.store.save();
+        }
+        teardown_kernel_network();
+    }
+
+    pub async fn stop(self) {
+        let guard = self
+            .stats_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(stats_guard) = guard {
+            stats_guard.abort();
+            let _ = stats_guard.await;
+        }
+        if self.dirty_stats.swap(false, Ordering::AcqRel) {
+            let _ = self.store.save();
+        }
+        match Arc::try_unwrap(self.device) {
             Ok(device) => device.stop().await,
-            Err(_) => logs.log("[WG] устройство остановлено без graceful shutdown"),
+            Err(_) => self
+                .logs
+                .log("[WG] устройство остановлено без graceful shutdown"),
         }
         teardown_kernel_network();
     }
 }
 
-fn build_peer(c: &Client) -> Result<Peer> {
+pub(crate) fn client_quota_or_expired(c: &Client, unix_time: i64) -> (bool, bool) {
+    let used = c.total_rx.saturating_add(c.total_tx);
+    let quota_exceeded =
+        c.traffic_limit_gb > 0 && used >= c.traffic_limit_gb.saturating_mul(1_073_741_824);
+    let expired = c.expires_at > 0 && unix_time > c.expires_at;
+    (quota_exceeded, expired)
+}
+
+fn build_peer(c: &Client, keepalive: u16) -> Result<Peer> {
     let pub_key = PublicKey::from(decode_key_32(&c.pub_key)?);
     let cidr = format!("{}/32", c.ip.trim());
     let mut peer = Peer::new(pub_key).with_allowed_ip(cidr.parse().context("parse AllowedIPs")?);
-    peer.keepalive = Some(25);
+    peer.keepalive = (keepalive > 0).then_some(keepalive);
     Ok(peer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_and_expiry_detection_handles_idle_limits() {
+        let c = Client {
+            id: "1".into(),
+            name: "test".into(),
+            ip: "10.66.66.2".into(),
+            priv_key: String::new(),
+            pub_key: String::new(),
+            enabled: true,
+            created_at: "0".into(),
+            transport: String::new(),
+            total_rx: 2 * 1_073_741_824,
+            total_tx: 0,
+            traffic_limit_gb: 2,
+            expires_at: 1000,
+            note: String::new(),
+        };
+        assert_eq!(client_quota_or_expired(&c, 500), (true, false));
+        assert_eq!(client_quota_or_expired(&c, 1500), (true, true));
+    }
 }

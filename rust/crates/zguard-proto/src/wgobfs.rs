@@ -21,8 +21,8 @@
 use std::borrow::Cow;
 
 use aes_gcm::{
-    aead::{rand_core::RngCore, Aead, OsRng},
-    Aes128Gcm, KeyInit, Nonce,
+    aead::{rand_core::RngCore, Aead, AeadInPlace, OsRng},
+    Aes128Gcm, KeyInit, Nonce, Tag,
 };
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -93,7 +93,7 @@ impl WgObfs {
         if secret.is_empty() {
             return Err(WgObfsError::EmptySecret);
         }
-        if padmin > padmax {
+        if padmin > padmax || padmax > MAX_PLAINTEXT {
             return Err(WgObfsError::InvalidPadding);
         }
 
@@ -242,38 +242,74 @@ impl WgObfs {
     /// prefix does not match a known WireGuard handshake message size.
     /// Callers should then treat the datagram as plain WireGuard data.
     pub fn open(&self, wire: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.open_handshake_into(wire, &mut out)?;
+        Some(out)
+    }
+
+    /// Decrypt a `wgobfs` handshake directly into `out`, using a stack buffer
+    /// (zero heap allocations on auth failure) for all standard padding sizes.
+    fn open_handshake_into(&self, wire: &[u8], out: &mut Vec<u8>) -> Option<usize> {
         if !self.accepts_wire_len(wire.len()) {
             return None;
         }
 
         let (iv, rest) = wire.split_at(IV_LEN);
         let (tag, ciphertext) = rest.split_at(TAG_LEN);
+        let ct_len = ciphertext.len();
+        let nonce = Nonce::from_slice(iv);
+        let tag = Tag::from_slice(tag);
 
-        let mut ct_and_tag = Vec::with_capacity(ciphertext.len() + TAG_LEN);
-        ct_and_tag.extend_from_slice(ciphertext);
-        ct_and_tag.extend_from_slice(tag);
+        const STACK_CAP: usize = 256;
+        if ct_len <= STACK_CAP {
+            let mut buf = [0u8; STACK_CAP];
+            buf[..ct_len].copy_from_slice(ciphertext);
+            let res = self
+                .cipher
+                .decrypt_in_place_detached(nonce, b"", &mut buf[..ct_len], tag);
+            let extracted = if res.is_ok() {
+                Self::extract_handshake(&buf[..ct_len]).map(|slice| {
+                    out.clear();
+                    out.extend_from_slice(slice);
+                    slice.len()
+                })
+            } else {
+                None
+            };
+            buf[..ct_len].zeroize();
+            extracted
+        } else {
+            let mut buf = ciphertext.to_vec();
+            let res = self
+                .cipher
+                .decrypt_in_place_detached(nonce, b"", &mut buf, tag);
+            let extracted = if res.is_ok() {
+                Self::extract_handshake(&buf).map(|slice| {
+                    out.clear();
+                    out.extend_from_slice(slice);
+                    slice.len()
+                })
+            } else {
+                None
+            };
+            buf.zeroize();
+            extracted
+        }
+    }
 
-        let mut plaintext = self
-            .cipher
-            .decrypt(Nonce::from_slice(iv), ct_and_tag.as_ref())
-            .ok()?;
-
+    fn extract_handshake(plaintext: &[u8]) -> Option<&[u8]> {
         if plaintext.len() < 2 {
-            plaintext.zeroize();
             return None;
         }
         let len = u16::from_be_bytes([plaintext[0], plaintext[1]]) as usize;
         if len > plaintext.len().saturating_sub(2) {
-            plaintext.zeroize();
             return None;
         }
-        if handshake_kind(&plaintext[2..2 + len]).is_none_or(|k| k.size() != len) {
-            plaintext.zeroize();
+        let msg = &plaintext[2..2 + len];
+        if handshake_kind(msg).is_none_or(|k| k.size() != len) {
             return None;
         }
-        let result = plaintext[2..2 + len].to_vec();
-        plaintext.zeroize();
-        Some(result)
+        Some(msg)
     }
 
     /// True when `len` could be a `wgobfs` ciphertext produced with this
@@ -366,10 +402,9 @@ impl WgObfs {
     pub fn encode_into(&self, payload: &[u8], mask_data: bool, out: &mut Vec<u8>) -> usize {
         out.clear();
         if handshake_kind(payload).is_some() {
-            let sealed = self
-                .seal(payload)
-                .expect("seal should not fail for valid handshake");
-            out.extend_from_slice(&sealed);
+            if let Ok(sealed) = self.seal(payload) {
+                out.extend_from_slice(&sealed);
+            }
         } else if mask_data
             && payload.len() >= 32
             && payload[0] == 4
@@ -397,15 +432,14 @@ impl WgObfs {
     /// for data: original packet length).
     pub fn open_into(&self, pkt: &[u8], out: &mut Vec<u8>) -> Option<usize> {
         out.clear();
-        if self.accepts_wire_len(pkt.len()) {
-            if let Some(decrypted) = self.open(pkt) {
-                out.extend_from_slice(&decrypted);
-                return Some(decrypted.len());
-            }
-        }
         if pkt.len() >= 32 && pkt[0] == 4 && pkt[1] == 0 && pkt[2] == 0 && pkt[3] == 0 {
             out.extend_from_slice(pkt);
             return Some(pkt.len());
+        }
+        if self.accepts_wire_len(pkt.len()) {
+            if let Some(len) = self.open_handshake_into(pkt, out) {
+                return Some(len);
+            }
         }
         if pkt.len() >= 32 {
             out.extend_from_slice(pkt);
@@ -773,5 +807,17 @@ mod tests {
         let payload = vec![9u8; 64];
         let mut out = Vec::new();
         assert_eq!(obfs.open_into(&payload, &mut out), None);
+    }
+
+    #[test]
+    fn open_into_handles_unmasked_data_in_handshake_size_windows() {
+        let obfs = WgObfs::new("secret").unwrap();
+        for len in [96usize, 128, 180] {
+            let mut payload = vec![0x55u8; len];
+            payload[0..4].copy_from_slice(&[4, 0, 0, 0]);
+            let mut out = Vec::new();
+            assert_eq!(obfs.open_into(&payload, &mut out), Some(len));
+            assert_eq!(out, payload);
+        }
     }
 }

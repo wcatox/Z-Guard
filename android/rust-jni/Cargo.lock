@@ -2175,18 +2175,21 @@ dependencies = [
  "gotatun",
  "jni",
  "libc",
+ "rustls",
  "serde",
  "serde_json",
  "smoltcp",
  "socket2",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots",
  "zguard-core",
  "zguard-proto",
 ]
 
 [[package]]
 name = "zguard-core"
-version = "2.0.1"
+version = "2.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2207,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-proto"
-version = "2.0.1"
+version = "2.7.0"
 dependencies = [
  "aes-gcm",
  "base64",
