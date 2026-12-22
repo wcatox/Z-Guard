@@ -85,7 +85,9 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     }
     spaceStateBadge.addView(spaceHudDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(6) })
     spaceStateBadge.addView(spaceHudStateText)
-    hudCol.addView(spaceStateBadge)
+    hudCol.addView(spaceStateBadge, LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+    ))
 
     spaceTimerText = TextView(this).apply {
         text = "00:00:00"
@@ -203,7 +205,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     hudCol.addView(hudActs, LinearLayout.LayoutParams(
         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
     ).apply { topMargin = dp(10) })
-    placeDp(hudCol, 0, 618, 390, 206)
+    placeDp(hudCol, 0, 624, 390, 200)
 
     // 2. Top Profile Pill (center top)
     spaceProfilePill = LinearLayout(this).apply {
@@ -272,7 +274,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         makeDpadFocusable(this, darkSurface = true)
     }
     spaceProfilePill.addView(spaceEyeBtn, LinearLayout.LayoutParams(dp(22), dp(22)).apply { leftMargin = dp(6) })
-    placeDp(spaceProfilePill, 90, 44, 210, 32)
+    placeDp(spaceProfilePill, 82, 16, 224, 32)
 
     // 3. Settings Blob (top-right)
     val settingsWrap = FrameLayout(this).apply {
@@ -290,11 +292,11 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     settingsWrap.addView(ImageView(this).apply {
         setImageResource(R.drawable.ic_gear)
     }, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
-    placeDp(settingsWrap, 322, 42, 56, 48)
+    placeDp(settingsWrap, 320, 12, 54, 46)
 
     // 4. Hero Island Blob
     val heroBlob = SpaceBlobView(this, SpaceShapes.HERO, 368f, 300f, Color.WHITE, drawHeroCraters = true)
-    placeDp(heroBlob, 8, 92, 368, 300)
+    placeDp(heroBlob, 8, 66, 368, 294)
 
     // 5. Transport Segmented Switch (АВТО / ICMP / UDP)
     val protoLabel = TextView(this).apply {
@@ -304,7 +306,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         letterSpacing = 0.09f
         setTextColor(Color.parseColor("#737373"))
     }
-    placeWrapDp(protoLabel, 66, 118, 180)
+    placeWrapDp(protoLabel, 66, 88, 180)
 
     spaceProtoSwitch = SpaceSegSwitch(
         this,
@@ -325,7 +327,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
             applyRestartIfRunning("Транспорт: $label")
         }
     }
-    placeDp(spaceProtoSwitch, 56, 132, 256, 46)
+    placeDp(spaceProtoSwitch, 56, 104, 256, 46)
 
     // 6. Power Button Blob
     val pwrWrap = FrameLayout(this).apply {
@@ -349,7 +351,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         imageTintList = ColorStateList.valueOf(Color.WHITE)
     }
     pwrWrap.addView(spacePowerIcon, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
-    placeDp(pwrWrap, 37, 219, 120, 120)
+    placeDp(pwrWrap, 37, 190, 120, 120)
 
     // 7. Routing Mode Segmented Switch (УМНАЯ / Весь трафик)
     val modeLabel = TextView(this).apply {
@@ -359,7 +361,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         letterSpacing = 0.09f
         setTextColor(Color.parseColor("#737373"))
     }
-    placeWrapDp(modeLabel, 201, 221, 160)
+    placeWrapDp(modeLabel, 198, 190, 172)
 
     spaceModeSwitch = SpaceSegSwitch(
         this,
@@ -374,7 +376,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
             applyRestartIfRunning(if (picked == "full") "Режим: Весь трафик" else "Режим: Умная")
         }
     }
-    placeDp(spaceModeSwitch, 191, 235, 176, 50)
+    placeDp(spaceModeSwitch, 191, 206, 176, 50)
 
     // 8. Floating Routing Blob + real autohostlist badge (HIDDEN when 0 — fixes mockup hardcoded "6"!)
     val rtWrap = FrameLayout(this).apply {
@@ -396,10 +398,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     rtInner.addView(ImageView(this).apply {
         setImageResource(R.drawable.ic_routes_tree)
     }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
-    rtWrap.addView(rtInner, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.CENTER).apply {
-        topMargin = dp(10)
-        leftMargin = dp(2)
-    })
+    rtWrap.addView(rtInner, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.CENTER))
     spaceAutoBadge = TextView(this).apply {
         text = ""
         textSize = 8.6f
@@ -418,7 +417,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         topMargin = dp(14)
         rightMargin = dp(2)
     })
-    placeDp(rtWrap, 13, 363, 88, 88)
+    placeDp(rtWrap, 16, 336, 86, 86)
     val rtCap = TextView(this).apply {
         text = "Маршруты"
         textSize = 9.4f
@@ -426,7 +425,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         setTextColor(ZColors.LABEL_ON_SPACE)
         gravity = Gravity.CENTER
     }
-    placeWrapDp(rtCap, 13, 454, 88)
+    placeWrapDp(rtCap, 14, 426, 90)
 
     // 9. Add Profile (+) Blob
     val addWrap = FrameLayout(this).apply {
@@ -442,10 +441,9 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     )
     addWrap.addView(ImageView(this).apply {
-        setImageResource(R.drawable.ic_plus)
-        imageTintList = ColorStateList.valueOf(Color.parseColor("#7B7B7B"))
+        setImageResource(R.drawable.ic_plus_thick)
     }, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
-    placeDp(addWrap, 125, 421, 72, 72)
+    placeDp(addWrap, 126, 384, 72, 72)
     val addCap = TextView(this).apply {
         text = "Профиль"
         textSize = 9.4f
@@ -453,16 +451,15 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         setTextColor(ZColors.LABEL_ON_SPACE)
         gravity = Gravity.CENTER
     }
-    placeWrapDp(addCap, 125, 496, 72)
+    placeWrapDp(addCap, 124, 460, 76)
 
-    // 10. Dual Peanut Blob (Apps + AI)
+    // 10. Dual Peanut Blob (Apps + AI — leveled cleanly with unified bold rounded icons)
     val dualBlob = SpaceBlobView(this, SpaceShapes.DUAL_PEANUT, 164f, 82f, Color.WHITE).apply {
-        rotation = -5f
+        rotation = -1.5f
     }
-    placeDp(dualBlob, 215, 337, 164, 82)
+    placeDp(dualBlob, 212, 314, 164, 82)
 
     val appsWrap = FrameLayout(this).apply {
-        rotation = -4f
         isClickable = true
         isFocusable = true
         contentDescription = "Приложения"
@@ -475,10 +472,9 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     )
     appsWrap.addView(ImageView(this).apply {
-        setImageResource(R.drawable.ic_tab_apps)
-        imageTintList = ColorStateList.valueOf(Color.WHITE)
-    }, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
-    placeDp(appsWrap, 228, 353, 56, 56)
+        setImageResource(R.drawable.ic_apps_round)
+    }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+    placeDp(appsWrap, 229, 326, 56, 56)
     val appsCap = TextView(this).apply {
         text = "Приложения"
         textSize = 9.4f
@@ -486,10 +482,9 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         setTextColor(ZColors.LABEL_ON_SPACE)
         gravity = Gravity.CENTER
     }
-    placeWrapDp(appsCap, 212, 424, 88)
+    placeWrapDp(appsCap, 213, 400, 88)
 
     val aiWrap = FrameLayout(this).apply {
-        rotation = 2f
         isClickable = true
         isFocusable = true
         contentDescription = "ИИ-агент"
@@ -503,8 +498,8 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     )
     aiWrap.addView(ImageView(this).apply {
         setImageResource(R.drawable.ic_ai_chip)
-    }, FrameLayout.LayoutParams(dp(27), dp(27), Gravity.CENTER))
-    placeDp(aiWrap, 312, 343, 56, 56)
+    }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+    placeDp(aiWrap, 303, 326, 56, 56)
     val aiCap = TextView(this).apply {
         text = "ИИ-агент"
         textSize = 9.4f
@@ -512,7 +507,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         setTextColor(ZColors.LABEL_ON_SPACE)
         gravity = Gravity.CENTER
     }
-    placeWrapDp(aiCap, 302, 414, 76)
+    placeWrapDp(aiCap, 294, 400, 74)
 
     // Uniformly scale the 390x844dp scene like CSS transform:scale(min(vw/390, vh/844))
     // so icons, pills, captions, and HUD never clip or leave the white planet disc on any aspect ratio.

@@ -7,7 +7,7 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -27,7 +27,7 @@ class SpaceSegSwitch(
     private val buttons = mutableListOf<Pair<String, TextView>>()
     private var selectedKey: String = options.firstOrNull()?.first.orEmpty()
     private val padPx: Int = (4f * resources.displayMetrics.density).toInt()
-    private val spring = OvershootInterpolator(1.25f)
+    private val thumbCurve = PathInterpolator(0.22f, 1f, 0.36f, 1f)
 
     init {
         background = GradientDrawable().apply {
@@ -36,12 +36,14 @@ class SpaceSegSwitch(
         }
         setPadding(padPx, padPx, padPx, padPx)
 
+        // Keep thumb strictly behind text labels (elevation=0 prevents Android Z-order covering the row!)
         thumb = View(context).apply {
             background = GradientDrawable().apply {
                 setColor(Color.WHITE)
                 cornerRadius = 999f * resources.displayMetrics.density
+                setStroke(1, Color.argb(26, 0, 0, 0))
             }
-            elevation = 2f * resources.displayMetrics.density
+            elevation = 0f
         }
         addView(thumb, LayoutParams(0, LayoutParams.MATCH_PARENT))
 
@@ -71,6 +73,7 @@ class SpaceSegSwitch(
             row.addView(tv, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, weight))
         }
         addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        row.bringToFront()
         addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             moveThumb(animate = false)
         }
@@ -110,8 +113,8 @@ class SpaceSegSwitch(
         if (animate) {
             thumb.animate()
                 .translationX(targetX)
-                .setDuration(280)
-                .setInterpolator(spring)
+                .setDuration(240)
+                .setInterpolator(thumbCurve)
                 .start()
         } else {
             thumb.translationX = targetX

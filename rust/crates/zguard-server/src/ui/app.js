@@ -117,7 +117,7 @@ async function refreshStatus(){
   statusInFlight = true;
   try{
   state = await api('/api/status');
-  document.getElementById('srvVer').textContent = 'v' + (state.version || '2.7.0') + ' · Z-Guardian';
+  document.getElementById('srvVer').textContent = 'v' + (state.version || '2.7.1') + ' · Z-Guardian';
   document.getElementById('kOnline').textContent = state.online_count;
   document.getElementById('kTotal').textContent = 'из ' + state.clients.length;
   document.getElementById('kSpeed').textContent = fmtSpeed(state.total_rx_bps) + ' / ' + fmtSpeed(state.total_tx_bps);

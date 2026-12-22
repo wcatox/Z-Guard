@@ -78,11 +78,11 @@ class SpaceBackdropView(context: Context) : View(context) {
             )
         }
         asteroids = listOf(
-            Asteroid(18f, 52f, 44f, 34f, 11f, 0f, 4f, 4f, -6f, 4f, listOf(Triple(0.41f, 0.58f, 0.11f), Triple(0.68f, 0.33f, 0.07f))),
-            Asteroid(76f, 72f, 16f, 12f, 8f, -2f, -3f, 3f, 0f, 4f, listOf(Triple(0.46f, 0.55f, 0.14f))),
-            Asteroid(295f, 76f, 13f, 15f, 9f, -1f, 2f, 4f, 0f, 4f, listOf(Triple(0.56f, 0.55f, 0.18f))),
-            Asteroid(214f, 508f, 16f, 12f, 11f, -3.5f, 4f, -3f, 0f, 4f, emptyList()),
-            Asteroid(98f, 528f, 11f, 11f, 8.5f, -1.2f, 2f, -3f, 0f, 4f, emptyList())
+            Asteroid(16f, 22f, 40f, 30f, 11f, 0f, 4f, 4f, -6f, 4f, listOf(Triple(0.41f, 0.58f, 0.11f), Triple(0.68f, 0.33f, 0.07f))),
+            Asteroid(66f, 38f, 14f, 11f, 8f, -2f, -3f, 3f, 0f, 4f, listOf(Triple(0.46f, 0.55f, 0.14f))),
+            Asteroid(302f, 36f, 12f, 14f, 9f, -1f, 2f, 4f, 0f, 4f, listOf(Triple(0.56f, 0.55f, 0.18f))),
+            Asteroid(216f, 488f, 15f, 12f, 11f, -3.5f, 4f, -3f, 0f, 4f, emptyList()),
+            Asteroid(96f, 512f, 11f, 11f, 8.5f, -1.2f, 2f, -3f, 0f, 4f, emptyList())
         )
     }
 

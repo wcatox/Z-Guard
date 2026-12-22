@@ -265,6 +265,15 @@ class MainActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
+        val navBottomFill = View(this).apply {
+            setBackgroundColor(Color.WHITE)
+        }
+        root.addView(navBottomFill, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            0,
+            Gravity.BOTTOM
+        ))
+
         val sceneView = buildSpaceScene()
         root.addView(sceneView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -293,7 +302,7 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, root).apply {
             isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
+            isAppearanceLightNavigationBars = true
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, windowInsets ->
             val sys = windowInsets.getInsets(
@@ -301,6 +310,9 @@ class MainActivity : AppCompatActivity() {
             )
             val ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
             val imeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime())
+            val navLp = navBottomFill.layoutParams as FrameLayout.LayoutParams
+            navLp.height = if (sys.bottom > 0) sys.bottom + 2 else 0
+            navBottomFill.layoutParams = navLp
             sceneView.setPadding(sys.left, sys.top, sys.right, sys.bottom)
             spaceSheet.applyInsets(sys.bottom, ime.bottom, imeVisible)
             windowInsets
@@ -365,9 +377,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     internal fun appVersion(): String = try {
-        packageManager.getPackageInfo(packageName, 0).versionName ?: "2.7.0"
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "2.7.1"
     } catch (_: Exception) {
-        "2.7.0"
+        "2.7.1"
     }
 
     internal fun openSheet(name: String, tab: String = "") {

@@ -9,7 +9,9 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -38,7 +40,9 @@ class SpaceSheet(context: Context, private val onClosed: () -> Unit = {}) : Fram
     var currentTab: String = ""
         private set
 
-    private var pendingOpenAnim: Runnable? = null
+    private var pendingPreDraw: ViewTreeObserver.OnPreDrawListener? = null
+    private val openCurve = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+    private val closeCurve = PathInterpolator(0.4f, 0f, 1f, 1f)
     private var imeBottomPx: Int = 0
     private var sysBottomPx: Int = 0
     private var dragStartY = 0f
@@ -269,49 +273,89 @@ class SpaceSheet(context: Context, private val onClosed: () -> Unit = {}) : Fram
         )
     }
 
+    private fun clearPendingPreDraw() {
+        pendingPreDraw?.let { listener ->
+            if (sheet.viewTreeObserver.isAlive) {
+                sheet.viewTreeObserver.removeOnPreDrawListener(listener)
+            }
+        }
+        pendingPreDraw = null
+    }
+
     fun open(name: String, tab: String = "") {
         currentName = name
         currentTab = tab
         if (isOpen) return
         isOpen = true
-        visibility = View.VISIBLE
-        pendingOpenAnim?.let { sheet.removeCallbacks(it) }
-        pendingOpenAnim = null
+        clearPendingPreDraw()
         backdrop.animate().cancel()
         sheet.animate().cancel()
+
+        // Position completely off-screen BEFORE showing so the sheet never flashes at y=0 for one frame.
+        val screenH = resources.displayMetrics.heightPixels.toFloat().coerceAtLeast(dp(640).toFloat())
+        val initialY = if (sheet.height > 0) sheet.height.toFloat() else screenH
         backdrop.alpha = 0f
-        val r = Runnable {
-            pendingOpenAnim = null
-            if (!isOpen) return@Runnable
-            sheet.translationY = sheet.height.toFloat().coerceAtLeast(dp(400).toFloat())
-            backdrop.animate().alpha(1f).setDuration(220).start()
-            sheet.animate()
-                .translationY(0f)
-                .setDuration(300)
-                .setInterpolator(DecelerateInterpolator(1.6f))
-                .start()
+        sheet.translationY = initialY
+        visibility = View.VISIBLE
+
+        val startAnim = {
+            if (isOpen) {
+                val measuredY = sheet.height.toFloat().coerceAtLeast(initialY)
+                sheet.translationY = measuredY
+                backdrop.animate()
+                    .alpha(1f)
+                    .setDuration(240)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+                sheet.animate()
+                    .translationY(0f)
+                    .setDuration(300)
+                    .setInterpolator(openCurve)
+                    .withLayer()
+                    .start()
+            }
         }
-        pendingOpenAnim = r
-        sheet.post(r)
+
+        if (sheet.height > 0 && !sheet.isLayoutRequested) {
+            startAnim()
+        } else {
+            val listener = object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (sheet.viewTreeObserver.isAlive) {
+                        sheet.viewTreeObserver.removeOnPreDrawListener(this)
+                    }
+                    if (pendingPreDraw === this) pendingPreDraw = null
+                    startAnim()
+                    return true
+                }
+            }
+            pendingPreDraw = listener
+            sheet.viewTreeObserver.addOnPreDrawListener(listener)
+        }
     }
 
     fun close() {
         if (!isOpen) return
         isOpen = false
-        pendingOpenAnim?.let { sheet.removeCallbacks(it) }
-        pendingOpenAnim = null
+        clearPendingPreDraw()
         backdrop.animate().cancel()
         sheet.animate().cancel()
-        backdrop.animate().alpha(0f).setDuration(180).start()
-        val endY = sheet.height.toFloat().coerceAtLeast(dp(400).toFloat())
+        backdrop.animate()
+            .alpha(0f)
+            .setDuration(190)
+            .setInterpolator(closeCurve)
+            .start()
+        val endY = sheet.height.toFloat().coerceAtLeast(resources.displayMetrics.heightPixels.toFloat())
         sheet.animate()
             .translationY(endY)
-            .setDuration(220)
-            .setInterpolator(DecelerateInterpolator())
+            .setDuration(210)
+            .setInterpolator(closeCurve)
+            .withLayer()
             .withEndAction {
                 if (!isOpen) {
                     visibility = View.GONE
                     sheet.translationY = 0f
+                    backdrop.alpha = 0f
                     currentName = ""
                     currentTab = ""
                     onClosed()

@@ -29,32 +29,33 @@ internal object SpaceShapes {
         58f to 114f, 20f to 98f, 6f to 58f, 22f to 22f
     )
     val SETTINGS = listOf(
-        28f to 3f, 48f to 10f, 54f to 26f, 46f to 42f,
-        26f to 45f, 8f to 38f, 2f to 22f, 10f to 8f
+        28f to 4f, 46f to 10f, 52f to 24f, 45f to 39f,
+        28f to 44f, 11f to 39f, 4f to 24f, 10f to 10f
     )
     val ROUTES = listOf(
-        10f to 6f, 32f to 24f, 64f to 34f, 78f to 58f,
-        66f to 78f, 37f to 84f, 15f to 62f, 6f to 26f
+        44f to 8f, 67f to 14f, 80f to 36f, 75f to 62f,
+        54f to 78f, 28f to 76f, 10f to 56f, 12f to 28f
     )
     val ROUTES_CRATER = listOf(
-        14f to 9f, 35f to 6f, 49f to 24f, 42f to 46f,
-        25f to 49f, 6f to 41f, 5f to 23f, 9f to 14f
+        27f to 4f, 45f to 11f, 50f to 27f, 44f to 44f,
+        27f to 50f, 10f to 44f, 4f to 27f, 9f to 11f
     )
     val ADD_PROFILE = listOf(
-        37f to 3f, 63f to 10f, 68f to 36f, 55f to 54f,
-        34f to 66f, 10f to 62f, 4f to 40f, 9f to 14f
+        36f to 5f, 59f to 14f, 67f to 36f, 58f to 58f,
+        36f to 67f, 14f to 58f, 5f to 36f, 14f to 14f
     )
     val DUAL_PEANUT = listOf(
-        38f to 8f, 82f to 16f, 121.5f to 1.6f, 161.8f to 15.5f, 152.9f to 58.7f,
-        126f to 74f, 81.5f to 72f, 38f to 74f, 8f to 58f, 8f to 24f
+        42f to 6f, 82f to 12f, 122f to 5f, 155f to 16f, 158f to 42f,
+        150f to 66f, 122f to 77f, 82f to 70f, 42f to 77f, 12f to 66f,
+        6f to 42f, 12f to 16f
     )
     val APPS = listOf(
-        27f to 4f, 46f to 12f, 50f to 28f, 44f to 46f,
-        26f to 50f, 8f to 44f, 4f to 26f, 10f to 10f
+        27f to 4f, 45f to 11f, 50f to 27f, 45f to 43f,
+        27f to 50f, 9f to 43f, 4f to 27f, 9f to 11f
     )
     val AI = listOf(
-        28f to 4f, 46f to 12f, 50f to 28f, 44f to 46f,
-        26f to 50f, 8f to 44f, 4f to 26f, 10f to 10f
+        27f to 4f, 45f to 11f, 50f to 27f, 45f to 43f,
+        27f to 50f, 9f to 43f, 4f to 27f, 9f to 11f
     )
 
     fun buildSplinePath(

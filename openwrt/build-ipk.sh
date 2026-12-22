@@ -7,7 +7,7 @@
 #   -b, --bin PATH      prebuilt zguard-client binary, or a directory holding them
 #   -a, --arch ARCH     build only this architecture (default: every known one)
 #   -o, --out DIR       output directory for .ipk files (default: ./out-ipk)
-#   -v, --version VER   package version (default: 2.7.0)
+#   -v, --version VER   package version (default: 2.7.1)
 #   -r, --release NUM   package release suffix (default: 1)
 #   -z, --zguard-only   skip luci-app-zguard
 #   -l, --luci-only     skip the zguard client packages
@@ -21,7 +21,7 @@
 
 set -eu
 
-VERSION=2.7.0
+VERSION=2.7.1
 RELEASE=1
 ARCHS="aarch64_cortex-a53 aarch64_generic arm_cortex-a7_neon-vfpv4 arm_cortex-a9 mipsel_24kc mips_24kc x86_64"
 SECTION=net

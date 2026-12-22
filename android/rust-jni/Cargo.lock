@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-core"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "zguard-proto"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "aes-gcm",
  "base64",
