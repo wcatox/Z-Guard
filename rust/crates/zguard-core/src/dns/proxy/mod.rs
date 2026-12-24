@@ -34,6 +34,10 @@ pub struct DnsConfig {
     pub bootstrap_dns: Vec<SocketAddr>,
     pub vps_ip: Ipv4Addr,
     pub tun_dns: Option<SocketAddr>,
+    /// When true in Full routing mode, Smart DNS is consulted for smart-listed
+    /// domains before falling through to vpn_dns/tun_dns. Default false keeps
+    /// VPS Full mode 100% fail-closed with zero Smart DNS bypass.
+    pub allow_smart_in_full: bool,
 }
 
 impl DnsConfig {
@@ -57,6 +61,7 @@ impl DnsConfig {
             bootstrap_dns,
             vps_ip,
             tun_dns: None,
+            allow_smart_in_full: false,
         }
     }
 }
@@ -186,10 +191,56 @@ impl DnsProxy {
                 return Some(cached_response);
             }
 
+            let smart_target = config
+                .smart_dns
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+
             // 1. Full routing mode: suppress AAAA/HTTPS and resolve every domain
             //    through the tunnel (vpn_dns -> tun_dns), bypassing third-party
             //    Smart DNS and preventing IPv6 bypass of the IPv4-only tunnel.
+            //    When allow_smart_in_full is set, Smart DNS is consulted first for
+            //    smart-listed domains; on Smart DNS failure we fall through to
+            //    vpn_dns (fail-closed, never leaking to direct/tun DNS).
             if config.routing_mode == RoutingMode::Full {
+                if config.allow_smart_in_full {
+                    if let Some(target) = smart_target {
+                        if lists.is_smart(&question.name) {
+                            if wire::is_suppressed_type(question.qtype) {
+                                DnsMetrics::inc(&self.metrics.suppressed);
+                                return wire::build_empty_no_error(request, question.q_end);
+                            }
+                            let response = self
+                                .smart
+                                .forward_smart(target, request, is_tcp, &config.bootstrap_dns)
+                                .await;
+                            match response {
+                                Ok(response) if response.len() >= 12 => {
+                                    DnsMetrics::inc(&self.metrics.smart_queries);
+                                    self.record_ip_cache(&question.name, &response);
+                                    if should_cache_response(&response) {
+                                        let ttl = DnsResponseCache::extract_ttl(&response);
+                                        let mut smart_key = key.clone();
+                                        smart_key.mode_key = 2;
+                                        self.dns_cache.insert(smart_key, response.clone(), ttl);
+                                    }
+                                    return Some(response);
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    self.log_smart_error(format!(
+                                        "[SMART DNS] {} ({}): {error:#}",
+                                        crate::dns::smart::redact_smart_target(target),
+                                        question.name
+                                    ));
+                                }
+                            }
+                            // Smart DNS failed or returned a short response — fall
+                            // through to vpn_dns below (fail-closed, no direct leak).
+                        }
+                    }
+                }
                 if wire::is_suppressed_type(question.qtype) {
                     DnsMetrics::inc(&self.metrics.suppressed);
                     return wire::build_empty_no_error(request, question.q_end);
@@ -220,12 +271,6 @@ impl DnsProxy {
                     }
                 }
             }
-
-            let smart_target = config
-                .smart_dns
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
 
             // 2. Smart DNS list has priority over VPN lists in Split mode,
             //    including over the .ru/.su exclusion.

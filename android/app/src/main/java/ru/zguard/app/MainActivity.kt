@@ -377,9 +377,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     internal fun appVersion(): String = try {
-        packageManager.getPackageInfo(packageName, 0).versionName ?: "2.7.1"
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "3.0.0"
     } catch (_: Exception) {
-        "2.7.1"
+        "3.0.0"
     }
 
     internal fun openSheet(name: String, tab: String = "") {

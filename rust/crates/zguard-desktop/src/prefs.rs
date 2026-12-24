@@ -21,6 +21,13 @@ pub struct UiPrefs {
     pub hide_doh_notice: bool,
     pub use_vps_ai_sync: bool,
     pub ai_config: AiConfig,
+    pub warp_endpoint_override: String,
+    pub warp_routing_mode: String,
+    pub warp_dns: String,
+    pub warp_smart_dns_enabled: bool,
+    pub warp_smart_dns: String,
+    pub warp_mtu: u16,
+    pub warp_use_reserved: bool,
 }
 
 impl Default for UiPrefs {
@@ -37,6 +44,13 @@ impl Default for UiPrefs {
             hide_doh_notice: false,
             use_vps_ai_sync: false,
             ai_config: AiConfig::default(),
+            warp_endpoint_override: String::new(),
+            warp_routing_mode: "full".to_string(),
+            warp_dns: "1.1.1.1".to_string(),
+            warp_smart_dns_enabled: true,
+            warp_smart_dns: "dns.comss.one".to_string(),
+            warp_mtu: 1280,
+            warp_use_reserved: true,
         }
     }
 }
@@ -101,6 +115,25 @@ impl UiPrefs {
             self.font_family = "sans".to_string();
         }
         self.ai_config.normalize();
+        self.warp_endpoint_override = self.warp_endpoint_override.trim().to_string();
+        if self.warp_routing_mode != "electrovelik" {
+            self.warp_routing_mode = "full".to_string();
+        }
+        let dns_trim = self.warp_dns.trim();
+        if dns_trim.parse::<std::net::Ipv4Addr>().is_err() {
+            self.warp_dns = "1.1.1.1".to_string();
+        } else if dns_trim != self.warp_dns {
+            self.warp_dns = dns_trim.to_string();
+        }
+        self.warp_smart_dns = self.warp_smart_dns.trim().to_string();
+        if self.warp_smart_dns.is_empty() {
+            self.warp_smart_dns = "dns.comss.one".to_string();
+        }
+        self.warp_mtu = match self.warp_mtu {
+            1360 => 1360,
+            1420 => 1420,
+            _ => 1280,
+        };
     }
 
     pub fn px(&self, base: f32) -> f32 {

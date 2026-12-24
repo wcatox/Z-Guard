@@ -9,11 +9,15 @@ mod backend;
 #[cfg(windows)]
 mod brand_svg;
 #[cfg(windows)]
+mod easy_view;
+#[cfg(windows)]
 mod icons;
 #[cfg(windows)]
 mod prefs;
 #[cfg(windows)]
 mod theme;
+#[cfg(windows)]
+mod warp_store;
 
 #[cfg(windows)]
 fn main() {

@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "2.7.1"
+  #define AppVersion "3.0.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\stage-windows"

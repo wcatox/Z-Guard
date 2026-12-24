@@ -3,6 +3,7 @@
 mod adapter;
 mod dns;
 mod lan;
+pub mod warp;
 
 use std::ffi::c_void;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -35,6 +36,30 @@ const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_ELEVATION_CLASS: u32 = 20;
 
 type ZgDevice = Device<(ObfsTransportFactory, TunDevice, TunDevice)>;
+
+pub(super) enum TunnelDevice {
+    Obfs(ZgDevice),
+    Warp(warp::WarpDevice),
+}
+
+impl TunnelDevice {
+    async fn force_handshake(
+        &self,
+        server_pub: &PublicKey,
+    ) -> std::result::Result<(), gotatun::device::Error> {
+        match self {
+            Self::Obfs(d) => d.force_handshake(server_pub).await,
+            Self::Warp(d) => d.force_handshake(server_pub).await,
+        }
+    }
+
+    async fn stop(self) {
+        match self {
+            Self::Obfs(d) => d.stop().await,
+            Self::Warp(d) => d.stop().await,
+        }
+    }
+}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -76,7 +101,7 @@ impl Drop for RouteCleanupGuard {
 }
 
 pub struct WindowsTunnel {
-    device: ZgDevice,
+    device: TunnelDevice,
     pub tun_name: String,
     pub if_index: u32,
     pub lan_name: String,
@@ -284,7 +309,7 @@ pub async fn start_tunnel_cancellable(
         .context("build WireGuard device")?;
 
     let tunnel = WindowsTunnel {
-        device,
+        device: TunnelDevice::Obfs(device),
         tun_name,
         if_index,
         lan_name,

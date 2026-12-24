@@ -60,6 +60,11 @@ impl App {
                 } else {
                     0.0
                 };
+                let warp_target = if self.prefs.warp_routing_mode == "full" {
+                    1.0
+                } else {
+                    0.0
+                };
                 let config_target = if self.config_sub == ConfigSubTab::DpiConfig {
                     1.0
                 } else {
@@ -72,6 +77,7 @@ impl App {
                 };
                 self.routing_seg_anim =
                     step_toward(self.routing_seg_anim, routing_target, seg_speed);
+                self.warp_seg_anim = step_toward(self.warp_seg_anim, warp_target, seg_speed);
                 self.config_seg_anim = step_toward(self.config_seg_anim, config_target, seg_speed);
                 self.log_seg_anim = step_toward(self.log_seg_anim, log_target, seg_speed);
                 self.subtab_anim = step_toward(self.subtab_anim, 1.0, seg_speed);
@@ -110,6 +116,13 @@ impl App {
                                     let _ =
                                         tray.set_icon(Some(icons::tray_icon_for(&status.state)));
                                 }
+                            }
+                            let just_connected_warp = self.warp_active
+                                && matches!(status.state, EngineState::Connected)
+                                && !matches!(self.status.state, EngineState::Connected);
+                            if just_connected_warp && !self.warp_trace_loading {
+                                self.warp_trace_loading = true;
+                                self.backend.send(Command::ProbeWarpTrace);
                             }
                             self.status = status;
                         }
@@ -294,6 +307,71 @@ impl App {
                             self.reload_editors_from_disk_quiet();
                             self.auto_count_cache = clean_lines(&self.auto.text()).len();
                             self.toast("Списки обновлены ИИ");
+                        }
+                        BackendEvent::WarpProfileUpdated(profile) => {
+                            self.warp_profile = Some(*profile);
+                            self.warp_busy = false;
+                            self.warp_error = None;
+                            self.toast("Профиль WARP обновлён");
+                        }
+                        BackendEvent::WarpError(err) => {
+                            self.warp_busy = false;
+                            self.warp_error = Some(err.clone());
+                            self.toast(err);
+                        }
+                        BackendEvent::WarpScanResults(res) => {
+                            self.warp_scanning = false;
+                            match res {
+                                Ok(results) if !results.is_empty() => {
+                                    let best = results[0].clone();
+                                    self.prefs.warp_endpoint_override = best.endpoint.clone();
+                                    self.save_prefs_preserve_inputs();
+                                    self.warp_scan_results = results;
+                                    self.warp_error = None;
+                                    self.toast(format!(
+                                        "Лучший WARP: {} ({} мс)",
+                                        best.endpoint, best.rtt_ms
+                                    ));
+                                    if self.warp_active
+                                        && matches!(self.status.state, EngineState::Connected)
+                                    {
+                                        self.connect_warp();
+                                    }
+                                }
+                                Ok(_) => {
+                                    self.warp_scan_results.clear();
+                                    self.toast("Ни один эндпоинт WARP не ответил");
+                                }
+                                Err(err) => {
+                                    self.warp_error = Some(format!("Проверка WARP: {err}"));
+                                    self.toast(format!("Проверка WARP: {err}"));
+                                }
+                            }
+                        }
+                        BackendEvent::WarpTraceUpdated(res) => {
+                            self.warp_trace_loading = false;
+                            match res {
+                                Ok(info) => {
+                                    self.warp_trace_info = Some(info);
+                                }
+                                Err(err) => {
+                                    self.toast(format!("Trace WARP: {err}"));
+                                }
+                            }
+                        }
+                        BackendEvent::WarpSpeedUpdated(res) => {
+                            self.warp_speed_loading = false;
+                            match res {
+                                Ok((mbps, ttfb_ms)) => {
+                                    self.warp_speed_mbps = Some((mbps, ttfb_ms));
+                                    self.toast(format!(
+                                        "Скорость WARP: {mbps:.1} Мбит/с (TTFB {ttfb_ms} мс)"
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.toast(format!("Тест скорости: {err}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -1022,14 +1100,19 @@ impl App {
                 Task::none()
             }
             Message::Connect => {
-                if matches!(
-                    self.status.state,
-                    EngineState::Connected | EngineState::Connecting
-                ) {
+                if !self.warp_active
+                    && matches!(
+                        self.status.state,
+                        EngineState::Connected | EngineState::Connecting
+                    )
+                {
                     return Task::none();
                 }
                 self.flush_dirty_saves();
                 if let Some(profile) = &self.profile {
+                    self.warp_active = false;
+                    self.warp_busy = false;
+                    self.warp_error = None;
                     self.backend.send(Command::Connect {
                         profile: Box::new(profile.clone()),
                         config: self.config.clone(),
@@ -1047,7 +1130,199 @@ impl App {
                     self.ai_dpi_running = false;
                     self.ai_dpi_status = Some(("ИИ-тренер DPI отменён".into(), false));
                 }
+                self.warp_active = false;
+                self.warp_busy = false;
+                self.warp_trace_info = None;
+                self.warp_speed_mbps = None;
                 self.backend.send(Command::Disconnect);
+                Task::none()
+            }
+            Message::WarpToggle => {
+                if self.warp_busy {
+                    return Task::none();
+                }
+                let active_conn = self.warp_active
+                    && matches!(
+                        self.status.state,
+                        EngineState::Connected | EngineState::Connecting
+                    );
+                if active_conn {
+                    self.warp_active = false;
+                    self.warp_error = None;
+                    self.backend.send(Command::Disconnect);
+                } else {
+                    self.connect_warp();
+                }
+                Task::none()
+            }
+            Message::WarpRoutingMode(mode) => {
+                let normalized = if mode == "electrovelik" {
+                    "electrovelik"
+                } else {
+                    "full"
+                };
+                if self.prefs.warp_routing_mode != normalized {
+                    self.prefs.warp_routing_mode = normalized.to_string();
+                    self.last_anim_frame = Some(Instant::now());
+                    self.save_prefs_preserve_inputs();
+                    if self.warp_active && matches!(self.status.state, EngineState::Connected) {
+                        self.connect_warp();
+                    }
+                }
+                Task::none()
+            }
+            Message::WarpToggleAdvanced => {
+                self.warp_advanced_open = !self.warp_advanced_open;
+                Task::none()
+            }
+            Message::WarpEndpointChanged(val) => {
+                self.prefs.warp_endpoint_override = val;
+                self.prefs_dirty_at = Some(Instant::now());
+                Task::none()
+            }
+            Message::WarpEndpointPreset(val) => {
+                self.prefs.warp_endpoint_override = val;
+                self.save_prefs_preserve_inputs();
+                if self.warp_active && matches!(self.status.state, EngineState::Connected) {
+                    self.connect_warp();
+                }
+                Task::none()
+            }
+            Message::WarpScanStart => {
+                if self.warp_scanning || self.warp_busy {
+                    return Task::none();
+                }
+                if let Some(profile) = self.warp_profile.clone() {
+                    self.warp_scanning = true;
+                    self.warp_error = None;
+                    self.backend.send(Command::ScanWarp {
+                        profile: Box::new(profile),
+                        use_reserved: self.prefs.warp_use_reserved,
+                    });
+                    self.toast("Проверка эндпоинтов WARP…");
+                } else {
+                    self.toast("Сначала нажмите «Включить Easy», чтобы зарегистрировать WARP");
+                }
+                Task::none()
+            }
+            Message::WarpProbeTrace => {
+                if self.warp_trace_loading
+                    || !self.warp_active
+                    || !matches!(self.status.state, EngineState::Connected)
+                {
+                    return Task::none();
+                }
+                self.warp_trace_loading = true;
+                self.backend.send(Command::ProbeWarpTrace);
+                Task::none()
+            }
+            Message::WarpProbeSpeed => {
+                if self.warp_speed_loading
+                    || !self.warp_active
+                    || !matches!(self.status.state, EngineState::Connected)
+                {
+                    return Task::none();
+                }
+                self.warp_speed_loading = true;
+                self.backend.send(Command::ProbeWarpSpeed);
+                Task::none()
+            }
+            Message::WarpDnsChanged(val) => {
+                self.prefs.warp_dns = val;
+                self.prefs_dirty_at = Some(Instant::now());
+                Task::none()
+            }
+            Message::WarpSmartDnsToggle(val) => {
+                self.prefs.warp_smart_dns_enabled = val;
+                self.save_prefs_preserve_inputs();
+                if self.warp_active && matches!(self.status.state, EngineState::Connected) {
+                    self.connect_warp();
+                }
+                Task::none()
+            }
+            Message::WarpSmartDnsChanged(val) => {
+                self.prefs.warp_smart_dns = val;
+                self.prefs_dirty_at = Some(Instant::now());
+                Task::none()
+            }
+            Message::WarpSmartDnsPreset(val) => {
+                self.prefs.warp_smart_dns = val;
+                self.prefs.warp_smart_dns_enabled = true;
+                self.save_prefs_preserve_inputs();
+                if self.warp_active && matches!(self.status.state, EngineState::Connected) {
+                    self.connect_warp();
+                }
+                Task::none()
+            }
+            Message::WarpMtuPicked(mtu) => {
+                let normalized = match mtu {
+                    1360 => 1360,
+                    1420 => 1420,
+                    _ => 1280,
+                };
+                if self.prefs.warp_mtu != normalized {
+                    self.prefs.warp_mtu = normalized;
+                    self.save_prefs_preserve_inputs();
+                    if self.warp_active && matches!(self.status.state, EngineState::Connected) {
+                        self.connect_warp();
+                    }
+                }
+                Task::none()
+            }
+            Message::WarpUseReserved(val) => {
+                self.prefs.warp_use_reserved = val;
+                self.save_prefs_preserve_inputs();
+                Task::none()
+            }
+            Message::WarpSaveSettings => {
+                let raw_ep = self.prefs.warp_endpoint_override.trim().to_string();
+                if !raw_ep.is_empty() {
+                    match zguard_core::warp::normalize_warp_endpoint(&raw_ep) {
+                        Ok(norm) => self.prefs.warp_endpoint_override = norm,
+                        Err(err) => {
+                            self.warp_error = Some(format!("Некорректный endpoint: {err}"));
+                            self.toast(format!("Некорректный endpoint: {err}"));
+                            return Task::none();
+                        }
+                    }
+                }
+                self.prefs.normalize();
+                self.save_prefs();
+                self.warp_error = None;
+                self.toast("Настройки WARP сохранены");
+                Task::none()
+            }
+            Message::WarpRegenerate => {
+                if self.warp_busy {
+                    return Task::none();
+                }
+                let reconnect = self.warp_active
+                    && matches!(
+                        self.status.state,
+                        EngineState::Connected | EngineState::Connecting
+                    );
+                self.warp_busy = true;
+                self.warp_error = None;
+                let connect_after = reconnect.then(|| Box::new(self.build_warp_params()));
+                self.backend.send(Command::RegisterWarp { connect_after });
+                Task::none()
+            }
+            Message::WarpDeleteProfile => {
+                if self.warp_busy {
+                    return Task::none();
+                }
+                if self.warp_active {
+                    self.warp_active = false;
+                    self.backend.send(Command::Disconnect);
+                }
+                if let Err(err) = crate::warp_store::delete_warp_profile(&self.dir) {
+                    self.warp_error = Some(format!("Не удалось удалить профиль: {err}"));
+                    self.toast(format!("Ошибка удаления WARP: {err}"));
+                } else {
+                    self.warp_profile = None;
+                    self.warp_error = None;
+                    self.toast("Профиль WARP удалён");
+                }
                 Task::none()
             }
             Message::OpenPanel => {
@@ -1577,6 +1852,65 @@ impl App {
             self.logs_cache_last_line = last_line;
         }
     }
+    fn build_warp_params(&self) -> crate::backend::WarpConnectParams {
+        let ep = self.prefs.warp_endpoint_override.trim();
+        let endpoint_override = (!ep.is_empty()).then(|| ep.to_string());
+        let dns = {
+            let trimmed = self.prefs.warp_dns.trim();
+            if trimmed.parse::<Ipv4Addr>().is_ok() {
+                trimmed.to_string()
+            } else {
+                "1.1.1.1".to_string()
+            }
+        };
+        crate::backend::WarpConnectParams {
+            profile: self
+                .warp_profile
+                .clone()
+                .unwrap_or_else(|| zguard_core::warp::WarpProfile {
+                    device_id: String::new(),
+                    access_token: String::new(),
+                    private_key: String::new(),
+                    peer_public_key: String::new(),
+                    endpoint: String::new(),
+                    address_v4: String::new(),
+                    address_v6: String::new(),
+                    reserved: [0; 3],
+                    created_at: String::new(),
+                }),
+            endpoint_override,
+            routing_mode: self.prefs.warp_routing_mode.clone(),
+            vpn_dns: dns,
+            smart_dns_enabled: self.prefs.warp_smart_dns_enabled,
+            smart_dns: self.prefs.warp_smart_dns.clone(),
+            mtu: self.prefs.warp_mtu,
+            use_reserved: self.prefs.warp_use_reserved,
+            config: self.config.clone(),
+        }
+    }
+
+    fn connect_warp(&mut self) {
+        let raw_ep = self.prefs.warp_endpoint_override.trim().to_string();
+        if !raw_ep.is_empty() {
+            if let Err(err) = zguard_core::warp::normalize_warp_endpoint(&raw_ep) {
+                self.warp_error = Some(format!("Некорректный endpoint: {err}"));
+                self.toast(format!("Некорректный endpoint: {err}"));
+                return;
+            }
+        }
+        self.warp_error = None;
+        self.warp_active = true;
+        let params = self.build_warp_params();
+        if self.warp_profile.is_some() {
+            self.warp_busy = false;
+            self.backend.send(Command::ConnectWarp(Box::new(params)));
+        } else {
+            self.warp_busy = true;
+            self.backend.send(Command::RegisterWarp {
+                connect_after: Some(Box::new(params)),
+            });
+        }
+    }
 }
 
 fn step_toward(current: f32, target: f32, factor: f32) -> f32 {
@@ -1591,10 +1925,11 @@ fn step_toward(current: f32, target: f32, factor: f32) -> f32 {
 fn tab_index(t: Tab) -> i32 {
     match t {
         Tab::Connection => 0,
-        Tab::Routing => 1,
-        Tab::Config => 2,
-        Tab::Settings => 3,
-        Tab::Ai => 4,
+        Tab::Easy => 1,
+        Tab::Routing => 2,
+        Tab::Config => 3,
+        Tab::Settings => 4,
+        Tab::Ai => 5,
     }
 }
 

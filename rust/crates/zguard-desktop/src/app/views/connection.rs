@@ -14,19 +14,22 @@ impl App {
         let p = &self.prefs;
         let font = p.ui_font();
         let state = &self.status.state;
-        let connected = matches!(state, EngineState::Connected);
-        let connecting = matches!(state, EngineState::Connecting);
+        let engine_connected = matches!(state, EngineState::Connected);
+        let engine_connecting = matches!(state, EngineState::Connecting);
+        let easy_running = self.warp_active && (engine_connected || engine_connecting);
+        let connected = !self.warp_active && engine_connected;
+        let connecting = !self.warp_active && engine_connecting;
         let profile = self.profile.as_ref();
 
         let name = profile.map(|pr| pr.name.as_str()).unwrap_or("Нет профиля");
-        let endpoint = if !self.status.endpoint.is_empty() {
+        let endpoint = if !self.warp_active && !self.status.endpoint.is_empty() {
             self.status.endpoint.clone()
         } else {
             profile
                 .map(|pr| format!("{}:{}", pr.endpoint, pr.port))
                 .unwrap_or_else(|| "Импортируйте zguard://".into())
         };
-        let wg_addr = if !self.status.tun_ip.is_empty() {
+        let wg_addr = if !self.warp_active && !self.status.tun_ip.is_empty() {
             self.status.tun_ip.clone()
         } else {
             profile
@@ -77,12 +80,29 @@ impl App {
 
         let hero_left = column![
             row![
-                icons::render(status_tray_icon(state), p.px(22.0), Color::WHITE),
-                text(status_label(state)).font(font).size(p.font(22.0)),
+                icons::render(
+                    if easy_running {
+                        icons::Icon::BrandSimple
+                    } else {
+                        status_tray_icon(state)
+                    },
+                    p.px(22.0),
+                    Color::WHITE
+                ),
+                text(if easy_running {
+                    "Активен режим Z-Guard Easy (WARP)"
+                } else {
+                    status_label(state)
+                })
+                .font(font)
+                .size(p.font(22.0)),
             ]
             .spacing(p.px(12.0))
             .align_y(Center),
-            text(if p.hide_profile_details {
+            text(if easy_running {
+                "При подключении обычного профиля VPS режим Easy отключится автоматически"
+                    .to_string()
+            } else if p.hide_profile_details {
                 "Данные профиля скрыты в настройках".to_string()
             } else {
                 format!("{name}  ·  {endpoint}  ·  {wg_addr}")
@@ -100,6 +120,8 @@ impl App {
                 "Отключить"
             } else if connecting {
                 "Подключение…"
+            } else if easy_running {
+                "Подключить VPS"
             } else {
                 "Подключить"
             })
@@ -118,22 +140,43 @@ impl App {
             Message::Connect
         });
 
-        let hero_right = row![
+        let mut hero_right = row![
             kv(
                 "Задержка",
-                self.status
-                    .ping_ms
-                    .map(|v| format!("{v} мс"))
-                    .unwrap_or_else(|| "—".into()),
+                if easy_running {
+                    "—".into()
+                } else {
+                    self.status
+                        .ping_ms
+                        .map(|v| format!("{v} мс"))
+                        .unwrap_or_else(|| "—".into())
+                },
                 p,
             ),
-            kv("Маршруты", self.status.routes.to_string(), p),
+            kv(
+                "Маршруты",
+                if easy_running {
+                    "—".into()
+                } else {
+                    self.status.routes.to_string()
+                },
+                p,
+            ),
             container(Space::new().width(1.0).height(p.px(32.0))).style(theme::divider),
             action_btn,
         ]
         .width(Shrink)
         .spacing(p.px(20.0))
         .align_y(Center);
+
+        if easy_running {
+            hero_right = hero_right.push(
+                button(text("Отключить Easy").font(font).size(p.font(13.0)))
+                    .padding([p.px(12.0), p.px(16.0)])
+                    .style(theme::quiet_btn)
+                    .on_press(Message::Disconnect),
+            );
+        }
 
         let hero = container(
             row![hero_left, hero_right]
@@ -153,7 +196,7 @@ impl App {
 
         let lane_b_left = column![
             row![
-                status_dot_value(self.status.stream_b, p.px(8.0)),
+                status_dot_value(!easy_running && self.status.stream_b, p.px(8.0)),
                 text("Туннель WireGuard").font(font).size(p.font(14.0)),
             ]
             .spacing(p.px(8.0))
@@ -197,7 +240,7 @@ impl App {
 
         let lane_a_left = column![
             row![
-                status_dot_value(self.status.stream_a, p.px(8.0)),
+                status_dot_value(!easy_running && self.status.stream_a, p.px(8.0)),
                 text("Прямой канал с DPI-обходом")
                     .font(font)
                     .size(p.font(14.0)),

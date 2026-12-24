@@ -2189,9 +2189,10 @@ dependencies = [
 
 [[package]]
 name = "zguard-core"
-version = "2.7.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
+ "base64",
  "chrono",
  "gotatun",
  "ipnet",
@@ -2205,12 +2206,13 @@ dependencies = [
  "tokio-rustls",
  "url",
  "webpki-roots",
+ "zeroize",
  "zguard-proto",
 ]
 
 [[package]]
 name = "zguard-proto"
-version = "2.7.1"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "base64",

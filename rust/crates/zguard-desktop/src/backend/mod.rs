@@ -3,6 +3,9 @@
 mod ai_ops;
 mod probes;
 mod session;
+mod warp_ops;
+
+pub(crate) use warp_ops::WarpConnectParams;
 
 use std::collections::{HashSet, VecDeque};
 use std::net::Ipv4Addr;
@@ -72,6 +75,11 @@ pub enum BackendEvent {
     AiRoutingPreview(Result<RoutingSuggestion, String>),
     AiDiagResult(Result<NetworkDiagnosis, String>),
     AiListsApplied,
+    WarpProfileUpdated(Box<zguard_core::warp::WarpProfile>),
+    WarpError(String),
+    WarpScanResults(Result<Vec<zguard_core::warp::WarpScanResult>, String>),
+    WarpTraceUpdated(Result<zguard_core::warp::WarpTraceInfo, String>),
+    WarpSpeedUpdated(Result<(f64, u64), String>),
 }
 
 pub enum Command {
@@ -79,6 +87,16 @@ pub enum Command {
         profile: Box<Profile>,
         config: AppConfig,
     },
+    ConnectWarp(Box<WarpConnectParams>),
+    RegisterWarp {
+        connect_after: Option<Box<WarpConnectParams>>,
+    },
+    ScanWarp {
+        profile: Box<zguard_core::warp::WarpProfile>,
+        use_reserved: bool,
+    },
+    ProbeWarpTrace,
+    ProbeWarpSpeed,
     Disconnect,
     ReloadRules,
     UpdateConfig(AppConfig),
@@ -575,6 +593,116 @@ async fn run_loop(
                                 }));
                             }
                         }
+                    }
+                    Command::ConnectWarp(params) => {
+                        if let Some(old) = session.take() {
+                            old.stop().await;
+                        }
+                        session_id = session_id.wrapping_add(1);
+                        desired = None;
+                        last_failover = None;
+                        reconnect_retries = 0;
+                        next_reconnect_at = None;
+                        if ai_dpi_in_flight {
+                            ai_dpi_in_flight = false;
+                            let _ = events.send(BackendEvent::AiDpiResult(Err(
+                                "ИИ-тренер DPI отменён: переключение на WARP".into(),
+                            )));
+                        }
+                        let ep_label = params
+                            .endpoint_override
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| format!("WARP {}", s.trim()))
+                            .unwrap_or_else(|| "WARP (авто)".to_string());
+                        let tun_ip = params.profile.address_v4.clone();
+                        let _ = events.send(BackendEvent::Status(Status {
+                            state: EngineState::Connecting,
+                            ping_ms: None,
+                            stream_a: false,
+                            stream_b: false,
+                            routes: 0,
+                            endpoint: ep_label.clone(),
+                            tun_ip: tun_ip.clone(),
+                            auto_count: 0,
+                        }));
+                        let (connect_res, interrupt) = warp_ops::start_warp_session_with_cancel(
+                            *params,
+                            lists_dir.clone(),
+                            cmd_tx.clone(),
+                            logs.clone(),
+                            &mut commands,
+                            &mut deferred_cmds,
+                        )
+                        .await;
+                        if let Some(intr) = interrupt {
+                            if let Ok(session_value) = connect_res {
+                                session_value.stop().await;
+                            }
+                            match intr {
+                                PendingInterrupt::Disconnect => {
+                                    discard_session_deferred(&mut deferred_cmds, &events);
+                                    let _ = events.send(BackendEvent::Status(disconnected_status()));
+                                    continue;
+                                }
+                                PendingInterrupt::Shutdown(done) => {
+                                    let _ = done.send(());
+                                    break;
+                                }
+                            }
+                        }
+                        match connect_res {
+                            Ok(session_value) => {
+                                let status = session_value.status();
+                                spawn_initial_ping(&session_value, &cmd_tx);
+                                session = Some(session_value);
+                                last_wall = SystemTime::now();
+                                last_mono = Instant::now();
+                                tick_count = 0;
+                                let _ = events.send(BackendEvent::Status(status));
+                            }
+                            Err(error) => {
+                                logs.log(format!("[WARP] ошибка подключения: {error:#}"));
+                                let diag = error.to_string();
+                                let _ = events.send(BackendEvent::WarpError(diag.clone()));
+                                let _ = events.send(BackendEvent::Status(Status {
+                                    state: EngineState::Error(diag),
+                                    ping_ms: None,
+                                    stream_a: false,
+                                    stream_b: false,
+                                    routes: 0,
+                                    endpoint: ep_label,
+                                    tun_ip: String::new(),
+                                    auto_count: 0,
+                                }));
+                            }
+                        }
+                    }
+                    Command::RegisterWarp { connect_after } => {
+                        warp_ops::spawn_warp_register(
+                            events.clone(),
+                            lists_dir.clone(),
+                            logs.clone(),
+                            connect_after.map(|b| *b),
+                            cmd_tx.clone(),
+                        );
+                    }
+                    Command::ScanWarp {
+                        profile,
+                        use_reserved,
+                    } => {
+                        warp_ops::spawn_warp_scan(
+                            events.clone(),
+                            *profile,
+                            use_reserved,
+                            logs.clone(),
+                        );
+                    }
+                    Command::ProbeWarpTrace => {
+                        warp_ops::spawn_warp_trace(events.clone(), logs.clone());
+                    }
+                    Command::ProbeWarpSpeed => {
+                        warp_ops::spawn_warp_speed(events.clone(), logs.clone());
                     }
                     Command::Disconnect => {
                         session_id = session_id.wrapping_add(1);

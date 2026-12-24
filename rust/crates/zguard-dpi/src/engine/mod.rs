@@ -246,7 +246,7 @@ fn build_filter(config: &DpiConfig, strategy: &DpiStrategy) -> String {
     }
     for rule in &strategy.udp_rules {
         let len_guard = match rule.payload_kind {
-            UdpFakeKind::QuicInitial => "ip.Length >= 1228",
+            UdpFakeKind::QuicInitial => "(ip.Length >= 1228 and udp.Payload[0] >= 0xC0)",
             UdpFakeKind::DiscordStun => "ip.Length <= 284",
         };
         let mut range_terms = Vec::new();
@@ -292,5 +292,47 @@ fn handle_packet(ctx: &mut WorkerCtx, data: &[u8], address: &WINDIVERT_ADDRESS) 
         6 => handle_tcp(ctx, data, address, &ip),
         17 => handle_udp(ctx, data, address, &ip),
         _ => send_original(&ctx.divert, data, address),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strategy::{AutoLearnConfig, DpiConfigFormat, UdpFakeBlob, UdpFakeKind, UdpRule};
+
+    #[test]
+    fn build_filter_quic_excludes_1rtt_data() {
+        let config = DpiConfig::default();
+        let strategy = DpiStrategy {
+            raw_zapret2: String::new(),
+            format: DpiConfigFormat::Zapret2Lua,
+            autohostlist: AutoLearnConfig::default(),
+            tcp_rules: vec![],
+            udp_rules: vec![UdpRule {
+                port_ranges: vec![(443, 443)],
+                repeats: 1,
+                out_limit: None,
+                payload_kind: UdpFakeKind::QuicInitial,
+                fake_blob: UdpFakeBlob::QuicInitial,
+                badsum: false,
+                match_direct: true,
+                match_auto: false,
+                exclude_direct: false,
+                exclude_vpn: false,
+                include_domains: vec![],
+                exclude_domains: vec![],
+                custom_fake_blob: None,
+            }],
+            warnings: vec![],
+        };
+        let filter = build_filter(&config, &strategy);
+        assert!(
+            filter.contains("udp.Payload[0] >= 0xC0"),
+            "filter must carry the QUIC long-header payload guard: {filter}"
+        );
+        assert!(
+            filter.contains("ip.Length >= 1228"),
+            "filter must keep the length guard: {filter}"
+        );
     }
 }

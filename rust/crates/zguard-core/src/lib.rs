@@ -16,6 +16,7 @@ pub mod net;
 pub mod sync;
 pub mod transport;
 pub mod tun;
+pub mod warp;
 
 pub use ai::{
     diagnose_network, filter_safe_tail_domains, list_ai_models, resolve_tail,

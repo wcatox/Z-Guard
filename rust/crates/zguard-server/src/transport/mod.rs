@@ -2,6 +2,7 @@ mod icmp;
 mod session;
 mod udp;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -63,6 +64,13 @@ pub(super) fn is_wireguard_data(payload: &[u8]) -> bool {
 
 pub(super) fn decode_payload(obfs: &WgObfs, raw: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     obfs.open_into(raw, out)
+}
+
+// Per-thread stack buffer for UDP TX: zero `Arc<Mutex<Vec<u8>>>` contention
+// across Tokio workers. The `RefCell` borrow is always dropped before any
+// `.await` (the `Vec` is only copied on the rare `WouldBlock` fallback).
+thread_local! {
+    static TX_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(2048));
 }
 
 #[derive(Clone)]
@@ -286,7 +294,6 @@ impl UdpTransportFactory for ServerObfsFactory {
                 icmp_tx: icmp_tx.clone(),
                 obfs: self.obfs.clone(),
                 control: self.control.clone(),
-                tx_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
             },
             ServerObfsRecv {
                 udp_primary,
@@ -311,7 +318,6 @@ pub struct ServerObfsSend {
     icmp_tx: Option<mpsc::Sender<(Vec<u8>, Ipv4Addr)>>,
     obfs: Arc<WgObfs>,
     control: TransportControl,
-    tx_buf: Arc<Mutex<Vec<u8>>>,
 }
 
 impl UdpSend for ServerObfsSend {
@@ -340,13 +346,13 @@ impl UdpSend for ServerObfsSend {
                     _ => &self.udp_primary,
                 };
                 let mut owned_fallback = None;
-                let fast = {
-                    let mut tx_buf = self.tx_buf.lock().unwrap_or_else(|e| e.into_inner());
+                let fast = TX_BUF.with(|cell| {
+                    let mut tx_buf = cell.borrow_mut();
                     let len = self
                         .obfs
                         .encode_into(packet.as_ref(), mask_data, &mut tx_buf);
                     if len == 0 {
-                        return Ok(());
+                        return Some(Ok(0));
                     }
                     match socket.try_send_to(&tx_buf[..len], real_addr) {
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -355,7 +361,7 @@ impl UdpSend for ServerObfsSend {
                         }
                         other => Some(other),
                     }
-                };
+                });
                 match fast {
                     Some(Ok(_)) => {}
                     Some(Err(e)) if udp::is_transient_udp_error(&e) => {}
@@ -378,13 +384,13 @@ impl UdpSend for ServerObfsSend {
                 let Some(icmp_tx) = &self.icmp_tx else {
                     return Ok(());
                 };
-                let icmp_packet = {
-                    let mut tx_buf = self.tx_buf.lock().unwrap_or_else(|e| e.into_inner());
+                let icmp_packet = TX_BUF.with(|cell| {
+                    let mut tx_buf = cell.borrow_mut();
                     let len = self
                         .obfs
                         .encode_into(packet.as_ref(), mask_data, &mut tx_buf);
                     if len == 0 {
-                        return Ok(());
+                        return Vec::new();
                     }
                     let mut icmp_buf = Vec::with_capacity(len.saturating_add(16));
                     encode_server_icmp_into(
@@ -394,7 +400,10 @@ impl UdpSend for ServerObfsSend {
                         &tx_buf[..len],
                     );
                     icmp_buf
-                };
+                });
+                if icmp_packet.is_empty() {
+                    return Ok(());
+                }
                 let _ = icmp_tx.try_send((icmp_packet, ip));
             }
         }

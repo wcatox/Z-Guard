@@ -62,6 +62,18 @@ pub struct App {
     log_source: LogSource,
     dir: PathBuf,
     profile: Option<Profile>,
+    warp_profile: Option<zguard_core::warp::WarpProfile>,
+    warp_active: bool,
+    warp_busy: bool,
+    warp_error: Option<String>,
+    warp_advanced_open: bool,
+    warp_seg_anim: f32,
+    warp_scanning: bool,
+    warp_scan_results: Vec<zguard_core::warp::WarpScanResult>,
+    warp_trace_info: Option<zguard_core::warp::WarpTraceInfo>,
+    warp_trace_loading: bool,
+    warp_speed_mbps: Option<(f64, u64)>,
+    warp_speed_loading: bool,
     config: AppConfig,
     prefs: UiPrefs,
     vpn: text_editor::Content,
@@ -151,6 +163,7 @@ impl App {
     fn new() -> (Self, Task<Message>) {
         let dir = default_data_dir();
         let profile = Profile::load(dir.join("profile.json")).ok();
+        let warp_profile = crate::warp_store::load_warp_profile(&dir);
         let mut config = AppConfig::load(dir.join("app-config.json")).unwrap_or_default();
         config.normalize();
         let mut prefs = UiPrefs::load(&dir.join("ui-prefs.json"));
@@ -232,6 +245,11 @@ impl App {
             } else {
                 0.0
             },
+            warp_seg_anim: if prefs.warp_routing_mode == "full" {
+                1.0
+            } else {
+                0.0
+            },
             config_seg_anim: 0.0,
             log_seg_anim: 0.0,
             log_anim: 1.0,
@@ -274,6 +292,17 @@ impl App {
             prefs,
             config,
             profile,
+            warp_profile,
+            warp_active: false,
+            warp_busy: false,
+            warp_error: None,
+            warp_advanced_open: false,
+            warp_scanning: false,
+            warp_scan_results: Vec::new(),
+            warp_trace_info: None,
+            warp_trace_loading: false,
+            warp_speed_mbps: None,
+            warp_speed_loading: false,
             dir,
             dpi_parse_cache: DpiStrategy::parse(&dpi_text).map(|s| s.summary()),
             auto_count_cache: auto_count_init,
@@ -329,6 +358,11 @@ impl App {
         } else {
             0.0
         };
+        let warp_target = if self.prefs.warp_routing_mode == "full" {
+            1.0
+        } else {
+            0.0
+        };
         let config_target = if self.config_sub == ConfigSubTab::DpiConfig {
             1.0
         } else {
@@ -350,6 +384,7 @@ impl App {
             || (self.dpi_presets_anim - dpi_target).abs() > 0.002
             || (self.tab_anim - 1.0).abs() > 0.002
             || (self.routing_seg_anim - routing_target).abs() > 0.002
+            || (self.warp_seg_anim - warp_target).abs() > 0.002
             || (self.config_seg_anim - config_target).abs() > 0.002
             || (self.log_seg_anim - log_target).abs() > 0.002
             || (self.subtab_anim - 1.0).abs() > 0.002
@@ -390,6 +425,7 @@ impl App {
 
         let body = match self.tab {
             Tab::Connection => self.view_connection(),
+            Tab::Easy => self.view_easy(),
             Tab::Routing => self.view_routing(),
             Tab::Config => self.view_config(),
             Tab::Settings => self.view_settings(),
@@ -517,6 +553,32 @@ impl App {
         }
 
         layered
+    }
+
+    fn view_easy(&self) -> Element<'_, Message> {
+        crate::easy_view::view_easy(crate::easy_view::EasyViewData {
+            prefs: &self.prefs,
+            status: &self.status,
+            warp_active: self.warp_active,
+            warp_profile: self.warp_profile.as_ref(),
+            warp_busy: self.warp_busy,
+            warp_error: self.warp_error.as_deref(),
+            advanced_open: self.warp_advanced_open,
+            endpoint_override: &self.prefs.warp_endpoint_override,
+            routing_mode: &self.prefs.warp_routing_mode,
+            dns_input: &self.prefs.warp_dns,
+            smart_dns_enabled: self.prefs.warp_smart_dns_enabled,
+            smart_dns_input: &self.prefs.warp_smart_dns,
+            mtu: self.prefs.warp_mtu,
+            use_reserved: self.prefs.warp_use_reserved,
+            routing_seg_anim: self.warp_seg_anim,
+            scanning: self.warp_scanning,
+            scan_results: &self.warp_scan_results,
+            trace_info: self.warp_trace_info.as_ref(),
+            trace_loading: self.warp_trace_loading,
+            speed_mbps: self.warp_speed_mbps,
+            speed_loading: self.warp_speed_loading,
+        })
     }
 
     fn view_ai(&self) -> Element<'_, Message> {

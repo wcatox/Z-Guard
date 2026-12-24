@@ -2,6 +2,7 @@
 
 #![cfg(windows)]
 
+pub mod dpapi;
 pub mod processes;
 pub mod routes;
 pub mod tun;

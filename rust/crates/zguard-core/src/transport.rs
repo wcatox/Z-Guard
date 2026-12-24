@@ -7,10 +7,11 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::RefCell;
 use std::io;
 use std::mem::MaybeUninit;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gotatun::packet::{Packet, PacketBufPool};
@@ -74,6 +75,13 @@ fn random_ephemeral_port() -> u16 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u32(std::process::id());
     40_000 + (h.finish() % 20_000) as u16
+}
+
+// Per-thread stack buffer for UDP TX: zero `Arc<Mutex<Vec<u8>>>` contention
+// across Tokio workers. The `RefCell` borrow is always dropped before any
+// `.await` (the `Vec` is only copied on the rare `WouldBlock` fallback).
+thread_local! {
+    static TX_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(2048));
 }
 
 /// Transport selected by the panel/profile.
@@ -158,7 +166,6 @@ impl UdpTransportFactory for ObfsTransportFactory {
                         socket: socket.clone(),
                         obfs: self.obfs.clone(),
                         obfs_data: self.config.obfs_data,
-                        tx_buf: Arc::new(Mutex::new(Vec::with_capacity(2048))),
                     }),
                     ObfsRecv::Udp(UdpObfsRecv {
                         socket,
@@ -249,7 +256,6 @@ pub struct UdpObfsSend {
     socket: Arc<UdpSocket>,
     obfs: Arc<WgObfs>,
     obfs_data: bool,
-    tx_buf: Arc<Mutex<Vec<u8>>>,
 }
 
 impl UdpSend for UdpObfsSend {
@@ -257,13 +263,13 @@ impl UdpSend for UdpObfsSend {
 
     async fn send_to(&self, packet: Packet, destination: SocketAddr) -> io::Result<()> {
         let mut owned_fallback: Option<Vec<u8>> = None;
-        let fast_res: Option<io::Result<usize>> = {
-            let mut tx_buf = self.tx_buf.lock().unwrap_or_else(|e| e.into_inner());
+        let fast_res: Option<io::Result<usize>> = TX_BUF.with(|cell| {
+            let mut tx_buf = cell.borrow_mut();
             let len = self
                 .obfs
                 .encode_into(packet.as_ref(), self.obfs_data, &mut tx_buf);
             if len == 0 {
-                return Ok(());
+                return Some(Ok(0));
             }
             let wire = &tx_buf[..len];
 
@@ -283,7 +289,7 @@ impl UdpSend for UdpObfsSend {
                 }
                 other => Some(other),
             }
-        };
+        });
 
         let result = match fast_res {
             Some(r) => r,

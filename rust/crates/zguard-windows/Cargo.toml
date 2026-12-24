@@ -13,6 +13,8 @@ sha2.workspace = true
 tokio.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Security_Cryptography",
 ] }
+zeroize.workspace = true
 zguard-core = { path = "../zguard-core" }
 zguard-proto = { path = "../zguard-proto" }

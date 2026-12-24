@@ -19,8 +19,8 @@ android {
         applicationId = "ru.zguard.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 28
-        versionName = "2.7.1"
+        versionCode = 30
+        versionName = "3.0.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }

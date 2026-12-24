@@ -28,6 +28,7 @@ impl App {
             }),
             Space::new().height(p.px(4.0)),
             self.nav_item("Подключение", Icon::Power, Tab::Connection),
+            self.nav_item("Z-Guard Easy", Icon::BrandSimple, Tab::Easy),
             self.nav_item("Маршрутизация", Icon::Route, Tab::Routing),
             self.nav_item("Конфигурация", Icon::Terminal, Tab::Config),
             self.nav_item("Настройки", Icon::Settings, Tab::Settings),
@@ -40,7 +41,9 @@ impl App {
                 row![
                     status_dot(&self.status.state, p.px(8.0)),
                     column![
-                        text(if p.hide_profile_details {
+                        text(if self.warp_active {
+                            "Z-Guard Easy (WARP)".to_string()
+                        } else if p.hide_profile_details {
                             "Профиль скрыт".to_string()
                         } else {
                             profile_label(self.profile.as_ref())

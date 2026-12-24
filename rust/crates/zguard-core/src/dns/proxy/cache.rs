@@ -171,6 +171,15 @@ pub(super) fn mode_key(
     question_name: &str,
 ) -> u8 {
     if config.routing_mode == RoutingMode::Full {
+        let smart_enabled = config
+            .smart_dns
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .is_some();
+        if config.allow_smart_in_full && smart_enabled && lists.is_smart(question_name) {
+            return 2;
+        }
         return 3;
     }
     let smart_enabled = config
@@ -218,5 +227,40 @@ mod tests {
         assert_eq!(mode_key(&cfg, &lists, "smart.example"), 2);
         assert_eq!(mode_key(&cfg, &lists, "vpn.example"), 1);
         assert_eq!(mode_key(&cfg, &lists, "other.example"), 2);
+    }
+
+    #[test]
+    fn mode_key_full_mode_smart_opt_in() {
+        let smart_cfg = {
+            let mut c = DnsConfig::new(
+                "10.66.66.1:53".parse().unwrap(),
+                "1.1.1.1:53".parse().unwrap(),
+                std::net::Ipv4Addr::new(198, 51, 100, 1),
+            );
+            c.routing_mode = RoutingMode::Full;
+            c.smart_dns = Some("203.0.113.5".into());
+            c.allow_smart_in_full = true;
+            c
+        };
+        let failclosed_cfg = {
+            let mut c = smart_cfg.clone();
+            c.allow_smart_in_full = false;
+            c
+        };
+
+        let lists = DomainLists {
+            vpn: DomainSet::from_text("vpn.example\n"),
+            smart: DomainSet::from_text("smart.example\n"),
+            ..DomainLists::default()
+        };
+
+        // allow_smart_in_full == true: smart domains -> 2, others -> 3
+        assert_eq!(mode_key(&smart_cfg, &lists, "smart.example"), 2);
+        assert_eq!(mode_key(&smart_cfg, &lists, "vpn.example"), 3);
+        assert_eq!(mode_key(&smart_cfg, &lists, "other.example"), 3);
+
+        // allow_smart_in_full == false (VPS default): 3 even for smart domains
+        assert_eq!(mode_key(&failclosed_cfg, &lists, "smart.example"), 3);
+        assert_eq!(mode_key(&failclosed_cfg, &lists, "other.example"), 3);
     }
 }
