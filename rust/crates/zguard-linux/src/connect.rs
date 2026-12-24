@@ -10,6 +10,9 @@ use gotatun::device::{Device, DeviceBuilder, Peer};
 use gotatun::x25519::{PublicKey, StaticSecret};
 use tokio::time::timeout;
 
+use zguard_core::warp::{
+    candidate_endpoints, parse_warp_endpoint, WarpProfile, WarpTransportFactory,
+};
 use zguard_core::{
     is_unsafe_ip, ListStore, LogBuffer, ObfsTransportFactory, RoutingMode, TransportMode,
 };
@@ -21,10 +24,12 @@ use crate::routes::{self, LinuxRouteSink};
 use crate::tun;
 
 pub type ClientDevice = Device<(ObfsTransportFactory, tun::ClientTunTx, tun::ClientTunRx)>;
+pub type WarpDevice = Device<(WarpTransportFactory, tun::ClientTunTx, tun::ClientTunRx)>;
 
 pub enum ActiveDevice {
     Kernel(KernelWgDevice),
     Userspace(ClientDevice),
+    Warp(WarpDevice),
 }
 
 impl ActiveDevice {
@@ -32,6 +37,7 @@ impl ActiveDevice {
         match self {
             Self::Kernel(kdev) => kdev.stop().await,
             Self::Userspace(udev) => udev.stop().await,
+            Self::Warp(wdev) => wdev.stop().await,
         }
     }
 }
@@ -580,6 +586,123 @@ async fn resolve_ipv4(host: &str, port: u16) -> Result<Ipv4Addr> {
             IpAddr::V6(_) => None,
         })
         .ok_or_else(|| anyhow!("no IPv4 address for {host}"))
+}
+
+pub async fn connect_warp_with_failover(
+    args: &Args,
+    profile: &WarpProfile,
+    endpoint_override: Option<&str>,
+    routing: RoutingMode,
+    logs: Arc<LogBuffer>,
+) -> Result<(ActiveDevice, Arc<LinuxRouteSink>, SocketAddr, Ipv4Addr)> {
+    const MAX_ATTEMPTS: usize = 7;
+    const HS_TIMEOUT: Duration = Duration::from_millis(3_500);
+
+    let client_ip = profile
+        .address_v4
+        .split('/')
+        .next()
+        .and_then(|v| v.parse::<Ipv4Addr>().ok())
+        .unwrap_or(Ipv4Addr::new(172, 16, 0, 2));
+    let subnet = Ipv4Addr::from(u32::from(client_ip) & 0xffff_ff00);
+    let vpn_dns_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let eff_mtu = args.warp_mtu.clamp(1280, 1420);
+    let use_reserved = !args.warp_no_reserved;
+
+    let client_secret = StaticSecret::from(decode_key(&profile.private_key)?);
+    let server_pub = PublicKey::from(decode_key(&profile.peer_public_key)?);
+
+    let candidates: Vec<String> = candidate_endpoints(profile, endpoint_override)
+        .into_iter()
+        .take(MAX_ATTEMPTS)
+        .collect();
+
+    let mut last_error = None;
+    for ep in &candidates {
+        let (host, port) = match parse_warp_endpoint(ep) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                last_error = Some(anyhow!("{err}"));
+                continue;
+            }
+        };
+        let peer_ip = match timeout(Duration::from_secs(3), resolve_ipv4(&host, port)).await {
+            Ok(Ok(ip)) => ip,
+            Ok(Err(err)) => {
+                logs.log(format!("[WARP] resolve {ep} failed: {err:#}"));
+                last_error = Some(err);
+                continue;
+            }
+            Err(_) => {
+                last_error = Some(anyhow!("DNS resolve timeout for {host}"));
+                continue;
+            }
+        };
+        let endpoint = SocketAddr::from((peer_ip, port));
+        let msg = format!("[WARP] trying {host}:{port} ({endpoint}, reserved={use_reserved})");
+        logs.log(msg.clone());
+        println!("{msg}");
+
+        let routes = Arc::new(LinuxRouteSink::new(args.ifname.clone(), logs.clone()));
+        let (tun_tx, tun_rx) = tun::open_tun(&args.ifname, &format!("{client_ip}/32"), eff_mtu)?;
+
+        let mut peer = Peer::new(server_pub)
+            .with_endpoint(endpoint)
+            .with_allowed_ip("0.0.0.0/0".parse().context("parse AllowedIPs")?);
+        peer.keepalive = Some(25);
+
+        let factory = WarpTransportFactory::new(profile.reserved, use_reserved);
+        let wdev = match DeviceBuilder::new()
+            .with_udp(factory)
+            .with_private_key(client_secret.clone())
+            .with_peer(peer)
+            .with_ip_pair(tun_tx, tun_rx)
+            .build()
+            .await
+        {
+            Ok(dev) => dev,
+            Err(err) => {
+                last_error = Some(anyhow!("build WARP device: {err}"));
+                continue;
+            }
+        };
+
+        if let Err(err) =
+            install_routes_and_nat(args, &routes, routing, peer_ip, vpn_dns_ip, subnet)
+        {
+            cleanup(args, &routes, routing, peer_ip);
+            wdev.stop().await;
+            last_error = Some(err);
+            continue;
+        }
+
+        match timeout(HS_TIMEOUT, wdev.force_handshake(&server_pub)).await {
+            Ok(Ok(())) => {
+                let ok_msg = format!("[WARP] connected via {ep} (mtu={eff_mtu})");
+                logs.log(ok_msg.clone());
+                println!("{ok_msg}");
+                return Ok((ActiveDevice::Warp(wdev), routes, endpoint, client_ip));
+            }
+            Ok(Err(err)) => {
+                cleanup(args, &routes, routing, peer_ip);
+                wdev.stop().await;
+                logs.log(format!("[WARP] {ep} handshake error: {err}"));
+                last_error = Some(anyhow!("WARP handshake error: {err}"));
+            }
+            Err(_) => {
+                cleanup(args, &routes, routing, peer_ip);
+                wdev.stop().await;
+                logs.log(format!("[WARP] {ep} handshake timeout"));
+                last_error = Some(anyhow!("WARP handshake timeout on {ep}"));
+            }
+        }
+    }
+
+    let tried = candidates.join(", ");
+    let err = last_error.unwrap_or_else(|| anyhow!("all WARP endpoints failed"));
+    Err(err.context(format!(
+        "Не удалось подключиться к Cloudflare WARP. Попробовано: {tried}."
+    )))
 }
 
 pub fn cleanup(args: &Args, routes: &LinuxRouteSink, routing: RoutingMode, endpoint_ip: Ipv4Addr) {

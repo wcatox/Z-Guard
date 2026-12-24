@@ -42,19 +42,24 @@ class ZGuardTileService : TileService() {
             "connected" -> {
                 tile.state = Tile.STATE_ACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = if (prefs.routingMode == "full") "Весь трафик" else "Умная"
+                    val modeTag = if (prefs.routingMode == "full") "Весь трафик" else "Умная"
+                    tile.subtitle = if (TunnelState.activeMode == "warp") "WARP • $modeTag" else modeTag
                 }
             }
             "connecting" -> {
                 tile.state = Tile.STATE_ACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "Подключение…"
+                    tile.subtitle = if (TunnelState.activeMode == "warp") "WARP…" else "Подключение…"
                 }
             }
             else -> {
                 tile.state = Tile.STATE_INACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = if (prefs.activeLink.isNotBlank()) "Отключено" else "Нет профиля"
+                    tile.subtitle = when {
+                        prefs.warpMode -> if (prefs.warpProfileJson.isNotBlank()) "WARP • Отключено" else "WARP • Готов"
+                        prefs.activeLink.isNotBlank() -> "Отключено"
+                        else -> "Нет профиля"
+                    }
                 }
             }
         }
@@ -85,12 +90,19 @@ class ZGuardTileService : TileService() {
             val prefs = ZGuardPrefs(this)
             val link = prefs.activeLink
 
-            if (link.isNotBlank() && VpnService.prepare(this) == null) {
+            if ((prefs.warpMode || link.isNotBlank()) && VpnService.prepare(this) == null) {
                 try {
-                    ContextCompat.startForegroundService(this, Intent(this, ZGuardVpnService::class.java).apply {
-                        action = ZGuardVpnService.ACTION_START
-                        putExtra(ZGuardVpnService.EXTRA_LINK, link)
-                    })
+                    val intent = if (prefs.warpMode) {
+                        Intent(this, ZGuardVpnService::class.java).apply {
+                            action = ZGuardVpnService.ACTION_START_WARP
+                        }
+                    } else {
+                        Intent(this, ZGuardVpnService::class.java).apply {
+                            action = ZGuardVpnService.ACTION_START
+                            putExtra(ZGuardVpnService.EXTRA_LINK, link)
+                        }
+                    }
+                    ContextCompat.startForegroundService(this, intent)
                 } catch (_: Exception) {
                     return
                 }
@@ -98,7 +110,7 @@ class ZGuardTileService : TileService() {
                 val tile = qsTile ?: return
                 tile.state = Tile.STATE_ACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "Подключение…"
+                    tile.subtitle = if (prefs.warpMode) "WARP…" else "Подключение…"
                 }
                 tile.updateTile()
             } else {

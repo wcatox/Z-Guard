@@ -118,6 +118,7 @@ class MainActivity : AppCompatActivity() {
     internal fun isProfilesUiReady(): Boolean = ::profilesListContainer.isInitialized
     internal fun isProfilesHeaderReady(): Boolean = ::profilesHeaderLabel.isInitialized
     internal fun isProfilesMaskReady(): Boolean = ::profilesMaskBtn.isInitialized
+    internal fun isWarpUiReady(): Boolean = ::profModeVpsBtn.isInitialized && ::profWarpSection.isInitialized
     internal fun isLogsViewsReady(): Boolean = ::diagBar.isInitialized && ::logsView.isInitialized
     internal fun isSmartDnsEditReady(): Boolean = ::smartDnsEdit.isInitialized
 
@@ -156,6 +157,24 @@ class MainActivity : AppCompatActivity() {
     internal lateinit var profilesHeaderLabel: TextView
     internal lateinit var profilesMaskBtn: TextView
     internal lateinit var profilesListContainer: LinearLayout
+    internal lateinit var profModeVpsBtn: TextView
+    internal lateinit var profModeWarpBtn: TextView
+    internal lateinit var profVpsSection: LinearLayout
+    internal lateinit var profWarpSection: LinearLayout
+    internal lateinit var warpStatusText: TextView
+    internal lateinit var warpPrimaryBtn: TextView
+    internal lateinit var warpEndpointInput: EditText
+    internal lateinit var warpSmartDnsCheck: CheckBox
+    internal lateinit var warpSmartDnsInput: EditText
+    internal lateinit var warpReservedCheck: CheckBox
+    internal var warpMtuButtons = mutableListOf<Pair<Int, TextView>>()
+    internal lateinit var warpScanResultsBox: LinearLayout
+    internal lateinit var warpProbeOutput: TextView
+    internal lateinit var warpImportInput: EditText
+    internal lateinit var warpScanBtn: TextView
+    internal lateinit var warpTraceBtn: TextView
+    internal lateinit var warpSpeedBtn: TextView
+    internal var warpBusy = false
 
     // Routing sheet
     internal lateinit var routingSubPages: Map<String, View>
@@ -233,11 +252,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var pendingStartMode: String = ""
+
     private val vpnPrepareLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
-        if (res.resultCode == Activity.RESULT_OK) startVpnService()
-        else toast("Разрешите VPN-подключение в системе")
+        if (res.resultCode == Activity.RESULT_OK) {
+            if (pendingStartMode == "warp") startWarpVpnService() else startVpnService()
+        } else {
+            toast("Разрешите VPN-подключение в системе")
+        }
+        pendingStartMode = ""
     }
 
     private val notifPermLauncher = registerForActivityResult(
@@ -400,9 +425,10 @@ class MainActivity : AppCompatActivity() {
                 refreshSyncCountsFromDisk()
             }
             "profiles" -> {
-                spaceSheet.setTitleAndSubtitle("Профили и импорт", "zguard:// · Hybrid Obfs")
+                spaceSheet.setTitleAndSubtitle("Профили и WARP", "VPS (zguard://) · Cloudflare WARP")
                 spaceSheet.setTabs(null, "") {}
                 refreshProfilesUi()
+                refreshWarpUi()
                 spaceSheet.setContent(profilesSheetView)
             }
             "apps" -> {
@@ -780,11 +806,16 @@ class MainActivity : AppCompatActivity() {
 
     internal fun applyRestartIfRunning(msg: String) {
         if (TunnelState.state == "connected" || TunnelState.state == "connecting") {
-            if (prefs.activeLink.isNotEmpty() && VpnService.prepare(this) == null) {
+            val canRestart = (prefs.warpMode || prefs.activeLink.isNotEmpty()) && VpnService.prepare(this) == null
+            if (canRestart) {
                 toast("$msg — переподключаем туннель…")
                 val intent = Intent(this, ZGuardVpnService::class.java).apply {
-                    action = ZGuardVpnService.ACTION_RESTART
-                    putExtra(ZGuardVpnService.EXTRA_LINK, prefs.activeLink)
+                    if (prefs.warpMode) {
+                        action = ZGuardVpnService.ACTION_START_WARP
+                    } else {
+                        action = ZGuardVpnService.ACTION_RESTART
+                        putExtra(ZGuardVpnService.EXTRA_LINK, prefs.activeLink)
+                    }
                 }
                 try {
                     ContextCompat.startForegroundService(this, intent)
@@ -811,20 +842,42 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+        if (prefs.warpMode) {
+            prepareAndStartWarp()
+            return
+        }
         if (prefs.activeLink.isEmpty()) {
-            toast("Сначала добавьте профиль")
+            toast("Сначала добавьте профиль или выберите WARP (Easy)")
             openSheet("profiles")
             return
         }
         prepareAndStart()
     }
 
-    private fun prepareAndStart() {
+    internal fun prepareAndStartWarp() {
+        pendingStartMode = "warp"
+        val prep = VpnService.prepare(this)
+        if (prep != null) vpnPrepareLauncher.launch(prep) else startWarpVpnService()
+    }
+
+    internal fun startWarpVpnService() {
+        val intent = Intent(this, ZGuardVpnService::class.java).apply {
+            action = ZGuardVpnService.ACTION_START_WARP
+        }
+        try {
+            ContextCompat.startForegroundService(this, intent)
+        } catch (e: Exception) {
+            toast("Не удалось запустить WARP: ${e.message ?: e}")
+        }
+    }
+
+    internal fun prepareAndStart() {
+        pendingStartMode = "vps"
         val prep = VpnService.prepare(this)
         if (prep != null) vpnPrepareLauncher.launch(prep) else startVpnService()
     }
 
-    private fun startVpnService() {
+    internal fun startVpnService() {
         val intent = Intent(this, ZGuardVpnService::class.java).apply {
             action = ZGuardVpnService.ACTION_START
             putExtra(ZGuardVpnService.EXTRA_LINK, prefs.activeLink)

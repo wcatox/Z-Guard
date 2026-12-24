@@ -9,6 +9,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -317,6 +318,13 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         ),
         textSp = 10.6f
     ) { picked ->
+        if (prefs.warpMode) {
+            if (picked.isNotEmpty()) {
+                toast("В режиме WARP всегда используется UDP")
+            }
+            spaceProtoSwitch.setSelected("", animate = false)
+            return@SpaceSegSwitch
+        }
         if (prefs.transportOverride != picked) {
             prefs.transportOverride = picked
             val label = when (picked) {
@@ -540,7 +548,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     return root
 }
 
-/** Builds the monochrome white Profiles & Import sheet content. */
+/** Builds the monochrome white Profiles & WARP (Easy) sheet content. */
 internal fun MainActivity.buildProfilesSheet(): ScrollView {
     val scroll = ScrollView(this)
     val col = LinearLayout(this).apply {
@@ -549,6 +557,47 @@ internal fun MainActivity.buildProfilesSheet(): ScrollView {
     }
     scroll.addView(col)
 
+    // Mode switcher: VPS (zguard://) | WARP (Easy)
+    val modeRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 999)
+        setPadding(dp(4), dp(4), dp(4), dp(4))
+    }
+    profModeVpsBtn = TextView(this).apply {
+        text = "VPS (zguard://)"
+        textSize = sp(11.5f)
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(8), dp(10), dp(8))
+        isClickable = true
+        setOnClickListener {
+            prefs.warpMode = false
+            refreshWarpUi()
+            renderState()
+        }
+        makeDpadFocusable(this)
+    }
+    profModeWarpBtn = TextView(this).apply {
+        text = "WARP (Easy)"
+        textSize = sp(11.5f)
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(8), dp(10), dp(8))
+        isClickable = true
+        setOnClickListener {
+            prefs.warpMode = true
+            refreshWarpUi()
+            renderState()
+        }
+        makeDpadFocusable(this)
+    }
+    modeRow.addView(profModeVpsBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    modeRow.addView(profModeWarpBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    linkHorizontalFocus(profModeVpsBtn, profModeWarpBtn)
+    col.addView(modeRow, lpMatch(0, 12))
+
+    // --- VPS Section ---
+    profVpsSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     val headRow = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
@@ -565,16 +614,16 @@ internal fun MainActivity.buildProfilesSheet(): ScrollView {
     profilesMaskBtn = maskBtn
     headRow.addView(profilesHeaderLabel)
     headRow.addView(maskBtn)
-    col.addView(headRow, lpMatch(0, 8))
+    profVpsSection.addView(headRow, lpMatch(0, 8))
 
     profilesListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-    col.addView(profilesListContainer)
+    profVpsSection.addView(profilesListContainer)
 
-    col.addView(dividerView(), lpMatch(10, 10))
-    col.addView(sectionTitle("ИМПОРТ ZGUARD://"), lpMatch(0, 6))
+    profVpsSection.addView(dividerView(), lpMatch(10, 10))
+    profVpsSection.addView(sectionTitle("ИМПОРТ ZGUARD://"), lpMatch(0, 6))
 
     val uriInput = darkInput("zguard://...", 3, true)
-    col.addView(uriInput, lpMatch(0, 8))
+    profVpsSection.addView(uriInput, lpMatch(0, 8))
 
     val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
     val pasteBtn = actionButton("Из буфера", false) { pasteFromClipboard(uriInput) }
@@ -582,9 +631,431 @@ internal fun MainActivity.buildProfilesSheet(): ScrollView {
     btnRow.addView(pasteBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply { rightMargin = dp(5) })
     btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply { leftMargin = dp(5) })
     linkHorizontalFocus(pasteBtn, saveBtn)
-    col.addView(btnRow)
+    profVpsSection.addView(btnRow)
+    col.addView(profVpsSection)
 
+    // --- Cloudflare WARP (Easy) Section ---
+    profWarpSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+    val statusCard = cardLayout()
+    statusCard.addView(sectionTitle("CLOUDFLARE WARP • БЕЗ VPS"), lpMatch(0, 4))
+    warpStatusText = TextView(this).apply {
+        text = "Профиль создастся автоматически при первом включении (ключи хранятся в Android Keystore)."
+        textSize = sp(11.3f)
+        setTextColor(ZColors.T2)
+    }
+    statusCard.addView(warpStatusText)
+    profWarpSection.addView(statusCard, lpMatch(0, 10))
+
+    warpPrimaryBtn = actionButton("Включить Easy (WARP)", true) {
+        val isWarpLive = (TunnelState.state == "connected" || TunnelState.state == "connecting") && TunnelState.activeMode == "warp"
+        if (isWarpLive) {
+            onConnectToggle()
+        } else {
+            prefs.warpMode = true
+            prepareAndStartWarp()
+            renderState()
+            refreshWarpUi()
+        }
+    }
+    profWarpSection.addView(warpPrimaryBtn, lpMatch(0, 10))
+
+    // Probe buttons row
+    val probeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+    warpScanBtn = smallPill("Проверка WARP", false) { runWarpScanUi() }
+    warpTraceBtn = smallPill("Выход", false) { runWarpTraceUi() }
+    warpSpeedBtn = smallPill("Скорость", false) { runWarpSpeedUi() }
+    probeRow.addView(warpScanBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply { rightMargin = dp(4) })
+    probeRow.addView(warpTraceBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply { leftMargin = dp(2); rightMargin = dp(2) })
+    probeRow.addView(warpSpeedBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply { leftMargin = dp(4) })
+    profWarpSection.addView(probeRow, lpMatch(0, 6))
+
+    warpProbeOutput = TextView(this).apply {
+        text = ""
+        textSize = sp(10.8f)
+        typeface = Typeface.MONOSPACE
+        setTextColor(ZColors.T2)
+        visibility = View.GONE
+    }
+    profWarpSection.addView(warpProbeOutput, lpMatch(2, 6))
+
+    warpScanResultsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    profWarpSection.addView(warpScanResultsBox, lpMatch(0, 8))
+
+    // Endpoint override card
+    val epCard = cardLayout()
+    epCard.addView(sectionTitle("ENDPOINT (ОПЦ.)"), lpMatch(0, 5))
+    warpEndpointInput = darkInput("Авто (engage / рабочий IP)", 1, true).apply {
+        setText(prefs.warpEndpointOverride)
+    }
+    epCard.addView(warpEndpointInput, lpMatch(0, 6))
+    val epPresets = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+    listOf(
+        "" to "Авто",
+        "162.159.192.1:2408" to "192.1",
+        "162.159.193.1:500" to "193.1:500",
+        "188.114.96.1:2408" to "188.114"
+    ).forEachIndexed { idx, (epVal, epLabel) ->
+        val p = smallPill(epLabel, false) {
+            warpEndpointInput.setText(epVal)
+            prefs.warpEndpointOverride = epVal
+            toast(if (epVal.isEmpty()) "Endpoint: Авто" else "Endpoint: $epVal")
+            if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
+                applyRestartIfRunning("WARP endpoint обновлён")
+            }
+        }
+        epPresets.addView(p, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            if (idx > 0) leftMargin = dp(4)
+        })
+    }
+    epCard.addView(epPresets)
+    profWarpSection.addView(epCard, lpMatch(0, 8))
+
+    // Smart DNS + MTU + Reserved card
+    val optCard = cardLayout()
+    warpSmartDnsCheck = CheckBox(this).apply {
+        text = "Smart DNS в режиме WARP (для Gemini / AI)"
+        textSize = sp(11.8f)
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(ZColors.T1)
+        buttonTintList = ColorStateList.valueOf(ZColors.T1)
+        isChecked = prefs.warpSmartDnsEnabled
+        setOnCheckedChangeListener { _, checked ->
+            prefs.warpSmartDnsEnabled = checked
+            if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
+                applyRestartIfRunning(if (checked) "Smart DNS включён" else "Smart DNS выключен")
+            }
+        }
+        makeDpadFocusable(this)
+    }
+    optCard.addView(warpSmartDnsCheck)
+    warpSmartDnsInput = darkInput("dns.comss.one", 1, true).apply {
+        setText(prefs.warpSmartDns)
+    }
+    optCard.addView(warpSmartDnsInput, lpMatch(4, 6))
+    val sdRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+    listOf("dns.comss.one" to "comss.one", "dns.malw.link" to "malw.link").forEachIndexed { idx, (v, l) ->
+        val p = smallPill(l, false) {
+            warpSmartDnsInput.setText(v)
+            prefs.warpSmartDns = v
+            toast("Smart DNS: $v")
+            if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
+                applyRestartIfRunning("Smart DNS: $v")
+            }
+        }
+        sdRow.addView(p, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            if (idx > 0) leftMargin = dp(5)
+        })
+    }
+    optCard.addView(sdRow, lpMatch(0, 8))
+
+    optCard.addView(sectionTitle("MTU"), lpMatch(0, 4))
+    warpMtuButtons.clear()
+    val mtuRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+    listOf(1280, 1360, 1420).forEachIndexed { idx, m ->
+        val b = smallPill(m.toString(), prefs.warpMtu == m) {
+            prefs.warpMtu = m
+            refreshWarpUi()
+            if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
+                applyRestartIfRunning("MTU: $m")
+            }
+        }
+        warpMtuButtons += m to b
+        mtuRow.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            if (idx > 0) leftMargin = dp(5)
+        })
+    }
+    optCard.addView(mtuRow, lpMatch(0, 6))
+
+    warpReservedCheck = CheckBox(this).apply {
+        text = "Передавать reserved (client_id)"
+        textSize = sp(11.5f)
+        setTextColor(ZColors.T1)
+        buttonTintList = ColorStateList.valueOf(ZColors.T1)
+        isChecked = prefs.warpUseReserved
+        setOnCheckedChangeListener { _, checked ->
+            prefs.warpUseReserved = checked
+            if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
+                applyRestartIfRunning("WARP reserved обновлено")
+            }
+        }
+        makeDpadFocusable(this)
+    }
+    optCard.addView(warpReservedCheck)
+    optCard.addView(actionButton("Сохранить настройки WARP", false) {
+        prefs.warpEndpointOverride = warpEndpointInput.text.toString().trim()
+        prefs.warpSmartDns = warpSmartDnsInput.text.toString().trim().ifBlank { "dns.comss.one" }
+        prefs.warpSmartDnsEnabled = warpSmartDnsCheck.isChecked
+        prefs.warpUseReserved = warpReservedCheck.isChecked
+        if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
+            applyRestartIfRunning("Настройки WARP сохранены")
+        } else {
+            toast("Настройки WARP сохранены")
+        }
+    }, lpMatch(6, 0))
+    profWarpSection.addView(optCard, lpMatch(0, 8))
+
+    // Regenerate / delete profile row
+    val mgmtRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+    val regenBtn = actionButton("Пересоздать WARP", false) { regenerateWarpProfile() }
+    val delWarpBtn = actionButton("Удалить", false) {
+        prefs.warpProfileJson = ""
+        warpScanResultsBox.removeAllViews()
+        warpProbeOutput.visibility = View.GONE
+        if (TunnelState.activeMode == "warp" && (TunnelState.state == "connected" || TunnelState.state == "connecting")) {
+            onConnectToggle()
+        }
+        refreshWarpUi()
+        renderState()
+        toast("WARP профиль удалён")
+    }
+    mgmtRow.addView(regenBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply { rightMargin = dp(4) })
+    mgmtRow.addView(delWarpBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply { leftMargin = dp(4) })
+    profWarpSection.addView(mgmtRow, lpMatch(0, 10))
+
+    // Optional manual JSON import (for PC -> phone transfer if mobile registration is blocked)
+    profWarpSection.addView(dividerView(), lpMatch(4, 8))
+    profWarpSection.addView(sectionTitle("ИМПОРТ WARP JSON (ОПЦ.)"), lpMatch(0, 5))
+    warpImportInput = darkInput("Вставьте JSON профиля WARP с ПК", 2, true)
+    profWarpSection.addView(warpImportInput, lpMatch(0, 6))
+    val impRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+    val impPaste = actionButton("Из буфера", false) { pasteFromClipboard(warpImportInput) }
+    val impSave = actionButton("Сохранить JSON", false) { importWarpJsonFromInput() }
+    impRow.addView(impPaste, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply { rightMargin = dp(4) })
+    impRow.addView(impSave, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f).apply { leftMargin = dp(4) })
+    profWarpSection.addView(impRow)
+
+    col.addView(profWarpSection)
+    refreshWarpUi()
     return scroll
+}
+
+internal fun MainActivity.refreshWarpUi() {
+    if (!isWarpUiReady()) return
+    val isWarp = prefs.warpMode
+    profModeVpsBtn.setTextColor(if (!isWarp) Color.WHITE else ZColors.T1)
+    profModeVpsBtn.background = boxBg(if (!isWarp) ZColors.T1 else Color.TRANSPARENT, Color.TRANSPARENT, 0, 999)
+    profModeWarpBtn.setTextColor(if (isWarp) Color.WHITE else ZColors.T1)
+    profModeWarpBtn.background = boxBg(if (isWarp) ZColors.T1 else Color.TRANSPARENT, Color.TRANSPARENT, 0, 999)
+
+    profVpsSection.visibility = if (isWarp) View.GONE else View.VISIBLE
+    profWarpSection.visibility = if (isWarp) View.VISIBLE else View.GONE
+
+    val profRaw = prefs.warpProfileJson
+    val profObj = if (profRaw.isNotBlank()) try { JSONObject(profRaw) } catch (_: Exception) { null } else null
+    warpStatusText.text = if (profObj != null) {
+        val devShort = profObj.optString("device_id", "").take(8)
+        val ep = prefs.warpEndpointOverride.ifBlank { profObj.optString("endpoint", "engage.cloudflareclient.com:2408") }
+        val hide = prefs.hideProfileDetails
+        if (hide) {
+            "Профиль WARP создан (ID скрыт) · работает автономно, ПК не нужен."
+        } else {
+            "ID: ${devShort}… · Endpoint: $ep\nРаботает автономно даже при выключенном ПК."
+        }
+    } else {
+        "Профиль ещё не создан — нажмите «Включить Easy (WARP)» (авторегистрация) или вставьте JSON с ПК."
+    }
+
+    val state = TunnelState.state
+    val isLive = state == "connected" || state == "connecting"
+    warpPrimaryBtn.text = when {
+        isLive && TunnelState.activeMode == "warp" -> if (state == "connecting") "Отменить WARP" else "Отключить WARP"
+        isLive && TunnelState.activeMode == "vps" -> "Включить Easy (WARP) — отключит VPS"
+        else -> "Включить Easy (WARP)"
+    }
+
+    warpMtuButtons.forEach { (m, btn) ->
+        val on = prefs.warpMtu == m
+        btn.setTextColor(if (on) Color.WHITE else Color.parseColor("#333333"))
+        btn.background = boxBg(if (on) ZColors.T1 else Color.WHITE, if (on) ZColors.T1 else ZColors.BORDER_STRONG, 1, 999)
+    }
+}
+
+private fun MainActivity.regenerateWarpProfile() {
+    if (warpBusy) return
+    warpBusy = true
+    warpProbeOutput.visibility = View.VISIBLE
+    warpProbeOutput.text = "Регистрация нового Cloudflare WARP профиля…"
+    runNetBg {
+        val res = try { JSONObject(ZGuardNative.warpRegister().orEmpty()) } catch (_: Exception) { null }
+        runOnUiThread {
+            warpBusy = false
+            if (!isUiAlive()) return@runOnUiThread
+            if (res != null && res.optBoolean("ok", false)) {
+                prefs.warpProfileJson = res.getJSONObject("profile").toString()
+                warpProbeOutput.text = "Новый профиль WARP сохранён в Android Keystore."
+                refreshWarpUi()
+                renderState()
+                if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
+                    applyRestartIfRunning("WARP профиль обновлён")
+                } else {
+                    toast("WARP профиль создан")
+                }
+            } else {
+                val err = res?.optString("error", "Ошибка регистрации WARP") ?: "Ошибка регистрации WARP"
+                warpProbeOutput.text = "Ошибка: $err"
+                toast(err)
+            }
+        }
+    }
+}
+
+private fun MainActivity.runWarpScanUi() {
+    if (warpBusy) return
+    warpBusy = true
+    warpProbeOutput.visibility = View.VISIBLE
+    warpProbeOutput.text = "Подбор лучшего Cloudflare WARP endpoint (WG handshake)…"
+    warpScanResultsBox.removeAllViews()
+    runNetBg {
+        var profRaw = prefs.warpProfileJson
+        if (profRaw.isBlank()) {
+            val reg = try { JSONObject(ZGuardNative.warpRegister().orEmpty()) } catch (_: Exception) { null }
+            if (reg == null || !reg.optBoolean("ok", false)) {
+                val err = reg?.optString("error", "Не удалось зарегистрировать WARP") ?: "Не удалось зарегистрировать WARP"
+                runOnUiThread {
+                    warpBusy = false
+                    if (!isUiAlive()) return@runOnUiThread
+                    warpProbeOutput.text = "Ошибка: $err"
+                    toast(err)
+                }
+                return@runNetBg
+            }
+            profRaw = reg.getJSONObject("profile").toString()
+            prefs.warpProfileJson = profRaw
+        }
+        val res = try {
+            JSONObject(ZGuardNative.warpScan(null, profRaw, prefs.warpUseReserved).orEmpty())
+        } catch (_: Exception) {
+            null
+        }
+        runOnUiThread {
+            warpBusy = false
+            if (!isUiAlive()) return@runOnUiThread
+            refreshWarpUi()
+            if (res == null || !res.optBoolean("ok", false)) {
+                val err = res?.optString("error", "Ошибка проверки WARP") ?: "Ошибка проверки WARP"
+                warpProbeOutput.text = "Ошибка: $err"
+                toast(err)
+                return@runOnUiThread
+            }
+            val arr = res.optJSONArray("results")
+            if (arr == null || arr.length() == 0) {
+                warpProbeOutput.text = "Рабочих endpoints не найдено — попробуйте сменить сеть или reserved."
+                return@runOnUiThread
+            }
+            val best = arr.getJSONObject(0)
+            val bestEp = best.optString("endpoint")
+            val bestRtt = best.optLong("rtt_ms")
+            prefs.warpEndpointOverride = bestEp
+            warpEndpointInput.setText(bestEp)
+            warpProbeOutput.text = "Лучший: $bestEp (${bestRtt} мс) — выбран автоматически."
+            for (i in 0 until arr.length()) {
+                val item = arr.getJSONObject(i)
+                val ep = item.optString("endpoint")
+                val rtt = item.optLong("rtt_ms")
+                val okCnt = item.optInt("ok_count")
+                val tot = item.optInt("total_probes")
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = boxBg(if (i == 0) Color.WHITE else ZColors.SURFACE, if (i == 0) ZColors.T1 else ZColors.BORDER, 1, 10)
+                    setPadding(dp(10), dp(7), dp(10), dp(7))
+                    isClickable = true
+                    setOnClickListener {
+                        prefs.warpEndpointOverride = ep
+                        warpEndpointInput.setText(ep)
+                        if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
+                            applyRestartIfRunning("WARP endpoint: $ep")
+                        } else {
+                            toast("Выбран $ep")
+                        }
+                        refreshWarpUi()
+                    }
+                    makeDpadFocusable(this)
+                }
+                row.addView(TextView(this).apply {
+                    text = ep
+                    textSize = sp(11f)
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(ZColors.T1)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                row.addView(TextView(this).apply {
+                    text = "$okCnt/$tot · ${rtt} мс"
+                    textSize = sp(10.5f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(ZColors.T2)
+                })
+                warpScanResultsBox.addView(row, lpMatch(0, 4))
+            }
+            if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
+                applyRestartIfRunning("Лучший WARP: $bestEp")
+            }
+        }
+    }
+}
+
+private fun MainActivity.runWarpTraceUi() {
+    if (warpBusy) return
+    warpBusy = true
+    warpProbeOutput.visibility = View.VISIBLE
+    warpProbeOutput.text = "Запрос cdn-cgi/trace…"
+    runNetBg {
+        val res = try { JSONObject(ZGuardNative.warpTrace().orEmpty()) } catch (_: Exception) { null }
+        runOnUiThread {
+            warpBusy = false
+            if (!isUiAlive()) return@runOnUiThread
+            if (res != null && res.optBoolean("ok", false)) {
+                val ip = res.optString("ip")
+                val loc = res.optString("loc")
+                val colo = res.optString("colo")
+                val ws = res.optString("warp_status")
+                val rtt = res.optLong("rtt_ms")
+                warpProbeOutput.text = "IP: $ip • $loc / $colo • warp=$ws • ${rtt} мс"
+            } else {
+                warpProbeOutput.text = "Ошибка trace: ${res?.optString("error", "недоступно") ?: "недоступно"}"
+            }
+        }
+    }
+}
+
+private fun MainActivity.runWarpSpeedUi() {
+    if (warpBusy) return
+    warpBusy = true
+    warpProbeOutput.visibility = View.VISIBLE
+    warpProbeOutput.text = "Тест скорости Cloudflare (5 МБ)…"
+    runNetBg {
+        val res = try { JSONObject(ZGuardNative.warpSpeed().orEmpty()) } catch (_: Exception) { null }
+        runOnUiThread {
+            warpBusy = false
+            if (!isUiAlive()) return@runOnUiThread
+            if (res != null && res.optBoolean("ok", false)) {
+                val mbps = String.format(java.util.Locale.US, "%.1f", res.optDouble("mbps", 0.0))
+                val ttfb = res.optLong("ttfb_ms")
+                warpProbeOutput.text = "Скорость загрузки: $mbps Мбит/с (${ttfb} мс)"
+            } else {
+                warpProbeOutput.text = "Ошибка теста скорости: ${res?.optString("error", "недоступно") ?: "недоступно"}"
+            }
+        }
+    }
+}
+
+private fun MainActivity.importWarpJsonFromInput() {
+    val raw = warpImportInput.text.toString().trim()
+    if (raw.isEmpty()) {
+        toast("Вставьте JSON профиля WARP")
+        return
+    }
+    val res = try { JSONObject(ZGuardNative.validateWarpProfile(raw).orEmpty()) } catch (_: Exception) { null }
+    if (res == null || !res.optBoolean("ok", false)) {
+        toast(res?.optString("error", "Некорректный JSON WARP") ?: "Некорректный JSON WARP")
+        return
+    }
+    prefs.warpProfileJson = res.getJSONObject("profile").toString()
+    warpImportInput.setText("")
+    refreshWarpUi()
+    renderState()
+    toast("WARP профиль импортирован")
 }
 
 internal fun MainActivity.refreshProfilesUi() {
@@ -739,11 +1210,15 @@ internal fun MainActivity.renderState() {
     spacePowerBlob.setMotionEnabled(motion)
 
     // Top profile pill
+    val isWarpMode = prefs.warpMode
     spacePillText.text = when {
+        isWarpMode && hide -> "Z-Guard Easy · WARP"
+        isWarpMode -> prefs.warpEndpointOverride.ifBlank { "WARP · Cloudflare" }
         !okProf -> "Нет профиля"
         hide -> "Z-Guard · скрыт"
         else -> dec.optString("name", "Z-Guard")
     }
+    spaceProtoSwitch.alpha = if (isWarpMode) 0.45f else 1f
     spaceEyeBtn.setImageResource(if (hide) R.drawable.ic_eye_off else R.drawable.ic_eye)
     spacePillDot.background = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
@@ -772,7 +1247,7 @@ internal fun MainActivity.renderState() {
     )
 
     // Segmented switches
-    spaceProtoSwitch.setSelected(prefs.transportOverride, animate = true)
+    spaceProtoSwitch.setSelected(if (isWarpMode) "" else prefs.transportOverride, animate = true)
     spaceModeSwitch.setSelected(prefs.routingMode, animate = true)
 
     // Real autohostlist badge (hidden when 0 — fixes mockup hardcoded "6")
@@ -813,14 +1288,16 @@ internal fun MainActivity.renderState() {
     spaceTimerText.text = fmtDuration(uptimeSec)
     spaceTimerText.setTextColor(Color.parseColor(if (state == "connected") "#0F0F0F" else "#6F6F6F"))
 
-    val trShort = when (prefs.transportOverride) {
-        "icmp_cgnat" -> "ICMP"
-        "udp_wgobfs" -> "UDP"
+    val trShort = when {
+        isWarpMode -> "WARP"
+        prefs.transportOverride == "icmp_cgnat" -> "ICMP"
+        prefs.transportOverride == "udp_wgobfs" -> "UDP"
         else -> "АВТО"
     }
     val modeShort = if (prefs.routingMode == "full") "ВЕСЬ" else "УМНАЯ"
     val pingTxt = if (TunnelState.pingMs >= 0) "${TunnelState.pingMs} ms" else "—"
     val epTxt = when {
+        isWarpMode -> if (hide) "WARP" else prefs.warpEndpointOverride.ifBlank { "Cloudflare" }
         hide || !okProf -> "Скрыт"
         else -> "${dec.optString("endpoint")}:${dec.optInt("port")}"
     }

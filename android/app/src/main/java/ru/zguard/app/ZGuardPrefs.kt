@@ -191,6 +191,37 @@ class ZGuardPrefs(ctx: Context) {
         get() = sp.getBoolean("autohostlist_enabled", true)
         set(v) = sp.edit().putBoolean("autohostlist_enabled", v).apply()
 
+    // Cloudflare WARP (Z-Guard Easy) preferences
+    var warpMode: Boolean
+        get() = sp.getBoolean("warp_mode", false)
+        set(v) = sp.edit().putBoolean("warp_mode", v).apply()
+
+    var warpProfileJson: String
+        get() = getSecret("warp_profile_json", "")
+        set(v) {
+            putSecret("warp_profile_json", v.trim())
+        }
+
+    var warpEndpointOverride: String
+        get() = sp.getString("warp_endpoint_override", "").orEmpty().trim()
+        set(v) = sp.edit().putString("warp_endpoint_override", v.trim()).apply()
+
+    var warpMtu: Int
+        get() = sp.getInt("warp_mtu", 1280).coerceIn(1280, 1420)
+        set(v) = sp.edit().putInt("warp_mtu", v.coerceIn(1280, 1420)).apply()
+
+    var warpUseReserved: Boolean
+        get() = sp.getBoolean("warp_use_reserved", true)
+        set(v) = sp.edit().putBoolean("warp_use_reserved", v).apply()
+
+    var warpSmartDnsEnabled: Boolean
+        get() = sp.getBoolean("warp_smart_dns_enabled", true)
+        set(v) = sp.edit().putBoolean("warp_smart_dns_enabled", v).apply()
+
+    var warpSmartDns: String
+        get() = sp.getString("warp_smart_dns", "dns.comss.one").orEmpty().trim().ifBlank { "dns.comss.one" }
+        set(v) = sp.edit().putString("warp_smart_dns", v.trim().ifBlank { "dns.comss.one" }).apply()
+
     var hideProfileDetails: Boolean
         get() = sp.getBoolean("hide_profile_details", true)
         set(v) = sp.edit().putBoolean("hide_profile_details", v).apply()

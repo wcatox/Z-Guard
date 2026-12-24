@@ -22,15 +22,16 @@ WireGuard (`gotatun`) поверх обфусцированного UDP / ICMP C
 
 ## Быстрый старт
 
-### 0. Без VPS — режим Z-Guard Easy (Windows)
+### 0. Без VPS — режим Z-Guard Easy (Windows, Android, Linux)
 
-Если своего сервера нет, можно подключиться в один клик через **Cloudflare WARP**:
+Если своего сервера нет, можно подключиться в один клик через **Cloudflare WARP** (работает автономно на каждом устройстве):
 
-1. Скачайте **`Z-Guard-*-windows-x64-setup.exe`** (или `.zip`) из [Releases](https://github.com/wcatox/Z-Guard/releases/latest) и запустите от администратора.
-2. Откройте вкладку **«Z-Guard Easy»** в левом меню и нажмите **«Включить Easy»** — ключи X25519 создадутся один раз локально и сохранятся в зашифрованном виде (**Windows DPAPI**).
-3. Если провайдер блокирует стандартный `engage.cloudflareclient.com`, нажмите **«Проверка WARP»** — клиент просканирует пул IP/портов Cloudflare реальным WireGuard-хендшейком и сам выберет самый быстрый рабочий эндпоинт.
+1. **Windows:** скачайте **`Z-Guard-*-windows-x64-setup.exe`** (или `.zip`) из [Releases](https://github.com/wcatox/Z-Guard/releases/latest), откройте вкладку **«Z-Guard Easy»** и нажмите **«Включить Easy»** (ключи хранятся в **Windows DPAPI**).
+2. **Android / TV:** откройте **+** (**Профили**), переключитесь на **«WARP (Easy)»** и нажмите **«Включить Easy (WARP)»** (ключи хранятся в **Android Keystore**; при желании можно импортировать JSON профиля с ПК).
+3. **Linux / OpenWrt:** запустите `sudo zguard-client --warp --warp-scan --mode full` (профиль сохраняется в `/etc/zguard/warp-profile.json` с правами `0600`).
+4. Если провайдер блокирует стандартный `engage.cloudflareclient.com`, нажмите **«Проверка WARP»** (или `--warp-scan`) — клиент просканирует пул IP/портов Cloudflare реальным WireGuard-хендшейком и сам выберет самый быстрый рабочий эндпоинт.
 
-В разделе доступны выбор режима (**Весь трафик** / **Раздельная**), **Smart DNS** для Gemini / AI Studio (`dns.comss.one`, работает даже в режиме «Весь трафик»), выбор **MTU** (`1280` / `1360` / `1420`), проверка выхода (`cloudflare.com/cdn-cgi/trace`) и лёгкий тест скорости. Обычный профиль VPS и `Z-Guard Easy` переключаются взаимно без конфликтов.
+Доступны режимы **Весь трафик** / **Раздельная**, **Smart DNS** для Gemini / AI Studio (`dns.comss.one`, работает даже в режиме «Весь трафик»), выбор **MTU** (`1280` / `1360` / `1420`), проверка выхода (`cloudflare.com/cdn-cgi/trace`) и лёгкий тест скорости. Обычный профиль VPS и `Z-Guard Easy` переключаются взаимно без конфликтов.
 
 ---
 
@@ -63,10 +64,10 @@ curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/install.sh -o /
 ### 3. Android и Android TV
 
 1. Установите **`Z-Guard-*-android.apk`** из [Releases](https://github.com/wcatox/Z-Guard/releases/latest) (Android 8.0+, `arm64-v8a` / `armeabi-v7a` / `x86_64`, поддержка пульта Leanback).
-2. Нажмите **+** и вставьте ссылку **`zguard://...`**.
+2. Нажмите **+** и вставьте ссылку **`zguard://...`** *(или переключитесь на вкладку **«WARP (Easy)»** — работает без VPS и без ПК)*.
 3. Нажмите кнопку питания и подтвердите системный запрос `VpnService`.
 
-Доступны плитка быстрых настроек в шторке, фильтр приложений, режимы **Умная** (Fake-IP с автообучением) / **Весь трафик** и переключение `АВТО` / `ICMP` / `UDP`.
+Доступны плитка быстрых настроек в шторке (поддерживает и VPS, и WARP), фильтр приложений, режимы **Умная** (Fake-IP с автообучением) / **Весь трафик**, **Smart DNS** и переключение `АВТО` / `ICMP` / `UDP`.
 
 ### 4. Linux Desktop
 
@@ -77,8 +78,10 @@ sudo dpkg -i zguard-client_*_amd64.deb
 # Или универсальный установщик (Ubuntu / Debian / Arch / Fedora)
 curl -fsSL https://raw.githubusercontent.com/wcatox/Z-Guard/main/linux/install-linux.sh -o /tmp/zguard-linux.sh && sudo bash /tmp/zguard-linux.sh && rm -f /tmp/zguard-linux.sh
 
-# Запуск
+# Запуск (свой VPS)
 sudo zguard-client --link 'zguard://...' --mode split
+# Запуск (без VPS — Cloudflare WARP + автоподбор + Smart DNS)
+sudo zguard-client --warp --warp-scan --mode full --smart-dns dns.comss.one
 # или в фоне:
 sudo systemctl enable --now zguard-client
 ```
@@ -109,7 +112,7 @@ opkg install zguard_*_<arch>.ipk luci-app-zguard_*_all.ipk
 
 - **Раздельная маршрутизация (`electrovelik`):** в туннель идут только домены из `vpn-domains.txt`, `autohostlist.txt` и заданные подсети; `direct-dpi.txt` идёт напрямую с обходом DPI.
 - **Весь трафик (`full`):** весь IPv4-трафик (и DNS) идёт через туннель (IPv6 на клиентах экранируется от утечек).
-- **Транспорты:** `hybrid` *(рекомендуется на сервере)* · `udp_wgobfs` (UDP + обфускация `wgobfs`) · `icmp_cgnat` (ICMP Echo с восстановлением ID за CGNAT) · **WARP** (встроенный `Z-Guard Easy` на Windows с автоподбором эндпоинтов и `reserved`/`client_id`).
+- **Транспорты:** `hybrid` *(рекомендуется на сервере)* · `udp_wgobfs` (UDP + обфускация `wgobfs`) · `icmp_cgnat` (ICMP Echo с восстановлением ID за CGNAT) · **WARP** (встроенный `Z-Guard Easy` на Windows, Android и Linux/OpenWrt с автоподбором эндпоинтов и `reserved`/`client_id`).
 - **ИИ-агент (опционально):** работает со своим API-ключом (OpenRouter, Gemini, NVIDIA NIM, OpenAI, Groq, DeepSeek, Anthropic, Custom) — резолвит хвосты `autohostlist` с защитой от корневых CDN, подбирает стратегии `zapret2`, помогает с маршрутизацией и диагностикой.
 
 История изменений публикуется на странице [**Releases**](https://github.com/wcatox/Z-Guard/releases).

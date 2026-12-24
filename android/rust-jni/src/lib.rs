@@ -5,6 +5,7 @@ mod lists_jni;
 mod probe;
 mod transport;
 mod tunnel;
+mod warp_jni;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;

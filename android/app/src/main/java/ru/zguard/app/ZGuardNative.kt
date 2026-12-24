@@ -34,4 +34,18 @@ object ZGuardNative {
     external fun aiDiagnose(cfgJson: String, diagJson: String): String?
     external fun aiGetConfig(dataDir: String): String?
     external fun aiSaveConfig(dataDir: String, cfgJson: String): String?
+
+    // Cloudflare WARP (Z-Guard Easy) JNI methods
+    external fun warpRegister(): String?
+    external fun validateWarpProfile(profileJson: String): String?
+    external fun warpScan(vpnService: VpnService?, profileJson: String, useReserved: Boolean): String?
+    external fun warpTrace(): String?
+    external fun warpSpeed(): String?
+    external fun startWarpTunnel(
+        vpnService: VpnService,
+        tunFd: Int,
+        profileJson: String,
+        optionsJson: String,
+        autohostlistEnabled: Boolean
+    ): Long
 }

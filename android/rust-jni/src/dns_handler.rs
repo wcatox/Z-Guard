@@ -18,6 +18,35 @@ use crate::transport::ProtectFd;
 
 pub(crate) const SMART_DNS_LISTEN_IP: Ipv4Addr = Ipv4Addr::new(10, 66, 66, 254);
 
+const DEFAULT_WARP_SMART_DOMAINS: &[&str] = &[
+    "gemini.google.com",
+    "aistudio.google.com",
+    "generativelanguage.googleapis.com",
+    "alkalimakersuite-pa.clients6.google.com",
+    "clients6.google.com",
+    "makersuite.google.com",
+    "ai.google.dev",
+    "notebooklm.google.com",
+    "bard.google.com",
+    "openai.com",
+    "chatgpt.com",
+    "claude.ai",
+    "anthropic.com",
+    "grok.com",
+    "x.ai",
+    "perplexity.ai",
+    "copilot.microsoft.com",
+    "spotify.com",
+    "scdn.co",
+];
+
+fn is_default_warp_smart(qname: &str) -> bool {
+    let host = qname.trim().trim_end_matches('.').to_ascii_lowercase();
+    DEFAULT_WARP_SMART_DOMAINS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_dns_query(
     dns_req: &[u8],
@@ -34,9 +63,44 @@ pub(crate) async fn handle_dns_query(
     _logs: &LogBuffer,
     relay: &Mutex<Option<ProbeRelayHandle>>,
     auto_probe: bool,
+    full_smart_only: bool,
 ) -> Option<Vec<u8>> {
     let q = parse_question(dns_req)?;
     let lsnap = lists.snapshot();
+
+    if full_smart_only {
+        let is_smart_full = !smart_target.is_empty()
+            && (lsnap.smart.matches(&q.qname)
+                || (lsnap.smart.is_empty() && is_default_warp_smart(&q.qname)));
+        let dns_resp = if is_smart_full {
+            if q.qtype == 28 || q.qtype == 65 {
+                build_empty_noerror(dns_req, q.q_end)
+            } else if let Some(resolver) = smart_resolver {
+                let boot = [
+                    SocketAddr::new(vpn_dns.into(), 53),
+                    SocketAddr::from(([1, 1, 1, 1], 53)),
+                ];
+                match resolver
+                    .forward_smart(smart_target, dns_req, false, &boot)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) => udp_query(SocketAddr::new(vpn_dns.into(), 53), dns_req, None).await?,
+                }
+            } else {
+                udp_query(SocketAddr::new(vpn_dns.into(), 53), dns_req, None).await?
+            }
+        } else {
+            udp_query(SocketAddr::new(vpn_dns.into(), 53), dns_req, None).await?
+        };
+        return Some(wrap_ipv4_udp(
+            SMART_DNS_LISTEN_IP,
+            53,
+            client_ip,
+            client_port,
+            &dns_resp,
+        ));
+    }
 
     let is_smart = !smart_target.is_empty() && lsnap.smart.matches(&q.qname);
     let is_direct = !is_smart

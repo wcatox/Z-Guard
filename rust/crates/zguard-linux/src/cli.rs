@@ -1,7 +1,8 @@
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
+use zguard_core::warp::WarpProfile;
 use zguard_core::{RoutingMode, TransportMode};
 use zguard_proto::{Profile, Transport};
 
@@ -27,6 +28,49 @@ pub struct Args {
     pub router_nat: bool,
     pub dpi: bool,
     pub init_only: bool,
+    pub warp: bool,
+    pub warp_profile: PathBuf,
+    pub warp_endpoint: Option<String>,
+    pub warp_scan: bool,
+    pub warp_mtu: u16,
+    pub warp_no_reserved: bool,
+    pub smart_dns: Option<String>,
+}
+
+pub fn load_warp_profile(path: &Path) -> Result<Option<WarpProfile>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let profile: WarpProfile =
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    Ok(Some(profile))
+}
+
+pub fn save_warp_profile(path: &Path, profile: &WarpProfile) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let json = serde_json::to_vec_pretty(profile).context("serialize WARP profile")?;
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    f.write_all(&json)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 
 pub fn load_profile(args: &Args) -> Result<Profile> {
@@ -89,6 +133,13 @@ impl Args {
             router_nat: false,
             dpi: false,
             init_only: false,
+            warp: false,
+            warp_profile: PathBuf::from("/etc/zguard/warp-profile.json"),
+            warp_endpoint: None,
+            warp_scan: false,
+            warp_mtu: 1280,
+            warp_no_reserved: false,
+            smart_dns: None,
         };
 
         let mut iterator = std::env::args().skip(1);
@@ -130,13 +181,44 @@ impl Args {
                 "--router-nat" => args.router_nat = true,
                 "--dpi" => args.dpi = true,
                 "--init-only" => args.init_only = true,
+                "--warp" => args.warp = true,
+                "--warp-profile" => {
+                    args.warp_profile = PathBuf::from(value(&mut iterator, "--warp-profile")?);
+                }
+                "--warp-endpoint" => {
+                    let raw = value(&mut iterator, "--warp-endpoint")?;
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        args.warp_endpoint = Some(trimmed.to_string());
+                    }
+                }
+                "--warp-scan" => args.warp_scan = true,
+                "--warp-mtu" => {
+                    let raw = value(&mut iterator, "--warp-mtu")?;
+                    let mtu: u16 = raw
+                        .trim()
+                        .parse()
+                        .context("--warp-mtu expects integer 1280..=1420")?;
+                    args.warp_mtu = mtu.clamp(1280, 1420);
+                }
+                "--warp-no-reserved" => args.warp_no_reserved = true,
+                "--smart-dns" => {
+                    let raw = value(&mut iterator, "--smart-dns")?;
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        args.smart_dns = Some(trimmed.to_string());
+                    }
+                }
                 "--help" | "-h" => {
                     println!(
                         "zguard-client [--profile <path> | --link <zguard://...> | env ZGUARD_LINK] [--init-only] \
                          [--mode split|full] [--transport icmp_cgnat|udp_wgobfs] \
                          [--engine auto|kernel|userspace] [--ifname zg0] \
                          [--dns-listen 127.0.0.1:5353] [--upstream-dns <ipv4>] \
-                         [--lists-dir /etc/zguard] [--router-nat] [--dpi]"
+                         [--smart-dns <host|url>] [--lists-dir /etc/zguard] [--router-nat] [--dpi] \
+                         [--warp] [--warp-profile /etc/zguard/warp-profile.json] \
+                         [--warp-endpoint <host:port>] [--warp-scan] \
+                         [--warp-mtu 1280..1420] [--warp-no-reserved]"
                     );
                     std::process::exit(0);
                 }
