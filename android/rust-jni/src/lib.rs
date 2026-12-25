@@ -82,39 +82,6 @@ pub(crate) async fn wait_attempt_cancelled(rx: &mut watch::Receiver<u64>, attemp
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn lifecycle_gen_updates_without_prior_subscriber() {
-        let base = current_lifecycle_gen() + 100;
-        assert_eq!(advance_lifecycle_gen(base), base);
-        let mut rx = subscribe_lifecycle_gen();
-        assert!(!is_attempt_cancelled(base));
-        assert!(
-            timeout(
-                Duration::from_millis(25),
-                wait_attempt_cancelled(&mut rx, base)
-            )
-            .await
-            .is_err(),
-            "wait_attempt_cancelled must stay pending for the active generation"
-        );
-        assert_eq!(advance_lifecycle_gen(base + 1), base + 1);
-        assert!(is_attempt_cancelled(base));
-        assert!(
-            timeout(
-                Duration::from_millis(200),
-                wait_attempt_cancelled(&mut rx, base)
-            )
-            .await
-            .is_ok(),
-            "wait_attempt_cancelled must resolve once a newer generation is sent"
-        );
-    }
-}
-
 pub(crate) fn set_last_error(msg: impl Into<String>) {
     let lock = LAST_ERROR.get_or_init(|| Mutex::new(String::new()));
     *lock.lock().unwrap_or_else(|e| e.into_inner()) = msg.into();
@@ -422,4 +389,37 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_stopTunnel(
             rt.shutdown_timeout(Duration::from_secs(1));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lifecycle_gen_updates_without_prior_subscriber() {
+        let base = current_lifecycle_gen() + 100;
+        assert_eq!(advance_lifecycle_gen(base), base);
+        let mut rx = subscribe_lifecycle_gen();
+        assert!(!is_attempt_cancelled(base));
+        assert!(
+            timeout(
+                Duration::from_millis(25),
+                wait_attempt_cancelled(&mut rx, base)
+            )
+            .await
+            .is_err(),
+            "wait_attempt_cancelled must stay pending for the active generation"
+        );
+        assert_eq!(advance_lifecycle_gen(base + 1), base + 1);
+        assert!(is_attempt_cancelled(base));
+        assert!(
+            timeout(
+                Duration::from_millis(200),
+                wait_attempt_cancelled(&mut rx, base)
+            )
+            .await
+            .is_ok(),
+            "wait_attempt_cancelled must resolve once a newer generation is sent"
+        );
+    }
 }
