@@ -46,7 +46,9 @@ pub(crate) fn advance_lifecycle_gen(gen: u64) -> u64 {
         }
         match atomic.compare_exchange_weak(cur, gen, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => {
-                let _ = tx.send(gen);
+                // `send` drops the update when no receiver is subscribed yet, leaving the
+                // watch value at 0 and causing the next `wait_attempt_cancelled` to fire immediately.
+                tx.send_replace(gen);
                 return gen;
             }
             Err(actual) => cur = actual,
@@ -77,6 +79,39 @@ pub(crate) async fn wait_attempt_cancelled(rx: &mut watch::Receiver<u64>, attemp
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lifecycle_gen_updates_without_prior_subscriber() {
+        let base = current_lifecycle_gen() + 100;
+        assert_eq!(advance_lifecycle_gen(base), base);
+        let mut rx = subscribe_lifecycle_gen();
+        assert!(!is_attempt_cancelled(base));
+        assert!(
+            timeout(
+                Duration::from_millis(25),
+                wait_attempt_cancelled(&mut rx, base)
+            )
+            .await
+            .is_err(),
+            "wait_attempt_cancelled must stay pending for the active generation"
+        );
+        assert_eq!(advance_lifecycle_gen(base + 1), base + 1);
+        assert!(is_attempt_cancelled(base));
+        assert!(
+            timeout(
+                Duration::from_millis(200),
+                wait_attempt_cancelled(&mut rx, base)
+            )
+            .await
+            .is_ok(),
+            "wait_attempt_cancelled must resolve once a newer generation is sent"
+        );
     }
 }
 

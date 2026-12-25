@@ -70,16 +70,21 @@ class ZGuardVpnService : VpnService() {
             Thread(r, "zguard-vpn-worker").apply { isDaemon = true }
         }
         @Volatile private var activeWorkerThread: Thread? = null
+        @Volatile private var lastNativeLifecycleGen: Long = 0L
 
         private fun nextLifecycleSeq(): Long = synchronized(lifecycleLock) {
             val seq = globalLifecycleSeq.incrementAndGet()
             try {
-                ZGuardNative.setLifecycleGen(seq)
+                lastNativeLifecycleGen = ZGuardNative.setLifecycleGen(seq)
             } catch (_: Throwable) {
+                lastNativeLifecycleGen = 0L
             }
             activeWorkerThread?.interrupt()
             seq
         }
+
+        private fun nativeAttemptGenFor(runToken: Long): Long =
+            if (lastNativeLifecycleGen == runToken) runToken else 0L
 
         private fun stopGlobalNativeHandle() {
             synchronized(globalNativeLock) {
@@ -330,7 +335,7 @@ class ZGuardVpnService : VpnService() {
                     put("custom_vpn", prefs.customVpnDomains)
                     put("custom_direct", prefs.customDirectDomains)
                     put("data_dir", filesDir.absolutePath)
-                    put("attempt_gen", runToken)
+                    put("attempt_gen", nativeAttemptGenFor(runToken))
                     put("resolved_hosts", resolvedHosts)
                 }.toString()
                 ZGuardNative.startWarpTunnel(
@@ -587,7 +592,7 @@ class ZGuardVpnService : VpnService() {
                     put("cloud_sync", prefs.cloudSync)
                     put("use_ai_cloud_sync", prefs.getAIConfig().useCloudSync)
                     put("data_dir", filesDir.absolutePath)
-                    put("attempt_gen", runToken)
+                    put("attempt_gen", nativeAttemptGenFor(runToken))
                 }.toString()
 
                 ZGuardNative.startTunnel(

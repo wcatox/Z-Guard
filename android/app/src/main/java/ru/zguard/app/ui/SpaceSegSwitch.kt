@@ -112,6 +112,13 @@ class SpaceSegSwitch(
         }
     }
 
+    /** Applies opacity on visualLayer so Android does not clip moving pills to stationary bounds. */
+    fun setVisualAlpha(a: Float) {
+        if (visualLayer.alpha != a) {
+            visualLayer.alpha = a
+        }
+    }
+
     fun getButtonViews(): List<View> = hitButtons.map { it.second }
 
     fun setSelected(key: String, animate: Boolean = false) {

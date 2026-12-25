@@ -1289,7 +1289,7 @@ internal fun MainActivity.renderState() {
         hide -> "Z-Guard · скрыт"
         else -> dec.optString("name", "Z-Guard")
     }
-    spaceProtoSwitch.alpha = if (isWarpMode) 0.45f else 1f
+    spaceProtoSwitch.setVisualAlpha(if (isWarpMode) 0.45f else 1f)
     spaceEyeBtn.setImageResource(if (hide) R.drawable.ic_eye_off else R.drawable.ic_eye)
     spacePillDot.background = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
