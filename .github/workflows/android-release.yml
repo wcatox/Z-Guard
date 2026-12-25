@@ -1,0 +1,185 @@
+name: Build & Upload Android Release APK
+
+on:
+  push:
+    tags:
+      - "android-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Android release tag (e.g. android-v3.0.1)"
+        required: true
+        default: "android-v3.0.1"
+      allow_unsigned:
+        description: "Allow publishing SHA256SUMS without Ed25519 signature (manual override)"
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-android-release:
+    name: Build & Publish Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! [[ "$TAG" =~ ^android-v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9._-]+)?$ ]]; then
+            echo "Invalid Android release tag: $TAG (expected android-vX.Y.Z)" >&2
+            exit 1
+          fi
+          VER="${TAG#android-v}"
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$VER" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify Android versionName matches tag
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          GRADLE_VER="$(grep -E 'versionName\s*=\s*"' android/app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          echo "Tag version: $VER | build.gradle.kts versionName: $GRADLE_VER"
+          if [ "$GRADLE_VER" != "$VER" ]; then
+            echo "ERROR: versionName ($GRADLE_VER) does not match tag version ($VER)" >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Verify Rust JNI (fmt / clippy / test)
+        working-directory: android/rust-jni
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build JNI libs (cargo ndk)
+        working-directory: android/rust-jni
+        run: |
+          export NDK_HOME="${NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}}"
+          cargo ndk \
+            -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            -o ../app/src/main/jniLibs \
+            build --release
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Decode signing keystore (when secrets present)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PROPS: ${{ secrets.ANDROID_KEYSTORE_PROPS }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PROPS" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > android/zguard-release.jks
+            printf '%s\n' "$ANDROID_KEYSTORE_PROPS" | tr -d '\r' > android/keystore.properties
+          fi
+
+      - name: Assemble release APK
+        working-directory: android
+        run: gradle assembleRelease --no-daemon
+
+      - name: Verify APK signature and prepare assets
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          APK="$(ls android/app/build/outputs/apk/release/*.apk 2>/dev/null | head -n1)"
+          [ -n "$APK" ] || { echo "no APK produced" >&2; exit 1; }
+          case "$APK" in
+            *-unsigned.apk)
+              echo "ERROR: refusing to publish unsigned APK ($APK). Configure ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PROPS secrets." >&2
+              exit 1
+              ;;
+          esac
+          APKSIGNER="$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK"
+          fi
+          mkdir -p out-android
+          OUT="out-android/Z-Guard-${VER}-android.apk"
+          cp "$APK" "$OUT"
+          ( cd out-android && sha256sum -- "Z-Guard-${VER}-android.apk" > SHA256SUMS.txt )
+          cat out-android/SHA256SUMS.txt
+
+      - name: Sign SHA256SUMS.txt (Ed25519)
+        env:
+          ZGUARD_RELEASE_SIGNING_KEY: ${{ secrets.ZGUARD_RELEASE_SIGNING_KEY }}
+          ALLOW_UNSIGNED: ${{ github.event.inputs.allow_unsigned }}
+        run: |
+          if [ -z "$ZGUARD_RELEASE_SIGNING_KEY" ]; then
+            if [ "$ALLOW_UNSIGNED" = "true" ]; then
+              echo "WARNING: ZGUARD_RELEASE_SIGNING_KEY is empty — publishing unsigned checksums by manual override" >&2
+              exit 0
+            fi
+            echo "ERROR: ZGUARD_RELEASE_SIGNING_KEY secret is not configured — refusing to publish unsigned checksums" >&2
+            exit 1
+          fi
+          if printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | grep -q -- "-----BEGIN"; then
+            printf '%s\n' "$ZGUARD_RELEASE_SIGNING_KEY" | tr -d '\r' > signing-key.pem
+          else
+            printf '%s' "$ZGUARD_RELEASE_SIGNING_KEY" | tr -d '\r\n ' | base64 -d > signing-key.pem
+          fi
+          chmod 600 signing-key.pem
+          openssl pkey -in signing-key.pem -pubout -out out-android/zguard-release.pub
+          openssl pkeyutl -sign -inkey signing-key.pem -rawin \
+            -in out-android/SHA256SUMS.txt -out out-android/SHA256SUMS.txt.sig
+          rm -f signing-key.pem
+
+      - name: Publish Android-only GitHub Release (keeps main latest untouched)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+          PRERELEASE: ${{ github.event.inputs.prerelease }}
+        run: |
+          if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            EXTRA_ARGS=(--latest=false)
+            if [ "$PRERELEASE" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" -R "$REPO" \
+              --title "Z-Guard Android v${VER}" \
+              --notes "Android-only patch v${VER} (server/Windows/Linux/OpenWrt remain on the main latest release)." \
+              "${EXTRA_ARGS[@]}"
+          fi
+          gh release upload "$TAG" -R "$REPO" out-android/* --clobber
+
+      - name: Clean signing files
+        if: always()
+        run: rm -f android/zguard-release.jks android/keystore.properties signing-key.pem
