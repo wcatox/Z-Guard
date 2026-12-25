@@ -8,7 +8,7 @@ mod tunnel;
 mod warp_jni;
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use jni::objects::{JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 use serde::Serialize;
+use tokio::sync::watch;
 use tokio::time::timeout;
 use zguard_core::lists::ListStore;
 use zguard_proto::{Profile, Transport};
@@ -24,9 +25,60 @@ use transport::ProtectFd;
 use tunnel::{start_inner, StatusSnapshot, TunnelHandle, TunnelOptions};
 
 static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+static LIFECYCLE_GEN: OnceLock<(AtomicU64, watch::Sender<u64>)> = OnceLock::new();
 
 /// ListStore of the live tunnel — auto-list edits from the UI reload the same instance.
 pub(crate) static TUNNEL_STORE: RwLock<Option<Arc<ListStore>>> = RwLock::new(None);
+
+fn lifecycle_cell() -> &'static (AtomicU64, watch::Sender<u64>) {
+    LIFECYCLE_GEN.get_or_init(|| {
+        let (tx, _rx) = watch::channel(0u64);
+        (AtomicU64::new(0), tx)
+    })
+}
+
+pub(crate) fn advance_lifecycle_gen(gen: u64) -> u64 {
+    let (atomic, tx) = lifecycle_cell();
+    let mut cur = atomic.load(Ordering::Acquire);
+    loop {
+        if gen <= cur {
+            return cur;
+        }
+        match atomic.compare_exchange_weak(cur, gen, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                let _ = tx.send(gen);
+                return gen;
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+pub(crate) fn current_lifecycle_gen() -> u64 {
+    lifecycle_cell().0.load(Ordering::Acquire)
+}
+
+pub(crate) fn subscribe_lifecycle_gen() -> watch::Receiver<u64> {
+    lifecycle_cell().1.subscribe()
+}
+
+pub(crate) fn is_attempt_cancelled(attempt_gen: u64) -> bool {
+    attempt_gen != 0 && current_lifecycle_gen() != attempt_gen
+}
+
+pub(crate) async fn wait_attempt_cancelled(rx: &mut watch::Receiver<u64>, attempt_gen: u64) {
+    if attempt_gen == 0 {
+        std::future::pending::<()>().await;
+    }
+    loop {
+        if *rx.borrow_and_update() != attempt_gen {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 pub(crate) fn set_last_error(msg: impl Into<String>) {
     let lock = LAST_ERROR.get_or_init(|| Mutex::new(String::new()));
@@ -145,6 +197,21 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_lastError(
         env.new_string(get_last_error())
             .map(|s| s.into_raw())
             .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_zguard_app_ZGuardNative_setLifecycleGen(
+    _env: JNIEnv,
+    _class: JClass,
+    next_gen: jlong,
+) -> jlong {
+    jni_catch(0, move || {
+        if next_gen > 0 {
+            advance_lifecycle_gen(next_gen as u64) as jlong
+        } else {
+            current_lifecycle_gen() as jlong
+        }
     })
 }
 

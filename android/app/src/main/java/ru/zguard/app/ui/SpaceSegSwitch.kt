@@ -22,19 +22,29 @@ class SpaceSegSwitch(
     private val onPick: (String) -> Unit
 ) : FrameLayout(context) {
 
+    private val visualLayer: FrameLayout
     private val thumb: View
     private val row: LinearLayout
-    private val buttons = mutableListOf<Pair<String, TextView>>()
+    private val hitRow: LinearLayout
+    private val labels = mutableListOf<Pair<String, TextView>>()
+    private val hitButtons = mutableListOf<Pair<String, View>>()
     private var selectedKey: String = options.firstOrNull()?.first.orEmpty()
     private val padPx: Int = (4f * resources.displayMetrics.density).toInt()
     private val thumbCurve = PathInterpolator(0.22f, 1f, 0.36f, 1f)
 
     init {
-        background = GradientDrawable().apply {
-            setColor(Color.parseColor("#7B7B7B"))
-            cornerRadius = 999f * resources.displayMetrics.density
+        clipChildren = false
+        clipToPadding = false
+
+        visualLayer = FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#7B7B7B"))
+                cornerRadius = 999f * resources.displayMetrics.density
+            }
+            setPadding(padPx, padPx, padPx, padPx)
+            clipChildren = false
+            clipToPadding = false
         }
-        setPadding(padPx, padPx, padPx, padPx)
 
         // Keep thumb strictly behind text labels (elevation=0 prevents Android Z-order covering the row!)
         thumb = View(context).apply {
@@ -45,11 +55,16 @@ class SpaceSegSwitch(
             }
             elevation = 0f
         }
-        addView(thumb, LayoutParams(0, LayoutParams.MATCH_PARENT))
+        visualLayer.addView(thumb, LayoutParams(0, LayoutParams.MATCH_PARENT))
 
         row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+        }
+        hitRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(padPx, padPx, padPx, padPx)
         }
         options.forEach { (key, label, weight) ->
             val tv = TextView(context).apply {
@@ -60,6 +75,13 @@ class SpaceSegSwitch(
                 maxLines = 1
                 isSingleLine = true
                 setTextColor(Color.WHITE)
+            }
+            labels += key to tv
+            row.addView(tv, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, weight))
+
+            // Transparent stationary hitbox stays fixed even when visualLayer floats up/down.
+            val hit = View(context).apply {
+                contentDescription = label
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
@@ -69,18 +91,28 @@ class SpaceSegSwitch(
                     onPick(key)
                 }
             }
-            buttons += key to tv
-            row.addView(tv, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, weight))
+            hitButtons += key to hit
+            hitRow.addView(hit, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, weight))
         }
-        addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        visualLayer.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         row.bringToFront()
-        addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        addView(visualLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(hitRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        hitRow.bringToFront()
+        visualLayer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             moveThumb(animate = false)
         }
         updateTextColors()
     }
 
-    fun getButtonViews(): List<View> = buttons.map { it.second }
+    /** Translates only the visual pill/thumb/labels; touch hitboxes stay completely stationary. */
+    fun setVisualOffsetY(dy: Float) {
+        if (visualLayer.translationY != dy) {
+            visualLayer.translationY = dy
+        }
+    }
+
+    fun getButtonViews(): List<View> = hitButtons.map { it.second }
 
     fun setSelected(key: String, animate: Boolean = false) {
         if (selectedKey == key) return
@@ -90,14 +122,14 @@ class SpaceSegSwitch(
     }
 
     private fun updateTextColors() {
-        buttons.forEach { (key, tv) ->
+        labels.forEach { (key, tv) ->
             val active = key == selectedKey
             tv.setTextColor(if (active) Color.parseColor("#0F0F0F") else Color.argb(240, 255, 255, 255))
         }
     }
 
     private fun moveThumb(animate: Boolean) {
-        val activeBtn = buttons.firstOrNull { it.first == selectedKey }?.second ?: return
+        val activeBtn = labels.firstOrNull { it.first == selectedKey }?.second ?: return
         val w = activeBtn.width
         if (w <= 0) {
             post { moveThumb(animate = false) }

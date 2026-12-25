@@ -96,13 +96,13 @@ internal fun MainActivity.buildLogsTab(): LinearLayout {
         v.visibility = View.GONE
         wrap.addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
-    showLogsSubTab("logs")
+    showLogsSubTab("logs", animate = false)
     return wrap
 }
 
-internal fun MainActivity.showLogsSubTab(tab: String) {
+private val logsTabOrder = listOf("logs", "dpi")
+
+internal fun MainActivity.showLogsSubTab(tab: String, animate: Boolean = true) {
     if (!isLogsSubPagesReady()) return
-    logsSubPages.forEach { (id, v) ->
-        v.visibility = if (id == tab) View.VISIBLE else View.GONE
-    }
+    switchSubTabAnimated(logsSubPages, logsTabOrder, tab, animate)
 }

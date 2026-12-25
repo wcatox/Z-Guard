@@ -87,15 +87,62 @@ internal fun MainActivity.makeDpadFocusable(view: View, darkSurface: Boolean = f
     return view
 }
 
-internal fun MainActivity.attachPressFeedback(view: View) {
-    view.setOnTouchListener { v, event ->
+internal fun MainActivity.attachPressFeedback(view: View, animTarget: View = view) {
+    view.setOnTouchListener { _, event ->
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN ->
-                v.animate().scaleX(0.96f).scaleY(0.96f).alpha(0.9f).setDuration(80).start()
+                animTarget.animate().scaleX(0.96f).scaleY(0.96f).alpha(0.9f).setDuration(80).start()
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(130).start()
+                animTarget.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(130).start()
         }
         false
+    }
+}
+
+private val tabSlideCurve = android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
+
+internal fun MainActivity.switchSubTabAnimated(
+    pages: Map<String, View>,
+    order: List<String>,
+    targetTab: String,
+    animate: Boolean = true
+) {
+    val currentId = pages.entries.firstOrNull { it.value.visibility == View.VISIBLE }?.key
+    if (currentId == targetTab) return
+    val prevIdx = order.indexOf(currentId)
+    val nextIdx = order.indexOf(targetTab)
+    val slideDir = when {
+        prevIdx < 0 || nextIdx < 0 -> 0f
+        nextIdx > prevIdx -> dpF(18f)
+        else -> -dpF(18f)
+    }
+
+    pages.forEach { (id, v) ->
+        v.animate().cancel()
+        if (id == targetTab) {
+            v.visibility = View.VISIBLE
+            if (animate && currentId != null && slideDir != 0f) {
+                v.alpha = 0f
+                v.translationX = slideDir
+                v.animate()
+                    .alpha(1f)
+                    .translationX(0f)
+                    .setDuration(220)
+                    .setInterpolator(tabSlideCurve)
+                    .withEndAction {
+                        v.alpha = 1f
+                        v.translationX = 0f
+                    }
+                    .start()
+            } else {
+                v.alpha = 1f
+                v.translationX = 0f
+            }
+        } else {
+            v.visibility = View.GONE
+            v.alpha = 1f
+            v.translationX = 0f
+        }
     }
 }
 

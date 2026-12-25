@@ -153,16 +153,27 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settingsSheetView: View
     private lateinit var panelSheetView: View
 
+    // Floating stone bobbing animations (visuals only; button hitboxes remain stationary)
+    internal class StoneFloater(
+        val ampDp: Float,
+        val periodSec: Float,
+        val phaseRad: Float,
+        val apply: (Float) -> Unit
+    )
+    internal val stoneFloaters = mutableListOf<StoneFloater>()
+    internal var stoneAnimator: android.animation.ValueAnimator? = null
+    internal var stoneAnimStartMs: Long = 0L
+
     // Profiles sheet
     internal lateinit var profilesHeaderLabel: TextView
     internal lateinit var profilesMaskBtn: TextView
     internal lateinit var profilesListContainer: LinearLayout
+    internal lateinit var profModeThumb: View
     internal lateinit var profModeVpsBtn: TextView
     internal lateinit var profModeWarpBtn: TextView
     internal lateinit var profVpsSection: LinearLayout
     internal lateinit var profWarpSection: LinearLayout
-    internal lateinit var warpStatusText: TextView
-    internal lateinit var warpPrimaryBtn: TextView
+    internal var profLastModeWarp: Boolean? = null
     internal lateinit var warpEndpointInput: EditText
     internal lateinit var warpSmartDnsCheck: CheckBox
     internal lateinit var warpSmartDnsInput: EditText
@@ -242,6 +253,7 @@ class MainActivity : AppCompatActivity() {
 
     // 1s UI uptime ticker (runs only while started & connected)
     private val uiHandler = Handler(Looper.getMainLooper())
+    private var pendingRestartRunnable: Runnable? = null
     private val timerTick = object : Runnable {
         override fun run() {
             if (!isUiAlive()) return
@@ -249,6 +261,45 @@ class MainActivity : AppCompatActivity() {
                 renderState()
             }
             uiHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    internal fun startStoneFloaters() {
+        if (!prefs.spaceMotionEnabled || stoneFloaters.isEmpty()) {
+            stopStoneFloaters(resetOffsets = true)
+            return
+        }
+        if (stoneAnimator?.isRunning == true) return
+        stoneAnimStartMs = android.os.SystemClock.uptimeMillis()
+        stoneAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 10_000L
+            repeatCount = android.animation.ValueAnimator.INFINITE
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener {
+                if (!prefs.spaceMotionEnabled) {
+                    stopStoneFloaters(resetOffsets = true)
+                    return@addUpdateListener
+                }
+                val tSec = (android.os.SystemClock.uptimeMillis() - stoneAnimStartMs) / 1000f
+                val density = resources.displayMetrics.density
+                for (i in 0 until stoneFloaters.size) {
+                    val f = stoneFloaters[i]
+                    val phase = (tSec / f.periodSec) * (2f * Math.PI.toFloat()) + f.phaseRad
+                    val dy = kotlin.math.sin(phase) * f.ampDp * density
+                    f.apply(dy)
+                }
+            }
+            start()
+        }
+    }
+
+    internal fun stopStoneFloaters(resetOffsets: Boolean) {
+        stoneAnimator?.cancel()
+        stoneAnimator = null
+        if (resetOffsets) {
+            for (i in 0 until stoneFloaters.size) {
+                stoneFloaters[i].apply(0f)
+            }
         }
     }
 
@@ -366,6 +417,7 @@ class MainActivity : AppCompatActivity() {
         spaceBackdrop.setRunning(true)
         spacePlanet.setRunning(true)
         spacePowerBlob.setRunning(true)
+        startStoneFloaters()
         uiHandler.removeCallbacks(timerTick)
         uiHandler.postDelayed(timerTick, 1000L)
         renderState()
@@ -374,6 +426,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         TunnelState.listener = null
         uiHandler.removeCallbacks(timerTick)
+        stopStoneFloaters(resetOffsets = false)
         spaceBackdrop.setRunning(false)
         spacePlanet.setRunning(false)
         spacePowerBlob.setRunning(false)
@@ -381,7 +434,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pendingRestartRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingRestartRunnable = null
         uiHandler.removeCallbacks(timerTick)
+        stopStoneFloaters(resetOffsets = false)
         try {
             activeDialog?.dismiss()
         } catch (_: Exception) {
@@ -402,12 +458,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     internal fun appVersion(): String = try {
-        packageManager.getPackageInfo(packageName, 0).versionName ?: "3.0.0"
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "3.0.1"
     } catch (_: Exception) {
-        "3.0.0"
+        "3.0.1"
     }
 
     internal fun openSheet(name: String, tab: String = "") {
+        val animateTab = spaceSheet.isOpen && spaceSheet.currentName == name
         when (name) {
             "routing" -> {
                 val active = tab.ifBlank { "overview" }
@@ -419,7 +476,7 @@ class MainActivity : AppCompatActivity() {
                     listOf("overview" to "Обзор", "lists" to "Списки", "dns" to "Smart DNS"),
                     active
                 ) { next -> openSheet("routing", next) }
-                showRoutingSubTab(active)
+                showRoutingSubTab(active, animate = animateTab)
                 spaceSheet.setContent(routingSheetView)
                 refreshSmartDnsPresetHighlights()
                 refreshSyncCountsFromDisk()
@@ -428,7 +485,7 @@ class MainActivity : AppCompatActivity() {
                 spaceSheet.setTitleAndSubtitle("Профили и WARP", "VPS (zguard://) · Cloudflare WARP")
                 spaceSheet.setTabs(null, "") {}
                 refreshProfilesUi()
-                refreshWarpUi()
+                refreshWarpUi(animate = false)
                 spaceSheet.setContent(profilesSheetView)
             }
             "apps" -> {
@@ -448,7 +505,7 @@ class MainActivity : AppCompatActivity() {
                     listOf("helper" to "Помощник", "settings" to "Провайдер"),
                     active
                 ) { next -> openSheet("ai", next) }
-                showAiSubTab(active)
+                showAiSubTab(active, animate = animateTab)
                 spaceSheet.setContent(aiSheetView)
                 refreshAiTab()
             }
@@ -459,7 +516,7 @@ class MainActivity : AppCompatActivity() {
                     listOf("logs" to "Журнал", "dpi" to "Автообучение"),
                     active
                 ) { next -> openSheet("journal", next) }
-                showLogsSubTab(active)
+                showLogsSubTab(active, animate = animateTab)
                 spaceSheet.setContent(logsSheetView)
                 renderState()
             }
@@ -524,6 +581,7 @@ class MainActivity : AppCompatActivity() {
             prefs.spaceMotionEnabled
         ) { checked ->
             prefs.spaceMotionEnabled = checked
+            if (checked) startStoneFloaters() else stopStoneFloaters(resetOffsets = true)
             renderState()
         }
         settingsLearnChk = toggleCard(
@@ -559,14 +617,6 @@ class MainActivity : AppCompatActivity() {
         quickRow.addView(actionButton("Панель сервера", false) { openSheet("panel") },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
         col.addView(quickRow, lpMatch(4, 10))
-
-        col.addView(TextView(this).apply {
-            text = "Z-Guard v${appVersion()} (Z-Guardian) · gotatun · Hybrid Obfs"
-            textSize = sp(10.5f)
-            typeface = Typeface.MONOSPACE
-            gravity = Gravity.CENTER
-            setTextColor(ZColors.T3)
-        }, lpMatch(2, 4))
 
         return scroll
     }
@@ -805,23 +855,34 @@ class MainActivity : AppCompatActivity() {
     }
 
     internal fun applyRestartIfRunning(msg: String) {
+        pendingRestartRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingRestartRunnable = null
         if (TunnelState.state == "connected" || TunnelState.state == "connecting") {
             val canRestart = (prefs.warpMode || prefs.activeLink.isNotEmpty()) && VpnService.prepare(this) == null
             if (canRestart) {
                 toast("$msg — переподключаем туннель…")
-                val intent = Intent(this, ZGuardVpnService::class.java).apply {
-                    if (prefs.warpMode) {
-                        action = ZGuardVpnService.ACTION_START_WARP
-                    } else {
-                        action = ZGuardVpnService.ACTION_RESTART
-                        putExtra(ZGuardVpnService.EXTRA_LINK, prefs.activeLink)
+                val r = Runnable {
+                    pendingRestartRunnable = null
+                    if (!isUiAlive()) return@Runnable
+                    if (TunnelState.state != "connected" && TunnelState.state != "connecting") return@Runnable
+                    if (!prefs.warpMode && prefs.activeLink.isEmpty()) return@Runnable
+                    if (VpnService.prepare(this) != null) return@Runnable
+                    val intent = Intent(this, ZGuardVpnService::class.java).apply {
+                        if (prefs.warpMode) {
+                            action = ZGuardVpnService.ACTION_START_WARP
+                        } else {
+                            action = ZGuardVpnService.ACTION_RESTART
+                            putExtra(ZGuardVpnService.EXTRA_LINK, prefs.activeLink)
+                        }
+                    }
+                    try {
+                        ContextCompat.startForegroundService(this, intent)
+                    } catch (e: Exception) {
+                        toast("Не удалось перезапустить VPN: ${e.message ?: e}")
                     }
                 }
-                try {
-                    ContextCompat.startForegroundService(this, intent)
-                } catch (e: Exception) {
-                    toast("Не удалось перезапустить VPN: ${e.message ?: e}")
-                }
+                pendingRestartRunnable = r
+                uiHandler.postDelayed(r, 350L)
             } else {
                 toast(msg)
             }
@@ -832,6 +893,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     internal fun onConnectToggle() {
+        pendingRestartRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingRestartRunnable = null
         if (TunnelState.state == "connected" || TunnelState.state == "connecting") {
             try {
                 startService(Intent(this, ZGuardVpnService::class.java).apply {

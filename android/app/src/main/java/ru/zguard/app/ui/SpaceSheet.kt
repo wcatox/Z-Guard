@@ -29,9 +29,14 @@ class SpaceSheet(context: Context, private val onClosed: () -> Unit = {}) : Fram
     private val sheet: LinearLayout
     private val titleView: TextView
     private val subView: TextView
-    private val tabsWrap: LinearLayout
+    private val tabsWrap: FrameLayout
+    private val tabThumb: View
+    private val tabsRow: LinearLayout
     private val bodySlot: FrameLayout
     private val closeBtn: TextView
+    private var lastTabIds: List<String> = emptyList()
+    private val tabButtons = mutableListOf<Pair<String, TextView>>()
+    private var tabClickHandler: ((String) -> Unit)? = null
 
     var isOpen: Boolean = false
         private set
@@ -169,15 +174,30 @@ class SpaceSheet(context: Context, private val onClosed: () -> Unit = {}) : Fram
             setBackgroundColor(Color.argb(20, 15, 15, 15))
         }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 1))
 
-        // Optional segmented tabs
-        tabsWrap = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
+        // Optional animated segmented tabs
+        tabsWrap = FrameLayout(context).apply {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F2F2F2"))
                 cornerRadius = dp(13).toFloat()
             }
             setPadding(dp(4), dp(4), dp(4), dp(4))
             visibility = View.GONE
+        }
+        tabThumb = View(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = dp(9).toFloat()
+            }
+            elevation = 2f * density
+        }
+        tabsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            elevation = 3f * density
+        }
+        tabsWrap.addView(tabThumb, LayoutParams(0, LayoutParams.MATCH_PARENT))
+        tabsWrap.addView(tabsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        tabsWrap.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            moveTabThumb(animate = false)
         }
         sheet.addView(
             tabsWrap,
@@ -224,43 +244,87 @@ class SpaceSheet(context: Context, private val onClosed: () -> Unit = {}) : Fram
         subView.visibility = if (subtitle.isBlank()) View.GONE else View.VISIBLE
     }
 
+    private fun updateTabStyles() {
+        tabButtons.forEach { (id, tv) ->
+            val active = id == currentTab
+            tv.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            tv.setTextColor(Color.parseColor(if (active) "#0F0F0F" else "#5C5C5C"))
+        }
+    }
+
+    private fun moveTabThumb(animate: Boolean) {
+        val activeBtn = tabButtons.firstOrNull { it.first == currentTab }?.second ?: return
+        val w = activeBtn.width
+        val h = activeBtn.height
+        if (w <= 0 || h <= 0) {
+            tabsWrap.post { moveTabThumb(animate = false) }
+            return
+        }
+        val targetX = activeBtn.left.toFloat()
+        val lp = tabThumb.layoutParams
+        if (lp.width != w || lp.height != h) {
+            lp.width = w
+            lp.height = h
+            tabThumb.layoutParams = lp
+        }
+        tabThumb.animate().cancel()
+        if (animate) {
+            tabThumb.animate()
+                .translationX(targetX)
+                .setDuration(240)
+                .setInterpolator(openCurve)
+                .start()
+        } else {
+            tabThumb.translationX = targetX
+        }
+    }
+
     fun setTabs(tabs: List<Pair<String, String>>?, activeId: String, onPick: (String) -> Unit) {
-        tabsWrap.removeAllViews()
+        tabClickHandler = onPick
         if (tabs.isNullOrEmpty()) {
             tabsWrap.visibility = View.GONE
+            tabsRow.removeAllViews()
+            tabButtons.clear()
+            lastTabIds = emptyList()
             currentTab = ""
             return
         }
         tabsWrap.visibility = View.VISIBLE
+        val nextIds = tabs.map { it.first }
+        val sameTabs = nextIds == lastTabIds && tabButtons.size == tabs.size
+        val changedActive = currentTab != activeId
         currentTab = activeId
+        if (sameTabs) {
+            updateTabStyles()
+            moveTabThumb(animate = changedActive && isOpen)
+            return
+        }
+
+        lastTabIds = nextIds
+        tabButtons.clear()
+        tabsRow.removeAllViews()
         tabs.forEach { (id, label) ->
-            val active = id == activeId
             val tv = TextView(context).apply {
                 text = label
                 textSize = 11.5f
-                typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                setTextColor(Color.parseColor(if (active) "#0F0F0F" else "#5C5C5C"))
                 setPadding(dp(8), dp(8), dp(8), dp(8))
-                background = if (active) {
-                    GradientDrawable().apply {
-                        setColor(Color.WHITE)
-                        cornerRadius = dp(9).toFloat()
-                    }
-                } else null
-                if (active) elevation = 2f * density
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
                     if (currentTab != id) {
-                        onPick(id)
+                        tabClickHandler?.invoke(id)
                     }
                 }
             }
-            tabsWrap.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            tabButtons += id to tv
+            tabsRow.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
+        updateTabStyles()
+        tabsRow.bringToFront()
+        tabsWrap.post { moveTabThumb(animate = false) }
     }
 
     fun setContent(view: View) {

@@ -329,15 +329,15 @@ internal fun MainActivity.buildAiTab(): LinearLayout {
         v.visibility = View.GONE
         wrap.addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
-    showAiSubTab("helper")
+    showAiSubTab("helper", animate = false)
     return wrap
 }
 
-internal fun MainActivity.showAiSubTab(tab: String) {
+private val aiTabOrder = listOf("helper", "settings")
+
+internal fun MainActivity.showAiSubTab(tab: String, animate: Boolean = true) {
     if (!isAiSubPagesReady()) return
-    aiSubPages.forEach { (id, v) ->
-        v.visibility = if (id == tab) View.VISIBLE else View.GONE
-    }
+    switchSubTabAnimated(aiSubPages, aiTabOrder, tab, animate)
 }
 
 // ===== AI Tab Helpers (race-safe with AtomicLong aiRefreshSeq + aiSaveExec) =====

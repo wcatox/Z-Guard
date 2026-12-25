@@ -28,7 +28,10 @@ use crate::lists_jni::{fetch_bundle_subnets, write_atomic};
 use crate::probe::{self, ProbeRelayHandle};
 use crate::transport::{ProtectFd, ProtectedObfsFactory};
 use crate::warp_jni::WarpDevice;
-use crate::{list_dir_from, TUNNEL_STORE};
+use crate::{
+    is_attempt_cancelled, list_dir_from, subscribe_lifecycle_gen, wait_attempt_cancelled,
+    TUNNEL_STORE,
+};
 
 fn extract_panel_port(lists_url: &str) -> Option<u16> {
     let trimmed = lists_url.trim();
@@ -213,6 +216,8 @@ pub(crate) struct TunnelOptions {
     use_ai_cloud_sync: bool,
     #[serde(default)]
     data_dir: String,
+    #[serde(default)]
+    attempt_gen: u64,
 }
 
 fn default_true() -> bool {
@@ -674,8 +679,16 @@ pub(crate) fn start_inner(
             .unwrap_or(Ipv4Addr::new(1, 1, 1, 1))
     };
 
+    let attempt_gen = opts.attempt_gen;
+    if is_attempt_cancelled(attempt_gen) {
+        return Err(anyhow!("подключение отменено"));
+    }
+
     let list_dir = list_dir_from(&opts.data_dir);
     let lists = Arc::new(ListStore::new(&list_dir).context("init ListStore")?);
+    if is_attempt_cancelled(attempt_gen) {
+        return Err(anyhow!("подключение отменено"));
+    }
     if let Ok(mut w) = TUNNEL_STORE.write() {
         *w = Some(lists.clone());
     }
@@ -744,6 +757,7 @@ pub(crate) fn start_inner(
     let cloud_sync_enabled = opts.cloud_sync;
     let use_ai_cloud_sync = opts.use_ai_cloud_sync;
 
+    let mut cancel_rx = subscribe_lifecycle_gen();
     let device = runtime.block_on(async move {
         let current_mode = mode;
         let mut active_pair: Option<ActiveDevicePair> = None;
@@ -772,6 +786,10 @@ pub(crate) fn start_inner(
         let attempt_count = attempts.len();
 
         for (attempt_idx, (try_mode, try_port)) in attempts.into_iter().enumerate() {
+            if is_attempt_cancelled(attempt_gen) {
+                logs_c.log("[WG] подключение отменено");
+                return Err(anyhow!("подключение отменено"));
+            }
             if attempt_idx > 0 {
                 logs_c.log(format!(
                     "[WG] failover attempt {}: mode={:?} port={}",
@@ -825,7 +843,16 @@ pub(crate) fn start_inner(
             };
 
             let started = Instant::now();
-            match timeout(Duration::from_secs(5), d.force_handshake(&server_pub)).await {
+            let hs = tokio::select! {
+                biased;
+                _ = wait_attempt_cancelled(&mut cancel_rx, attempt_gen) => {
+                    let _ = timeout(Duration::from_millis(450), d.stop()).await;
+                    logs_c.log("[WG] подключение отменено");
+                    return Err(anyhow!("подключение отменено"));
+                }
+                r = timeout(Duration::from_secs(5), d.force_handshake(&server_pub)) => r,
+            };
+            match hs {
                 Ok(Ok(())) => {
                     let rtt = started.elapsed().as_millis() as i64;
                     ping_c.store(rtt, Ordering::Relaxed);
@@ -837,14 +864,14 @@ pub(crate) fn start_inner(
                     break;
                 }
                 Ok(Err(e)) => {
-                    let _ = timeout(Duration::from_secs(1), d.stop()).await;
+                    let _ = timeout(Duration::from_millis(450), d.stop()).await;
                     logs_c.log(format!(
                         "[WG] handshake error on {:?}:{} — {}",
                         try_mode, try_port, e
                     ));
                 }
                 Err(_) => {
-                    let _ = timeout(Duration::from_secs(1), d.stop()).await;
+                    let _ = timeout(Duration::from_millis(450), d.stop()).await;
                     logs_c.log(format!(
                         "[WG] handshake timeout on {:?}:{}",
                         try_mode, try_port
@@ -867,6 +894,11 @@ pub(crate) fn start_inner(
             };
             return Err(anyhow!(err_msg));
         };
+
+        if is_attempt_cancelled(attempt_gen) {
+            let _ = timeout(Duration::from_millis(450), dev.stop()).await;
+            return Err(anyhow!("подключение отменено"));
+        }
 
         if cloud_sync_enabled && !lists_url.trim().is_empty() {
             let sync = Arc::new(

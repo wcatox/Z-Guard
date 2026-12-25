@@ -58,23 +58,47 @@ class ZGuardVpnService : VpnService() {
         const val EXTRA_LINK = "link"
         private const val CHANNEL_ID = "zguard_vpn"
         private const val NOTIF_ID = 1001
+
+        // Process-wide lifecycle coordination prevents destroyed/new VpnService instances
+        // from racing on TUN fd, TUNNEL_STORE, or TunnelState during rapid mode switches.
+        private val lifecycleLock = Any()
+        private val globalLifecycleSeq = AtomicLong(0L)
+        private val globalNativeHandle = AtomicLong(0L)
+        // pollState and stopTunnel must never run concurrently on the same native handle.
+        private val globalNativeLock = Any()
+        private val globalWorker: ExecutorService = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "zguard-vpn-worker").apply { isDaemon = true }
+        }
+        @Volatile private var activeWorkerThread: Thread? = null
+
+        private fun nextLifecycleSeq(): Long = synchronized(lifecycleLock) {
+            val seq = globalLifecycleSeq.incrementAndGet()
+            try {
+                ZGuardNative.setLifecycleGen(seq)
+            } catch (_: Throwable) {
+            }
+            activeWorkerThread?.interrupt()
+            seq
+        }
+
+        private fun stopGlobalNativeHandle() {
+            synchronized(globalNativeLock) {
+                val h = globalNativeHandle.getAndSet(0L)
+                if (h != 0L) {
+                    try {
+                        ZGuardNative.stopTunnel(h)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
     }
 
     private val running = AtomicBoolean(false)
-    private val lifecycleSeq = AtomicLong(0L)
-    private val nativeHandle = AtomicLong(0L)
-    // pollState и stopTunnel не должны выполняться одновременно: stopTunnel освобождает handle.
-    private val nativeLock = Any()
-    private val serviceExec = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "zguard-vpn-worker").apply { isDaemon = true }
-    }
-    private val stopExec = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "zguard-vpn-stop").apply { isDaemon = true }
-    }
+    @Volatile private var lastServiceSeq: Long = 0L
     private val dnsExec = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "zguard-dns-resolve").apply { isDaemon = true }
     }
-    @Volatile private var workerThread: Thread? = null
     @Volatile private var lastNotifText: String = ""
 
     private fun safeSubmit(exec: ExecutorService, task: () -> Unit): Boolean {
@@ -93,10 +117,11 @@ class ZGuardVpnService : VpnService() {
             return START_NOT_STICKY
         }
         if (intent.action == ACTION_STOP) {
-            val seq = lifecycleSeq.incrementAndGet()
+            val seq = nextLifecycleSeq()
+            lastServiceSeq = seq
             running.set(false)
-            workerThread?.interrupt()
-            safeSubmit(stopExec) { stopVpnInternal(startId, seq) }
+            // Keep service alive until globalWorker finishes tearing down any in-flight TUN fd.
+            safeSubmit(globalWorker) { stopVpnInternal(startId, seq, clearError = true) }
             return START_NOT_STICKY
         }
 
@@ -108,9 +133,9 @@ class ZGuardVpnService : VpnService() {
             lastNotifText = "Подключение к WARP…"
             startForeground(NOTIF_ID, buildNotification(lastNotifText))
 
-            val runToken = lifecycleSeq.incrementAndGet()
+            val runToken = nextLifecycleSeq()
+            lastServiceSeq = runToken
             running.set(false)
-            workerThread?.interrupt()
 
             TunnelState.state = "connecting"
             TunnelState.activeMode = "warp"
@@ -123,16 +148,16 @@ class ZGuardVpnService : VpnService() {
             TunnelState.notifyChanged()
             ZGuardTileService.requestUpdate(this)
 
-            safeSubmit(serviceExec) {
-                stopNativeHandleOnly()
-                if (lifecycleSeq.get() != runToken) return@safeSubmit
+            safeSubmit(globalWorker) {
+                stopGlobalNativeHandle()
+                if (globalLifecycleSeq.get() != runToken) return@safeSubmit
                 running.set(true)
-                workerThread = Thread.currentThread()
+                activeWorkerThread = Thread.currentThread()
                 try {
                     runWarpTunnel(prefs, runToken)
                 } finally {
-                    if (workerThread === Thread.currentThread()) {
-                        workerThread = null
+                    if (activeWorkerThread === Thread.currentThread()) {
+                        activeWorkerThread = null
                     }
                 }
             }
@@ -142,13 +167,13 @@ class ZGuardVpnService : VpnService() {
         val link = intent.getStringExtra(EXTRA_LINK)?.trim().orEmpty().ifBlank { prefs.activeLink }
         if (link.isEmpty()) {
             startForeground(NOTIF_ID, buildNotification("Нет активного профиля"))
-            val seq = lifecycleSeq.incrementAndGet()
+            val seq = nextLifecycleSeq()
+            lastServiceSeq = seq
             running.set(false)
-            workerThread?.interrupt()
             TunnelState.state = "error"
             TunnelState.error = "Не указана ссылка zguard://"
             TunnelState.notifyChanged()
-            if (!safeSubmit(stopExec) { stopVpnInternal(startId, seq) }) {
+            if (!safeSubmit(globalWorker) { stopVpnInternal(startId, seq, clearError = false) }) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 } else {
@@ -163,9 +188,9 @@ class ZGuardVpnService : VpnService() {
         lastNotifText = "Подключение к Z-Guard…"
         startForeground(NOTIF_ID, buildNotification(lastNotifText))
 
-        val runToken = lifecycleSeq.incrementAndGet()
+        val runToken = nextLifecycleSeq()
+        lastServiceSeq = runToken
         running.set(false)
-        workerThread?.interrupt()
 
         TunnelState.state = "connecting"
         TunnelState.activeMode = "vps"
@@ -178,16 +203,16 @@ class ZGuardVpnService : VpnService() {
         TunnelState.notifyChanged()
         ZGuardTileService.requestUpdate(this)
 
-        safeSubmit(serviceExec) {
-            stopNativeHandleOnly()
-            if (lifecycleSeq.get() != runToken) return@safeSubmit
+        safeSubmit(globalWorker) {
+            stopGlobalNativeHandle()
+            if (globalLifecycleSeq.get() != runToken) return@safeSubmit
             running.set(true)
-            workerThread = Thread.currentThread()
+            activeWorkerThread = Thread.currentThread()
             try {
                 runTunnel(link, prefs, runToken)
             } finally {
-                if (workerThread === Thread.currentThread()) {
-                    workerThread = null
+                if (activeWorkerThread === Thread.currentThread()) {
+                    activeWorkerThread = null
                 }
             }
         }
@@ -211,18 +236,33 @@ class ZGuardVpnService : VpnService() {
                 profileJson = regObj.getJSONObject("profile").toString()
                 prefs.warpProfileJson = profileJson
             }
-            if (!running.get() || lifecycleSeq.get() != runToken) return
+            if (!running.get() || globalLifecycleSeq.get() != runToken) return
 
             val profObj = JSONObject(profileJson)
             val addrV4 = profObj.optString("address_v4", "172.16.0.2")
                 .substringBefore('/')
                 .ifBlank { "172.16.0.2" }
             val epOverride = prefs.warpEndpointOverride
-            val displayEp = epOverride.ifBlank { profObj.optString("endpoint", "engage.cloudflareclient.com:2408") }
+            val profEndpoint = profObj.optString("endpoint", "engage.cloudflareclient.com:2408")
+            val displayEp = epOverride.ifBlank { profEndpoint }
             val routingMode = prefs.routingMode
             val mtu = prefs.warpMtu.coerceIn(1280, 1420)
             val smartOn = prefs.warpSmartDnsEnabled && prefs.warpSmartDns.isNotBlank()
             val cleanVpnDns = "1.1.1.1"
+
+            // Resolve non-IP hostnames BEFORE builder.establish() so full-mode catch-all routes
+            // cannot blackhole DNS queries during startup.
+            val resolvedHosts = JSONObject()
+            for (epCandidate in listOf(epOverride, profEndpoint, "engage.cloudflareclient.com:2408")) {
+                val host = epCandidate.trim().substringBeforeLast(':').trim()
+                if (host.isEmpty() || isIpv4(host) || resolvedHosts.has(host)) continue
+                if (globalLifecycleSeq.get() != runToken) return
+                val ip = resolveIpv4(host)
+                if (ip != null) {
+                    resolvedHosts.put(host, ip)
+                }
+            }
+            if (!running.get() || globalLifecycleSeq.get() != runToken) return
 
             TunnelState.endpointInfo = displayEp
             TunnelState.activeMode = "warp"
@@ -273,6 +313,7 @@ class ZGuardVpnService : VpnService() {
             }
 
             applyAppSplitRules(builder, prefs)
+            if (!running.get() || globalLifecycleSeq.get() != runToken) return
 
             val pfd = builder.establish()
                 ?: throw IllegalStateException("Android отклонил создание VPN-интерфейса")
@@ -289,6 +330,8 @@ class ZGuardVpnService : VpnService() {
                     put("custom_vpn", prefs.customVpnDomains)
                     put("custom_direct", prefs.customDirectDomains)
                     put("data_dir", filesDir.absolutePath)
+                    put("attempt_gen", runToken)
+                    put("resolved_hosts", resolvedHosts)
                 }.toString()
                 ZGuardNative.startWarpTunnel(
                     this,
@@ -305,15 +348,16 @@ class ZGuardVpnService : VpnService() {
                 throw t
             }
             if (handle == 0L) {
+                if (globalLifecycleSeq.get() != runToken) return
                 val err = ZGuardNative.lastError().orEmpty().ifBlank { "Ошибка запуска WARP" }
                 throw IllegalStateException(err)
             }
-            val discarded = synchronized(nativeLock) {
-                if (!running.get() || lifecycleSeq.get() != runToken) {
+            val discarded = synchronized(globalNativeLock) {
+                if (!running.get() || globalLifecycleSeq.get() != runToken) {
                     ZGuardNative.stopTunnel(handle)
                     true
                 } else {
-                    nativeHandle.set(handle)
+                    globalNativeHandle.set(handle)
                     false
                 }
             }
@@ -322,11 +366,11 @@ class ZGuardVpnService : VpnService() {
             pollNativeLoop(handle, runToken, routingMode, isWarp = true, appliedSubnets = emptySet(), restartLink = "")
         } catch (_: InterruptedException) {
         } catch (e: Exception) {
-            if (running.get() && lifecycleSeq.get() == runToken) {
+            if (running.get() && globalLifecycleSeq.get() == runToken) {
                 TunnelState.state = "error"
                 TunnelState.error = e.message ?: e.toString()
                 TunnelState.notifyChanged()
-                stopVpnInternal(null, runToken)
+                stopVpnInternal(null, runToken, clearError = false)
             }
         }
     }
@@ -371,9 +415,9 @@ class ZGuardVpnService : VpnService() {
     ) {
         var prevRx = 0L
         var prevTx = 0L
-        while (running.get() && lifecycleSeq.get() == runToken) {
-            val raw = synchronized(nativeLock) {
-                if (running.get() && lifecycleSeq.get() == runToken) {
+        while (running.get() && globalLifecycleSeq.get() == runToken) {
+            val raw = synchronized(globalNativeLock) {
+                if (running.get() && globalLifecycleSeq.get() == runToken) {
                     ZGuardNative.pollState(handle).orEmpty()
                 } else {
                     ""
@@ -383,10 +427,11 @@ class ZGuardVpnService : VpnService() {
                 val st = JSONObject(raw)
                 val ok = st.optBoolean("connected", false)
                 if (!ok) {
+                    if (globalLifecycleSeq.get() != runToken) return
                     TunnelState.state = "error"
                     TunnelState.error = "Соединение потеряно"
                     TunnelState.notifyChanged()
-                    stopVpnInternal(null, runToken)
+                    stopVpnInternal(null, runToken, clearError = false)
                     return
                 }
                 val rx = st.optLong("rx_bytes", 0)
@@ -471,7 +516,7 @@ class ZGuardVpnService : VpnService() {
             TunnelState.effectiveRouting = routingMode
             TunnelState.notifyChanged()
 
-            if (!running.get() || lifecycleSeq.get() != runToken) return
+            if (!running.get() || globalLifecycleSeq.get() != runToken) return
 
             // Подгружаем кэш списков для стартовых подсетей
             val summaryJson = ZGuardNative.getListsSummary(filesDir.absolutePath).orEmpty()
@@ -526,6 +571,7 @@ class ZGuardVpnService : VpnService() {
             }
 
             applyAppSplitRules(builder, prefs)
+            if (!running.get() || globalLifecycleSeq.get() != runToken) return
 
             val pfd = builder.establish()
                 ?: throw IllegalStateException("Android отклонил создание VPN-интерфейса")
@@ -541,6 +587,7 @@ class ZGuardVpnService : VpnService() {
                     put("cloud_sync", prefs.cloudSync)
                     put("use_ai_cloud_sync", prefs.getAIConfig().useCloudSync)
                     put("data_dir", filesDir.absolutePath)
+                    put("attempt_gen", runToken)
                 }.toString()
 
                 ZGuardNative.startTunnel(
@@ -559,15 +606,16 @@ class ZGuardVpnService : VpnService() {
                 throw t
             }
             if (handle == 0L) {
+                if (globalLifecycleSeq.get() != runToken) return
                 val err = ZGuardNative.lastError().orEmpty().ifBlank { "Ошибка запуска туннеля" }
                 throw IllegalStateException(err)
             }
-            val discarded = synchronized(nativeLock) {
-                if (!running.get() || lifecycleSeq.get() != runToken) {
+            val discarded = synchronized(globalNativeLock) {
+                if (!running.get() || globalLifecycleSeq.get() != runToken) {
                     ZGuardNative.stopTunnel(handle)
                     true
                 } else {
-                    nativeHandle.set(handle)
+                    globalNativeHandle.set(handle)
                     false
                 }
             }
@@ -576,11 +624,11 @@ class ZGuardVpnService : VpnService() {
             pollNativeLoop(handle, runToken, routingMode, isWarp = false, appliedSubnets = appliedSubnets, restartLink = link)
         } catch (_: InterruptedException) {
         } catch (e: Exception) {
-            if (running.get() && lifecycleSeq.get() == runToken) {
+            if (running.get() && globalLifecycleSeq.get() == runToken) {
                 TunnelState.state = "error"
                 TunnelState.error = e.message ?: e.toString()
                 TunnelState.notifyChanged()
-                stopVpnInternal(null, runToken)
+                stopVpnInternal(null, runToken, clearError = false)
             }
         }
     }
@@ -609,23 +657,20 @@ class ZGuardVpnService : VpnService() {
         return parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
     }
 
-    private fun stopNativeHandleOnly() {
-        synchronized(nativeLock) {
-            val h = nativeHandle.getAndSet(0L)
-            if (h != 0L) {
-                ZGuardNative.stopTunnel(h)
-            }
+    private fun stopVpnInternal(startId: Int?, seq: Long, clearError: Boolean) {
+        if (globalLifecycleSeq.get() != seq) {
+            return
         }
-    }
-
-    private fun stopVpnInternal(startId: Int?, seq: Long) {
-        stopNativeHandleOnly()
-        if (lifecycleSeq.get() != seq) {
+        stopGlobalNativeHandle()
+        if (globalLifecycleSeq.get() != seq) {
             return
         }
         running.set(false)
         lastNotifText = ""
-        if (TunnelState.state != "error") {
+        if (clearError) {
+            TunnelState.error = ""
+            TunnelState.state = "disconnected"
+        } else if (TunnelState.state != "error") {
             TunnelState.state = "disconnected"
         }
         TunnelState.pingMs = -1
@@ -648,42 +693,44 @@ class ZGuardVpnService : VpnService() {
     }
 
     private fun stopVpn() {
-        val seq = lifecycleSeq.incrementAndGet()
+        val seq = nextLifecycleSeq()
+        lastServiceSeq = seq
         running.set(false)
-        workerThread?.interrupt()
-        safeSubmit(stopExec) { stopVpnInternal(null, seq) }
+        safeSubmit(globalWorker) { stopVpnInternal(null, seq, clearError = false) }
     }
 
     override fun onRevoke() {
-        TunnelState.state = "error"
-        TunnelState.error = "VPN остановлен системой"
-        TunnelState.notifyChanged()
-        stopVpn()
+        if (lastServiceSeq == globalLifecycleSeq.get()) {
+            TunnelState.state = "error"
+            TunnelState.error = "VPN остановлен системой"
+            TunnelState.notifyChanged()
+            stopVpn()
+        }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        lifecycleSeq.incrementAndGet()
         running.set(false)
         lastNotifText = ""
-        workerThread?.interrupt()
-        if (TunnelState.state == "connected" || TunnelState.state == "connecting") {
-            TunnelState.state = "disconnected"
-            TunnelState.connectedSinceMs = 0L
-            TunnelState.pingMs = -1
-            TunnelState.rxSpeedBps = 0
-            TunnelState.txSpeedBps = 0
-            TunnelState.notifyChanged()
-            ZGuardTileService.requestUpdate(this)
-        }
-        Thread({
-            try {
-                stopNativeHandleOnly()
-            } catch (_: Throwable) {
+        // Only tear down the global tunnel if this destroyed instance still owns the active token;
+        // otherwise a newer VpnService instance is already taking over.
+        if (lastServiceSeq != 0L && globalLifecycleSeq.get() == lastServiceSeq) {
+            val seq = nextLifecycleSeq()
+            if (TunnelState.state == "connected" || TunnelState.state == "connecting") {
+                TunnelState.state = "disconnected"
+                TunnelState.connectedSinceMs = 0L
+                TunnelState.pingMs = -1
+                TunnelState.rxSpeedBps = 0
+                TunnelState.txSpeedBps = 0
+                TunnelState.notifyChanged()
+                ZGuardTileService.requestUpdate(this)
             }
-        }, "zguard-vpn-destroy").apply { isDaemon = true }.start()
-        serviceExec.shutdownNow()
-        stopExec.shutdownNow()
+            safeSubmit(globalWorker) {
+                if (globalLifecycleSeq.get() == seq) {
+                    stopGlobalNativeHandle()
+                }
+            }
+        }
         dnsExec.shutdownNow()
         super.onDestroy()
     }

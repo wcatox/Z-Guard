@@ -224,7 +224,7 @@ internal fun MainActivity.buildRoutingTab(): LinearLayout {
         v.visibility = View.GONE
         wrap.addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
-    showRoutingSubTab("overview")
+    showRoutingSubTab("overview", animate = false)
     return wrap
 }
 
@@ -242,11 +242,11 @@ internal fun MainActivity.refreshSmartDnsPresetHighlights() {
     }
 }
 
-internal fun MainActivity.showRoutingSubTab(tab: String) {
+private val routingTabOrder = listOf("overview", "lists", "dns")
+
+internal fun MainActivity.showRoutingSubTab(tab: String, animate: Boolean = true) {
     if (!isRoutingSubPagesReady()) return
-    routingSubPages.forEach { (id, v) ->
-        v.visibility = if (id == tab) View.VISIBLE else View.GONE
-    }
+    switchSubTabAnimated(routingSubPages, routingTabOrder, tab, animate)
 }
 
 internal fun MainActivity.refreshSyncCountsFromDisk() {

@@ -9,6 +9,7 @@ object ZGuardNative {
 
     external fun decodeProfile(link: String): String?
     external fun lastError(): String?
+    external fun setLifecycleGen(gen: Long): Long
     external fun startTunnel(
         vpnService: VpnService,
         tunFd: Int,

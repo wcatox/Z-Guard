@@ -88,7 +88,10 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     spaceStateBadge.addView(spaceHudStateText)
     hudCol.addView(spaceStateBadge, LinearLayout.LayoutParams(
         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-    ))
+    ).apply {
+        leftMargin = dp(16)
+        rightMargin = dp(16)
+    })
 
     spaceTimerText = TextView(this).apply {
         text = "00:00:00"
@@ -119,10 +122,10 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         rightMargin = dp(18)
     })
 
-    // 3-column live telemetry stats
+    // 3-column live telemetry stats (explicitly centered inside each 1/3 column)
     val statsRow = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER
+        gravity = Gravity.CENTER_VERTICAL
     }
     fun makeStat(label: String): Pair<LinearLayout, TextView> {
         val c = LinearLayout(this).apply {
@@ -135,17 +138,22 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
             textSize = 8.2f
             typeface = Typeface.DEFAULT_BOLD
             letterSpacing = 0.06f
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#5B5B5B"))
-        })
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         val valView = TextView(this).apply {
             text = "0.0 Мбит/с"
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#0F0F0F"))
             fontFeatureSettings = "tnum"
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
-        c.addView(valView)
+        c.addView(valView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         return c to valView
     }
     val (dlCol, dlVal) = makeStat("↓ ЗАГРУЗКА")
@@ -161,8 +169,8 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
     ).apply {
         topMargin = dp(11)
-        leftMargin = dp(24)
-        rightMargin = dp(24)
+        leftMargin = dp(20)
+        rightMargin = dp(20)
     })
 
     // Action mini-pills
@@ -277,23 +285,37 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     spaceProfilePill.addView(spaceEyeBtn, LinearLayout.LayoutParams(dp(22), dp(22)).apply { leftMargin = dp(6) })
     placeDp(spaceProfilePill, 82, 16, 224, 32)
 
+    // Helper to keep a button's touch hitbox stationary while only its visuals bob up/down.
+    fun makeVisualLayer(parent: FrameLayout): FrameLayout = FrameLayout(this).apply {
+        clipChildren = false
+        clipToPadding = false
+        parent.addView(this, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+    stoneFloaters.clear()
+
     // 3. Settings Blob (top-right)
     val settingsWrap = FrameLayout(this).apply {
+        clipChildren = false
+        clipToPadding = false
         isClickable = true
         isFocusable = true
         contentDescription = "Настройки"
         setOnClickListener { openSheet("settings") }
         makeDpadFocusable(this, darkSurface = true)
-        attachPressFeedback(this)
     }
-    settingsWrap.addView(
+    val settingsVisual = makeVisualLayer(settingsWrap)
+    settingsVisual.addView(
         SpaceBlobView(this, SpaceShapes.SETTINGS, 56f, 48f, Color.WHITE),
         FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     )
-    settingsWrap.addView(ImageView(this).apply {
+    settingsVisual.addView(ImageView(this).apply {
         setImageResource(R.drawable.ic_gear)
     }, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+    attachPressFeedback(settingsWrap, settingsVisual)
     placeDp(settingsWrap, 320, 12, 54, 46)
+    stoneFloaters += MainActivity.StoneFloater(ampDp = 2.8f, periodSec = 5.1f, phaseRad = 1.8f) { dy ->
+        settingsVisual.translationY = dy
+    }
 
     // 4. Hero Island Blob
     val heroBlob = SpaceBlobView(this, SpaceShapes.HERO, 368f, 300f, Color.WHITE, drawHeroCraters = true)
@@ -340,25 +362,27 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     // 6. Power Button Blob
     val pwrWrap = FrameLayout(this).apply {
         clipChildren = false
+        clipToPadding = false
         isClickable = true
         isFocusable = true
         contentDescription = "Подключить или отключить VPN"
         setOnClickListener { onConnectToggle() }
         makeDpadFocusable(this)
-        attachPressFeedback(this)
     }
+    val powerVisual = makeVisualLayer(pwrWrap)
     spacePowerBlob = SpaceBlobView(
         this, SpaceShapes.POWER, 120f, 120f,
         initialFill = Color.parseColor("#7B7B7B"),
         hasShadow = false,
         isPower = true
     )
-    pwrWrap.addView(spacePowerBlob, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    powerVisual.addView(spacePowerBlob, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     spacePowerIcon = ImageView(this).apply {
         setImageResource(R.drawable.ic_power)
         imageTintList = ColorStateList.valueOf(Color.WHITE)
     }
-    pwrWrap.addView(spacePowerIcon, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+    powerVisual.addView(spacePowerIcon, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+    attachPressFeedback(pwrWrap, powerVisual)
     placeDp(pwrWrap, 37, 190, 120, 120)
 
     // 7. Routing Mode Segmented Switch (УМНАЯ / Весь трафик)
@@ -386,17 +410,28 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     }
     placeDp(spaceModeSwitch, 191, 206, 176, 50)
 
+    // Hero stone + visual layers of controls sitting on it float together; hitboxes stay fixed!
+    stoneFloaters += MainActivity.StoneFloater(ampDp = 3.5f, periodSec = 6.4f, phaseRad = 0f) { dy ->
+        heroBlob.translationY = dy
+        protoLabel.translationY = dy
+        spaceProtoSwitch.setVisualOffsetY(dy)
+        powerVisual.translationY = dy
+        modeLabel.translationY = dy
+        spaceModeSwitch.setVisualOffsetY(dy)
+    }
+
     // 8. Floating Routing Blob + real autohostlist badge (HIDDEN when 0 — fixes mockup hardcoded "6"!)
     val rtWrap = FrameLayout(this).apply {
         clipChildren = false
+        clipToPadding = false
         isClickable = true
         isFocusable = true
         contentDescription = "Маршруты"
         setOnClickListener { openSheet("routing", "overview") }
         makeDpadFocusable(this, darkSurface = true)
-        attachPressFeedback(this)
     }
-    rtWrap.addView(
+    val rtVisual = makeVisualLayer(rtWrap)
+    rtVisual.addView(
         SpaceBlobView(this, SpaceShapes.ROUTES, 88f, 88f, Color.WHITE),
         FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     )
@@ -406,7 +441,7 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     rtInner.addView(ImageView(this).apply {
         setImageResource(R.drawable.ic_routes_tree)
     }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
-    rtWrap.addView(rtInner, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.CENTER))
+    rtVisual.addView(rtInner, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.CENTER))
     spaceAutoBadge = TextView(this).apply {
         text = ""
         textSize = 8.6f
@@ -421,11 +456,15 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         setPadding(dp(4), 0, dp(4), 0)
         visibility = View.GONE // Real count only; never show hardcoded "6"!
     }
-    rtWrap.addView(spaceAutoBadge, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(18), Gravity.TOP or Gravity.END).apply {
+    rtVisual.addView(spaceAutoBadge, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(18), Gravity.TOP or Gravity.END).apply {
         topMargin = dp(14)
         rightMargin = dp(2)
     })
+    attachPressFeedback(rtWrap, rtVisual)
     placeDp(rtWrap, 16, 336, 86, 86)
+    stoneFloaters += MainActivity.StoneFloater(ampDp = 4.0f, periodSec = 5.3f, phaseRad = 1.1f) { dy ->
+        rtVisual.translationY = dy
+    }
     val rtCap = TextView(this).apply {
         text = "Маршруты"
         textSize = 9.4f
@@ -437,21 +476,27 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
 
     // 9. Add Profile (+) Blob
     val addWrap = FrameLayout(this).apply {
+        clipChildren = false
+        clipToPadding = false
         isClickable = true
         isFocusable = true
         contentDescription = "Профили"
         setOnClickListener { openSheet("profiles") }
         makeDpadFocusable(this, darkSurface = true)
-        attachPressFeedback(this)
     }
-    addWrap.addView(
+    val addVisual = makeVisualLayer(addWrap)
+    addVisual.addView(
         SpaceBlobView(this, SpaceShapes.ADD_PROFILE, 72f, 72f, Color.WHITE),
         FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     )
-    addWrap.addView(ImageView(this).apply {
+    addVisual.addView(ImageView(this).apply {
         setImageResource(R.drawable.ic_plus_thick)
     }, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
+    attachPressFeedback(addWrap, addVisual)
     placeDp(addWrap, 126, 384, 72, 72)
+    stoneFloaters += MainActivity.StoneFloater(ampDp = 4.4f, periodSec = 4.7f, phaseRad = 2.4f) { dy ->
+        addVisual.translationY = dy
+    }
     val addCap = TextView(this).apply {
         text = "Профиль"
         textSize = 9.4f
@@ -468,20 +513,23 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     placeDp(dualBlob, 212, 314, 164, 82)
 
     val appsWrap = FrameLayout(this).apply {
+        clipChildren = false
+        clipToPadding = false
         isClickable = true
         isFocusable = true
         contentDescription = "Приложения"
         setOnClickListener { openSheet("apps") }
         makeDpadFocusable(this, darkSurface = true)
-        attachPressFeedback(this)
     }
-    appsWrap.addView(
+    val appsVisual = makeVisualLayer(appsWrap)
+    appsVisual.addView(
         SpaceBlobView(this, SpaceShapes.APPS, 54f, 54f, Color.parseColor("#7B7B7B"), hasShadow = false),
         FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     )
-    appsWrap.addView(ImageView(this).apply {
+    appsVisual.addView(ImageView(this).apply {
         setImageResource(R.drawable.ic_apps_round)
     }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+    attachPressFeedback(appsWrap, appsVisual)
     placeDp(appsWrap, 229, 326, 56, 56)
     val appsCap = TextView(this).apply {
         text = "Приложения"
@@ -493,20 +541,23 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
     placeWrapDp(appsCap, 213, 400, 88)
 
     val aiWrap = FrameLayout(this).apply {
+        clipChildren = false
+        clipToPadding = false
         isClickable = true
         isFocusable = true
         contentDescription = "ИИ-агент"
         setOnClickListener { openSheet("ai", "helper") }
         makeDpadFocusable(this, darkSurface = true)
-        attachPressFeedback(this)
     }
-    aiWrap.addView(
+    val aiVisual = makeVisualLayer(aiWrap)
+    aiVisual.addView(
         SpaceBlobView(this, SpaceShapes.AI, 54f, 54f, Color.parseColor("#7B7B7B"), hasShadow = false),
         FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     )
-    aiWrap.addView(ImageView(this).apply {
+    aiVisual.addView(ImageView(this).apply {
         setImageResource(R.drawable.ic_ai_chip)
     }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+    attachPressFeedback(aiWrap, aiVisual)
     placeDp(aiWrap, 303, 326, 56, 56)
     val aiCap = TextView(this).apply {
         text = "ИИ-агент"
@@ -516,6 +567,12 @@ internal fun MainActivity.buildSpaceScene(): FrameLayout {
         gravity = Gravity.CENTER
     }
     placeWrapDp(aiCap, 294, 400, 74)
+
+    stoneFloaters += MainActivity.StoneFloater(ampDp = 3.6f, periodSec = 5.8f, phaseRad = 3.7f) { dy ->
+        dualBlob.translationY = dy
+        appsVisual.translationY = dy
+        aiVisual.translationY = dy
+    }
 
     // Uniformly scale the 390x844dp scene like CSS transform:scale(min(vw/390, vh/844))
     // so icons, pills, captions, and HUD never clip or leave the white planet disc on any aspect ratio.
@@ -557,12 +614,16 @@ internal fun MainActivity.buildProfilesSheet(): ScrollView {
     }
     scroll.addView(col)
 
-    // Mode switcher: VPS (zguard://) | WARP (Easy)
-    val modeRow = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
+    // Mode switcher: VPS (zguard://) | WARP (Easy) with sliding thumb
+    val modeRow = FrameLayout(this).apply {
         background = boxBg(ZColors.SURFACE, ZColors.BORDER, 1, 999)
         setPadding(dp(4), dp(4), dp(4), dp(4))
     }
+    profModeThumb = View(this).apply {
+        background = boxBg(ZColors.T1, Color.TRANSPARENT, 0, 999)
+        elevation = 0f
+    }
+    val modeBtnsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
     profModeVpsBtn = TextView(this).apply {
         text = "VPS (zguard://)"
         textSize = sp(11.5f)
@@ -571,9 +632,11 @@ internal fun MainActivity.buildProfilesSheet(): ScrollView {
         setPadding(dp(10), dp(8), dp(10), dp(8))
         isClickable = true
         setOnClickListener {
-            prefs.warpMode = false
-            refreshWarpUi()
-            renderState()
+            if (prefs.warpMode) {
+                prefs.warpMode = false
+                refreshWarpUi(animate = true)
+                renderState()
+            }
         }
         makeDpadFocusable(this)
     }
@@ -585,14 +648,31 @@ internal fun MainActivity.buildProfilesSheet(): ScrollView {
         setPadding(dp(10), dp(8), dp(10), dp(8))
         isClickable = true
         setOnClickListener {
-            prefs.warpMode = true
-            refreshWarpUi()
-            renderState()
+            if (!prefs.warpMode) {
+                prefs.warpMode = true
+                refreshWarpUi(animate = true)
+                renderState()
+            }
         }
         makeDpadFocusable(this)
     }
-    modeRow.addView(profModeVpsBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-    modeRow.addView(profModeWarpBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    modeBtnsRow.addView(profModeVpsBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    modeBtnsRow.addView(profModeWarpBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    modeRow.addView(profModeThumb, FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT))
+    modeRow.addView(modeBtnsRow, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    modeBtnsRow.bringToFront()
+    modeRow.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        val activeBtn = if (prefs.warpMode) profModeWarpBtn else profModeVpsBtn
+        if (activeBtn.width > 0 && activeBtn.height > 0) {
+            val lp = profModeThumb.layoutParams
+            if (lp.width != activeBtn.width || lp.height != activeBtn.height) {
+                lp.width = activeBtn.width
+                lp.height = activeBtn.height
+                profModeThumb.layoutParams = lp
+            }
+            profModeThumb.translationX = activeBtn.left.toFloat()
+        }
+    }
     linkHorizontalFocus(profModeVpsBtn, profModeWarpBtn)
     col.addView(modeRow, lpMatch(0, 12))
 
@@ -636,29 +716,6 @@ internal fun MainActivity.buildProfilesSheet(): ScrollView {
 
     // --- Cloudflare WARP (Easy) Section ---
     profWarpSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-    val statusCard = cardLayout()
-    statusCard.addView(sectionTitle("CLOUDFLARE WARP • БЕЗ VPS"), lpMatch(0, 4))
-    warpStatusText = TextView(this).apply {
-        text = "Профиль создастся автоматически при первом включении (ключи хранятся в Android Keystore)."
-        textSize = sp(11.3f)
-        setTextColor(ZColors.T2)
-    }
-    statusCard.addView(warpStatusText)
-    profWarpSection.addView(statusCard, lpMatch(0, 10))
-
-    warpPrimaryBtn = actionButton("Включить Easy (WARP)", true) {
-        val isWarpLive = (TunnelState.state == "connected" || TunnelState.state == "connecting") && TunnelState.activeMode == "warp"
-        if (isWarpLive) {
-            onConnectToggle()
-        } else {
-            prefs.warpMode = true
-            prepareAndStartWarp()
-            renderState()
-            refreshWarpUi()
-        }
-    }
-    profWarpSection.addView(warpPrimaryBtn, lpMatch(0, 10))
 
     // Probe buttons row
     val probeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -755,7 +812,7 @@ internal fun MainActivity.buildProfilesSheet(): ScrollView {
     listOf(1280, 1360, 1420).forEachIndexed { idx, m ->
         val b = smallPill(m.toString(), prefs.warpMtu == m) {
             prefs.warpMtu = m
-            refreshWarpUi()
+            refreshWarpUi(animate = false)
             if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
                 applyRestartIfRunning("MTU: $m")
             }
@@ -805,7 +862,7 @@ internal fun MainActivity.buildProfilesSheet(): ScrollView {
         if (TunnelState.activeMode == "warp" && (TunnelState.state == "connected" || TunnelState.state == "connecting")) {
             onConnectToggle()
         }
-        refreshWarpUi()
+        refreshWarpUi(animate = false)
         renderState()
         toast("WARP профиль удалён")
     }
@@ -826,42 +883,55 @@ internal fun MainActivity.buildProfilesSheet(): ScrollView {
     profWarpSection.addView(impRow)
 
     col.addView(profWarpSection)
-    refreshWarpUi()
+    refreshWarpUi(animate = false)
     return scroll
 }
 
-internal fun MainActivity.refreshWarpUi() {
+internal fun MainActivity.refreshWarpUi(animate: Boolean = false) {
     if (!isWarpUiReady()) return
     val isWarp = prefs.warpMode
     profModeVpsBtn.setTextColor(if (!isWarp) Color.WHITE else ZColors.T1)
-    profModeVpsBtn.background = boxBg(if (!isWarp) ZColors.T1 else Color.TRANSPARENT, Color.TRANSPARENT, 0, 999)
     profModeWarpBtn.setTextColor(if (isWarp) Color.WHITE else ZColors.T1)
-    profModeWarpBtn.background = boxBg(if (isWarp) ZColors.T1 else Color.TRANSPARENT, Color.TRANSPARENT, 0, 999)
 
-    profVpsSection.visibility = if (isWarp) View.GONE else View.VISIBLE
-    profWarpSection.visibility = if (isWarp) View.VISIBLE else View.GONE
-
-    val profRaw = prefs.warpProfileJson
-    val profObj = if (profRaw.isNotBlank()) try { JSONObject(profRaw) } catch (_: Exception) { null } else null
-    warpStatusText.text = if (profObj != null) {
-        val devShort = profObj.optString("device_id", "").take(8)
-        val ep = prefs.warpEndpointOverride.ifBlank { profObj.optString("endpoint", "engage.cloudflareclient.com:2408") }
-        val hide = prefs.hideProfileDetails
-        if (hide) {
-            "Профиль WARP создан (ID скрыт) · работает автономно, ПК не нужен."
+    val activeBtn = if (isWarp) profModeWarpBtn else profModeVpsBtn
+    if (activeBtn.width > 0 && activeBtn.height > 0) {
+        val lp = profModeThumb.layoutParams
+        if (lp.width != activeBtn.width || lp.height != activeBtn.height) {
+            lp.width = activeBtn.width
+            lp.height = activeBtn.height
+            profModeThumb.layoutParams = lp
+        }
+        profModeThumb.animate().cancel()
+        if (animate) {
+            profModeThumb.animate()
+                .translationX(activeBtn.left.toFloat())
+                .setDuration(240)
+                .setInterpolator(android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f))
+                .start()
         } else {
-            "ID: ${devShort}… · Endpoint: $ep\nРаботает автономно даже при выключенном ПК."
+            profModeThumb.translationX = activeBtn.left.toFloat()
         }
     } else {
-        "Профиль ещё не создан — нажмите «Включить Easy (WARP)» (авторегистрация) или вставьте JSON с ПК."
+        activeBtn.post { refreshWarpUi(animate = false) }
     }
 
-    val state = TunnelState.state
-    val isLive = state == "connected" || state == "connecting"
-    warpPrimaryBtn.text = when {
-        isLive && TunnelState.activeMode == "warp" -> if (state == "connecting") "Отменить WARP" else "Отключить WARP"
-        isLive && TunnelState.activeMode == "vps" -> "Включить Easy (WARP) — отключит VPS"
-        else -> "Включить Easy (WARP)"
+    val prevMode = profLastModeWarp
+    profLastModeWarp = isWarp
+    val targetSection = if (isWarp) "warp" else "vps"
+    if (prevMode != null && prevMode != isWarp) {
+        switchSubTabAnimated(
+            mapOf("vps" to profVpsSection, "warp" to profWarpSection),
+            listOf("vps", "warp"),
+            targetSection,
+            animate = animate
+        )
+    } else {
+        profVpsSection.visibility = if (isWarp) View.GONE else View.VISIBLE
+        profWarpSection.visibility = if (isWarp) View.VISIBLE else View.GONE
+        profVpsSection.alpha = 1f
+        profVpsSection.translationX = 0f
+        profWarpSection.alpha = 1f
+        profWarpSection.translationX = 0f
     }
 
     warpMtuButtons.forEach { (m, btn) ->
@@ -883,8 +953,9 @@ private fun MainActivity.regenerateWarpProfile() {
             if (!isUiAlive()) return@runOnUiThread
             if (res != null && res.optBoolean("ok", false)) {
                 prefs.warpProfileJson = res.getJSONObject("profile").toString()
-                warpProbeOutput.text = "Новый профиль WARP сохранён в Android Keystore."
-                refreshWarpUi()
+                warpProbeOutput.text = ""
+                warpProbeOutput.visibility = View.GONE
+                refreshWarpUi(animate = false)
                 renderState()
                 if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
                     applyRestartIfRunning("WARP профиль обновлён")
@@ -1263,7 +1334,7 @@ internal fun MainActivity.renderState() {
     spaceHudStateText.text = when (state) {
         "connected" -> "ЗАЩИЩЕНО"
         "connecting" -> "ПОДКЛЮЧЕНИЕ…"
-        "error" -> TunnelState.error.ifBlank { "ОШИБКА" }.take(24).uppercase()
+        "error" -> TunnelState.error.ifBlank { "ОШИБКА" }.take(40).uppercase()
         else -> "ОТКЛЮЧЕНО"
     }
     spaceHudDot.background = GradientDrawable().apply {

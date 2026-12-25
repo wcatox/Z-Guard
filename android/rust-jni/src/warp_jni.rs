@@ -40,12 +40,16 @@ use crate::tunnel::{
     decode_key, new_tun_pair, spawn_tun_loops, AndroidTunRx, AndroidTunTx, AndroidTunnelDevice,
     TunLoopParams, TunnelHandle, TunnelStoreGuard,
 };
-use crate::{jni_catch, list_dir_from, set_last_error, TUNNEL_STORE};
+use crate::{
+    is_attempt_cancelled, jni_catch, list_dir_from, set_last_error, subscribe_lifecycle_gen,
+    wait_attempt_cancelled, TUNNEL_STORE,
+};
 
 const WARP_RECV_BUF: usize = 65_535;
 const WARP_SOCK_BUF_SIZES: &[usize] = &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
-const MAX_WARP_FAILOVER_ATTEMPTS: usize = 7;
-const WARP_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3_500);
+const MAX_WARP_FAILOVER_ATTEMPTS: usize = 8;
+const WARP_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3_000);
+const WARP_STOP_TIMEOUT: Duration = Duration::from_millis(450);
 const SCAN_SEMAPHORE_PERMITS: usize = 10;
 const SCAN_PROBES_PER_ENDPOINT: u8 = 2;
 const SCAN_PROBE_TIMEOUT: Duration = Duration::from_millis(1_100);
@@ -217,6 +221,10 @@ struct WarpTunnelOptions {
     custom_direct: String,
     #[serde(default)]
     data_dir: String,
+    #[serde(default)]
+    attempt_gen: u64,
+    #[serde(default)]
+    resolved_hosts: std::collections::HashMap<String, String>,
 }
 
 fn default_warp_mtu() -> u16 {
@@ -428,17 +436,48 @@ fn start_warp_inner(
     let client_secret = StaticSecret::from(decode_key(&profile.private_key)?);
     let server_pub = PublicKey::from(decode_key(&profile.peer_public_key)?);
 
+    let attempt_gen = opts.attempt_gen;
+    if is_attempt_cancelled(attempt_gen) {
+        return Err(anyhow!("подключение отменено"));
+    }
+
     let override_ep = {
         let trimmed = opts.endpoint_override.trim();
         (!trimmed.is_empty()).then_some(trimmed)
     };
-    let candidates: Vec<String> = candidate_endpoints(&profile, override_ep)
+    let mut all_candidates: Vec<String> = candidate_endpoints(&profile, override_ep);
+    // Keep same-prefix endpoints (e.g. 188.114.*) right after a user-chosen override so
+    // ISP blocks on 162.159.* do not crowd out working 188.114.* fallbacks.
+    if let Some(ov) = override_ep {
+        if let Some(prefix) = ov.split_once('.').and_then(|(a, rest)| {
+            let (b, _) = rest.split_once('.')?;
+            (a.parse::<u8>().is_ok() && b.parse::<u8>().is_ok()).then(|| format!("{a}.{b}."))
+        }) {
+            let mut preferred = Vec::new();
+            let mut others = Vec::new();
+            for ep in all_candidates {
+                if ep == ov || ep.starts_with(&prefix) {
+                    preferred.push(ep);
+                } else {
+                    others.push(ep);
+                }
+            }
+            preferred.extend(others);
+            all_candidates = preferred;
+        }
+    }
+    let candidates: Vec<String> = all_candidates
         .into_iter()
         .take(MAX_WARP_FAILOVER_ATTEMPTS)
         .collect();
+    let primary_ep = candidates.first().cloned().unwrap_or_default();
+    let resolved_hosts = opts.resolved_hosts;
 
     let list_dir = list_dir_from(&opts.data_dir);
     let lists = Arc::new(ListStore::new(&list_dir).context("init ListStore")?);
+    if is_attempt_cancelled(attempt_gen) {
+        return Err(anyhow!("подключение отменено"));
+    }
     if let Ok(mut w) = TUNNEL_STORE.write() {
         *w = Some(lists.clone());
     }
@@ -496,25 +535,55 @@ fn start_warp_inner(
     let reserved = profile.reserved;
     let use_reserved = opts.use_reserved;
 
+    let mut cancel_rx = subscribe_lifecycle_gen();
     let device = runtime.block_on(async move {
         let mut active = None;
-        let mut last_err = None;
+        let mut first_err: Option<anyhow::Error> = None;
         for ep in &candidates {
+            if is_attempt_cancelled(attempt_gen) {
+                logs_c.log("[WARP] подключение отменено");
+                return Err(anyhow!("подключение отменено"));
+            }
             let (host, port) = match parse_warp_endpoint(ep) {
                 Ok(p) => p,
                 Err(e) => {
-                    last_err = Some(anyhow!("{e}"));
+                    if first_err.is_none() {
+                        first_err = Some(anyhow!("{e}"));
+                    }
                     continue;
                 }
             };
-            let peer_ip = match resolve_ipv4(&host, port).await {
-                Ok(ip) => ip,
-                Err(e) => {
-                    logs_c.log(format!("[WARP] resolve {ep} failed: {e:#}"));
-                    last_err = Some(e);
-                    continue;
+            let peer_ip = if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                ip
+            } else if let Some(ip) = resolved_hosts
+                .get(&host)
+                .and_then(|raw| raw.parse::<Ipv4Addr>().ok())
+            {
+                ip
+            } else {
+                let res = tokio::select! {
+                    biased;
+                    _ = wait_attempt_cancelled(&mut cancel_rx, attempt_gen) => {
+                        logs_c.log("[WARP] подключение отменено");
+                        return Err(anyhow!("подключение отменено"));
+                    }
+                    r = resolve_ipv4(&host, port) => r,
+                };
+                match res {
+                    Ok(ip) => ip,
+                    Err(e) => {
+                        logs_c.log(format!("[WARP] resolve {ep} failed: {e:#}"));
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        continue;
+                    }
                 }
             };
+            if is_attempt_cancelled(attempt_gen) {
+                logs_c.log("[WARP] подключение отменено");
+                return Err(anyhow!("подключение отменено"));
+            }
             let peer_addr = SocketAddr::new(IpAddr::V4(peer_ip), port);
             logs_c.log(format!("[WARP] trying {host}:{port} ({peer_addr})"));
 
@@ -536,13 +605,24 @@ fn start_warp_inner(
                 Ok(dev) => dev,
                 Err(e) => {
                     logs_c.log(format!("[WARP] build error {ep}: {e}"));
-                    last_err = Some(anyhow!("{e}"));
+                    if first_err.is_none() {
+                        first_err = Some(anyhow!("{e}"));
+                    }
                     continue;
                 }
             };
 
             let started = Instant::now();
-            match timeout(WARP_HANDSHAKE_TIMEOUT, d.force_handshake(&server_pub)).await {
+            let hs = tokio::select! {
+                biased;
+                _ = wait_attempt_cancelled(&mut cancel_rx, attempt_gen) => {
+                    let _ = timeout(WARP_STOP_TIMEOUT, d.stop()).await;
+                    logs_c.log("[WARP] подключение отменено");
+                    return Err(anyhow!("подключение отменено"));
+                }
+                r = timeout(WARP_HANDSHAKE_TIMEOUT, d.force_handshake(&server_pub)) => r,
+            };
+            match hs {
                 Ok(Ok(())) => {
                     let rtt = started.elapsed().as_millis() as i64;
                     ping_c.store(rtt, Ordering::Relaxed);
@@ -551,23 +631,38 @@ fn start_warp_inner(
                     break;
                 }
                 Ok(Err(e)) => {
-                    let _ = timeout(Duration::from_secs(1), d.stop()).await;
+                    let _ = timeout(WARP_STOP_TIMEOUT, d.stop()).await;
                     logs_c.log(format!("[WARP] handshake error {ep}: {e}"));
-                    last_err = Some(anyhow!("{e}"));
+                    if first_err.is_none() {
+                        first_err = Some(anyhow!("{e}"));
+                    }
                 }
                 Err(_) => {
-                    let _ = timeout(Duration::from_secs(1), d.stop()).await;
+                    let _ = timeout(WARP_STOP_TIMEOUT, d.stop()).await;
                     logs_c.log(format!("[WARP] handshake timeout {ep}"));
-                    last_err = Some(anyhow!("handshake timeout on {ep}"));
+                    if first_err.is_none() {
+                        first_err = Some(anyhow!("handshake timeout on {ep}"));
+                    }
                 }
             }
         }
 
         let Some((dev, to_dev_tx, from_dev_rx)) = active else {
-            return Err(last_err.unwrap_or_else(|| {
-                anyhow!("Не удалось подключиться к Cloudflare WARP — попробуйте «Проверка WARP»")
-            }));
+            let msg = if !primary_ep.is_empty() && first_err.is_some() {
+                format!("WARP timeout: {primary_ep}")
+            } else {
+                first_err.map(|e| format!("{e:#}")).unwrap_or_else(|| {
+                    "Не удалось подключиться к Cloudflare WARP — попробуйте «Проверка WARP»"
+                        .to_string()
+                })
+            };
+            return Err(anyhow!(msg));
         };
+
+        if is_attempt_cancelled(attempt_gen) {
+            let _ = timeout(WARP_STOP_TIMEOUT, dev.stop()).await;
+            return Err(anyhow!("подключение отменено"));
+        }
 
         spawn_tun_loops(TunLoopParams {
             owned_fd,
