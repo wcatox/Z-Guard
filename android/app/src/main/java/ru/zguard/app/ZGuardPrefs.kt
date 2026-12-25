@@ -214,6 +214,38 @@ class ZGuardPrefs(ctx: Context) {
         get() = sp.getBoolean("warp_use_reserved", true)
         set(v) = sp.edit().putBoolean("warp_use_reserved", v).apply()
 
+    var warpNoiseMode: String
+        get() = sp.getString("warp_noise_mode", "auto").orEmpty().trim().ifBlank { "auto" }
+        set(v) {
+            val clean = when (v.trim().lowercase()) {
+                "quic", "dns", "stun", "junk", "off" -> v.trim().lowercase()
+                else -> "auto"
+            }
+            sp.edit().putString("warp_noise_mode", clean).apply()
+        }
+
+    var warpLastWorkingNoise: String
+        get() = sp.getString("warp_last_working_noise", "").orEmpty().trim()
+        set(v) = sp.edit().putString("warp_last_working_noise", v.trim().lowercase()).apply()
+
+    var warpSavedEndpoints: String
+        get() = sp.getString("warp_saved_endpoints", "").orEmpty()
+        set(v) = sp.edit().putString("warp_saved_endpoints", v.trim()).apply()
+
+    fun savedWarpEndpointList(): List<String> = warpSavedEndpoints
+        .lines()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .take(12)
+
+    fun rememberWorkingWarpEndpoint(endpoint: String) {
+        val ep = endpoint.trim()
+        if (ep.isEmpty()) return
+        val next = (listOf(ep) + savedWarpEndpointList().filterNot { it == ep }).take(12)
+        warpSavedEndpoints = next.joinToString("\n")
+    }
+
     var warpSmartDnsEnabled: Boolean
         get() = sp.getBoolean("warp_smart_dns_enabled", true)
         set(v) = sp.edit().putBoolean("warp_smart_dns_enabled", v).apply()

@@ -3,6 +3,7 @@
 //! Uses `zguard_core::warp` for registration, endpoint scanning, trace/speed
 //! probes, and wraps the UDP socket with `VpnService.protect(fd)`.
 
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -20,18 +21,18 @@ use gotatun::x25519::{PublicKey, StaticSecret};
 use jni::objects::{JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use zguard_core::dns::SmartResolver;
 use zguard_core::lists::{DomainSet, ListStore};
 use zguard_core::warp::scanner::{
-    build_handshake_packet, fetch_warp_trace, probe_warp_download_mbps, sort_scan_results,
-    WarpScanResult, SCAN_WARP_ENDPOINTS,
+    build_handshake_packet, fetch_warp_trace, probe_warp_download_mbps,
 };
-use zguard_core::warp::{candidate_endpoints, parse_warp_endpoint, register_warp, WarpProfile};
+use zguard_core::warp::{parse_warp_endpoint, register_warp, WarpProfile};
 use zguard_core::{LogBuffer, RoutingMode};
 
 use crate::dns::FakeIpNat;
@@ -40,6 +41,10 @@ use crate::tunnel::{
     decode_key, new_tun_pair, spawn_tun_loops, AndroidTunRx, AndroidTunTx, AndroidTunnelDevice,
     TunLoopParams, TunnelHandle, TunnelStoreGuard,
 };
+use crate::warp_noise::{
+    build_scan_endpoint_pool, sample_extra_endpoints, send_noise_burst, WarpNoiseMode,
+    EXTENDED_WARP_ENDPOINTS,
+};
 use crate::{
     is_attempt_cancelled, jni_catch, list_dir_from, set_last_error, subscribe_lifecycle_gen,
     wait_attempt_cancelled, TUNNEL_STORE,
@@ -47,27 +52,53 @@ use crate::{
 
 const WARP_RECV_BUF: usize = 65_535;
 const WARP_SOCK_BUF_SIZES: &[usize] = &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
-const MAX_WARP_FAILOVER_ATTEMPTS: usize = 8;
-const WARP_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3_000);
+const WARP_PREPROBE_BATCH: usize = 6;
+const WARP_PREPROBE_TIMEOUT: Duration = Duration::from_millis(1_600);
+const WARP_MAX_DEVICE_ATTEMPTS: usize = 4;
+const WARP_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3_800);
+const WARP_FALLBACK_HS_TIMEOUT: Duration = Duration::from_millis(2_800);
 const WARP_STOP_TIMEOUT: Duration = Duration::from_millis(450);
-const SCAN_SEMAPHORE_PERMITS: usize = 10;
+const NOISE_BURST_COOLDOWN_MS: u64 = 900;
+const SCAN_SEMAPHORE_PERMITS: usize = 12;
 const SCAN_PROBES_PER_ENDPOINT: u8 = 2;
-const SCAN_PROBE_TIMEOUT: Duration = Duration::from_millis(1_100);
+const SCAN_PROBE_TIMEOUT: Duration = Duration::from_millis(1_150);
+const SCAN_DETECT_TIMEOUT: Duration = Duration::from_millis(1_250);
+const SCAN_MAX_POOL: usize = 42;
 
 pub(crate) type WarpDevice = Device<(ProtectedWarpFactory, AndroidTunTx, AndroidTunRx)>;
+
+#[derive(Debug, Clone, Serialize)]
+struct WarpScanItem {
+    endpoint: String,
+    rtt_ms: u64,
+    ok_count: u8,
+    total_probes: u8,
+    noise_mode: String,
+}
 
 #[derive(Clone)]
 pub(crate) struct ProtectedWarpFactory {
     reserved: [u8; 3],
     use_reserved: bool,
+    noise_mode: WarpNoiseMode,
+    origin: Instant,
+    last_noise_ms: Arc<AtomicU64>,
     protect: ProtectFd,
 }
 
 impl ProtectedWarpFactory {
-    fn new(reserved: [u8; 3], use_reserved: bool, protect: ProtectFd) -> Self {
+    fn new(
+        reserved: [u8; 3],
+        use_reserved: bool,
+        noise_mode: WarpNoiseMode,
+        protect: ProtectFd,
+    ) -> Self {
         Self {
             reserved,
             use_reserved,
+            noise_mode,
+            origin: Instant::now(),
+            last_noise_ms: Arc::new(AtomicU64::new(0)),
             protect,
         }
     }
@@ -111,6 +142,9 @@ impl UdpTransportFactory for ProtectedWarpFactory {
                 socket: socket.clone(),
                 reserved: self.reserved,
                 use_reserved: self.use_reserved,
+                noise_mode: self.noise_mode,
+                origin: self.origin,
+                last_noise_ms: self.last_noise_ms.clone(),
             },
             ProtectedWarpRecv {
                 socket,
@@ -125,6 +159,9 @@ pub(crate) struct ProtectedWarpSend {
     socket: Arc<UdpSocket>,
     reserved: [u8; 3],
     use_reserved: bool,
+    noise_mode: WarpNoiseMode,
+    origin: Instant,
+    last_noise_ms: Arc<AtomicU64>,
 }
 
 impl ProtectedWarpSend {
@@ -138,6 +175,24 @@ impl ProtectedWarpSend {
             Err(e) => Err(e),
         }
     }
+
+    async fn maybe_send_noise_before_handshake(&self, bytes: &[u8], destination: SocketAddr) {
+        if self.noise_mode == WarpNoiseMode::Off || bytes.len() != 148 || bytes[0] != 1 {
+            return;
+        }
+        let now_ms = self.origin.elapsed().as_millis() as u64 + 1;
+        let prev = self.last_noise_ms.load(Ordering::Acquire);
+        if prev != 0 && now_ms.saturating_sub(prev) < NOISE_BURST_COOLDOWN_MS {
+            return;
+        }
+        if self
+            .last_noise_ms
+            .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            send_noise_burst(&self.socket, destination, self.noise_mode).await;
+        }
+    }
 }
 
 impl UdpSend for ProtectedWarpSend {
@@ -145,6 +200,9 @@ impl UdpSend for ProtectedWarpSend {
 
     async fn send_to(&self, packet: Packet, destination: SocketAddr) -> io::Result<()> {
         let bytes = packet.as_ref();
+        // Camouflage every WireGuard HandshakeInit (initial connect AND 2-3 min rekeys).
+        self.maybe_send_noise_before_handshake(bytes, destination)
+            .await;
         if self.use_reserved && self.reserved != [0, 0, 0] && bytes.len() >= 4 {
             if bytes.len() <= 2048 {
                 let mut stack_buf = [0u8; 2048];
@@ -209,6 +267,14 @@ struct WarpTunnelOptions {
     mtu: u16,
     #[serde(default = "default_true")]
     use_reserved: bool,
+    #[serde(default)]
+    noise_mode: String,
+    #[serde(default)]
+    preferred_noise: String,
+    #[serde(default)]
+    saved_endpoints: Vec<String>,
+    #[serde(default)]
+    exclude_endpoints: Vec<String>,
     #[serde(default)]
     vpn_dns: String,
     #[serde(default)]
@@ -296,12 +362,331 @@ async fn resolve_ipv4(host: &str, port: u16) -> Result<Ipv4Addr> {
         .ok_or_else(|| anyhow!("no IPv4 address for {host}"))
 }
 
+fn endpoint_prefix16(ep: &str) -> Option<String> {
+    let (a, rest) = ep.split_once('.')?;
+    let (b, _) = rest.split_once('.')?;
+    (a.parse::<u8>().is_ok() && b.parse::<u8>().is_ok()).then(|| format!("{a}.{b}."))
+}
+
+fn interleave_extended_endpoints(prefer_162_first: bool) -> Vec<String> {
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for &ep in EXTENDED_WARP_ENDPOINTS {
+        if ep.starts_with("188.114.") {
+            a.push(ep.to_string());
+        } else {
+            b.push(ep.to_string());
+        }
+    }
+    let (first, second) = if prefer_162_first { (b, a) } else { (a, b) };
+    let mut out = Vec::with_capacity(first.len() + second.len());
+    let max_len = first.len().max(second.len());
+    for i in 0..max_len {
+        if let Some(ep) = first.get(i) {
+            out.push(ep.clone());
+        }
+        if let Some(ep) = second.get(i) {
+            out.push(ep.clone());
+        }
+    }
+    out
+}
+
+fn build_warp_connect_candidates(
+    profile: &WarpProfile,
+    override_ep: Option<&str>,
+    saved_endpoints: &[String],
+    exclude_endpoints: &[String],
+) -> Vec<String> {
+    let excluded: HashSet<String> = exclude_endpoints
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let prefer_162_first = exclude_endpoints
+        .first()
+        .is_some_and(|ep| ep.trim().starts_with("188.114."));
+
+    let mut seen = HashSet::new();
+    let mut primary = Vec::new();
+    let mut tail_excluded = Vec::new();
+
+    let mut push = |raw: &str| {
+        let ep = raw.trim();
+        if ep.is_empty() || parse_warp_endpoint(ep).is_err() {
+            return;
+        }
+        if !seen.insert(ep.to_string()) {
+            return;
+        }
+        if excluded.contains(ep) {
+            tail_excluded.push(ep.to_string());
+        } else {
+            primary.push(ep.to_string());
+        }
+    };
+
+    if let Some(ov) = override_ep {
+        push(ov);
+    }
+    for ep in saved_endpoints {
+        push(ep);
+    }
+    push(&profile.endpoint);
+
+    let interleaved = interleave_extended_endpoints(prefer_162_first);
+    for ep in &interleaved {
+        push(ep);
+    }
+    drop(push);
+    for ep in sample_extra_endpoints(&seen, 6) {
+        if excluded.contains(&ep) {
+            tail_excluded.push(ep);
+        } else {
+            primary.push(ep);
+        }
+    }
+
+    // If user explicitly picked an override (and we are not rotating away from a dead endpoint),
+    // keep one alternate from the same /16 close while preserving subnet diversity right behind it.
+    if excluded.is_empty() {
+        if let Some(ov) = override_ep.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(prefix) = endpoint_prefix16(ov) {
+                let mut reordered = Vec::with_capacity(primary.len());
+                let mut same_pref = Vec::new();
+                let mut other_pref = Vec::new();
+                for ep in primary {
+                    if ep == ov {
+                        reordered.push(ep);
+                    } else if ep.starts_with(&prefix) {
+                        same_pref.push(ep);
+                    } else {
+                        other_pref.push(ep);
+                    }
+                }
+                if let Some(one_same) = same_pref.first().cloned() {
+                    reordered.push(one_same);
+                    for ep in other_pref.into_iter().take(4) {
+                        reordered.push(ep);
+                    }
+                    reordered.extend(same_pref.into_iter().skip(1));
+                } else {
+                    reordered.extend(other_pref);
+                }
+                primary = reordered;
+            }
+        }
+    }
+
+    primary.extend(tail_excluded);
+    primary
+}
+
+fn bind_protected_udp(protect: &Option<ProtectFd>) -> Option<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    sock.set_nonblocking(true).ok()?;
+    sock.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())
+        .ok()?;
+    if let Some(ref p) = protect {
+        if !p(sock.as_raw_fd()) {
+            return None;
+        }
+    }
+    UdpSocket::from_std(sock.into()).ok()
+}
+
+#[derive(Clone, Copy)]
+struct WarpProbeKeys {
+    private_bytes: [u8; 32],
+    peer_bytes: [u8; 32],
+    reserved: [u8; 3],
+    use_reserved: bool,
+}
+
+async fn probe_endpoint_once(
+    udp: &UdpSocket,
+    target: SocketAddr,
+    keys: WarpProbeKeys,
+    noise_mode: WarpNoiseMode,
+    probe_timeout: Duration,
+) -> Option<u64> {
+    if noise_mode != WarpNoiseMode::Off {
+        send_noise_burst(udp, target, noise_mode).await;
+    }
+    let pkt = build_handshake_packet(
+        keys.private_bytes,
+        keys.peer_bytes,
+        keys.reserved,
+        keys.use_reserved,
+    )
+    .ok()?;
+    let started = Instant::now();
+    if udp.send_to(&pkt, target).await.is_err() {
+        return None;
+    }
+    let mut buf = [0u8; 1500];
+    match timeout(probe_timeout, udp.recv_from(&mut buf)).await {
+        Ok(Ok((n, _))) if n >= 92 && buf[0] == 2 => Some(started.elapsed().as_millis() as u64),
+        _ => None,
+    }
+}
+
+async fn resolve_endpoint_cached(
+    ep: &str,
+    resolved_hosts: &std::collections::HashMap<String, String>,
+) -> Option<SocketAddr> {
+    let (host, port) = parse_warp_endpoint(ep).ok()?;
+    let ip = if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        ip
+    } else if let Some(ip) = resolved_hosts
+        .get(&host)
+        .and_then(|raw| raw.parse::<Ipv4Addr>().ok())
+    {
+        ip
+    } else {
+        resolve_ipv4(&host, port).await.ok()?
+    };
+    Some(SocketAddr::new(IpAddr::V4(ip), port))
+}
+
+struct PreProbeHit {
+    endpoint: String,
+    noise_mode: WarpNoiseMode,
+    rtt_ms: u64,
+}
+
+struct PreProbeArgs<'a> {
+    candidates: &'a [String],
+    noise_order: &'a [WarpNoiseMode],
+    keys: WarpProbeKeys,
+    resolved_hosts: &'a std::collections::HashMap<String, String>,
+    protect: &'a ProtectFd,
+    attempt_gen: u64,
+    logs: &'a LogBuffer,
+}
+
+async fn pre_probe_best_warp(
+    args: PreProbeArgs<'_>,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<Option<PreProbeHit>> {
+    if args.candidates.is_empty() {
+        return Ok(None);
+    }
+    for (round_idx, &mode) in args.noise_order.iter().enumerate() {
+        if is_attempt_cancelled(args.attempt_gen) {
+            return Err(anyhow!("подключение отменено"));
+        }
+        // Keep the top candidates in every round, rotating in 2 fresh endpoints on fallback rounds.
+        let mut batch: Vec<String> = args
+            .candidates
+            .iter()
+            .take(WARP_PREPROBE_BATCH)
+            .cloned()
+            .collect();
+        if round_idx > 0 && args.candidates.len() > WARP_PREPROBE_BATCH {
+            let offset = WARP_PREPROBE_BATCH + ((round_idx - 1) * 2);
+            for slot in 0..2 {
+                if let Some(extra) = args.candidates.get(offset + slot) {
+                    if let Some(dst) = batch.get_mut(WARP_PREPROBE_BATCH - 1 - slot) {
+                        *dst = extra.clone();
+                    }
+                }
+            }
+        }
+        args.logs.log(format!(
+            "[WARP] pre-probe noise={} ({} endpoints)",
+            mode.as_str(),
+            batch.len()
+        ));
+
+        let mut join_set = JoinSet::new();
+        for ep in batch {
+            let prot = Some(args.protect.clone());
+            let cached = args.resolved_hosts.clone();
+            let keys = args.keys;
+            join_set.spawn(async move {
+                let target = resolve_endpoint_cached(&ep, &cached).await?;
+                let udp = bind_protected_udp(&prot)?;
+                let rtt =
+                    probe_endpoint_once(&udp, target, keys, mode, WARP_PREPROBE_TIMEOUT).await?;
+                Some(PreProbeHit {
+                    endpoint: ep,
+                    noise_mode: mode,
+                    rtt_ms: rtt,
+                })
+            });
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_attempt_cancelled(cancel_rx, args.attempt_gen) => {
+                    join_set.abort_all();
+                    return Err(anyhow!("подключение отменено"));
+                }
+                next = join_set.join_next() => match next {
+                    Some(Ok(Some(hit))) => {
+                        join_set.abort_all();
+                        return Ok(Some(hit));
+                    }
+                    Some(_) => continue,
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn detect_scan_noise_mode(
+    pool: &[String],
+    requested: WarpNoiseMode,
+    keys: WarpProbeKeys,
+    protect: &Option<ProtectFd>,
+) -> Option<WarpNoiseMode> {
+    if requested != WarpNoiseMode::Auto {
+        return Some(requested);
+    }
+    let sample: Vec<String> = pool.iter().take(6).cloned().collect();
+    for mode in WarpNoiseMode::Auto.probe_order(None) {
+        let mut join_set = JoinSet::new();
+        for ep in &sample {
+            let ep = ep.clone();
+            let prot = protect.clone();
+            join_set.spawn(async move {
+                let (host, port) = parse_warp_endpoint(&ep).ok()?;
+                let ip = resolve_ipv4(&host, port).await.ok()?;
+                let target = SocketAddr::new(IpAddr::V4(ip), port);
+                let udp = bind_protected_udp(&prot)?;
+                probe_endpoint_once(&udp, target, keys, mode, SCAN_DETECT_TIMEOUT).await
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if matches!(res, Ok(Some(_))) {
+                join_set.abort_all();
+                return Some(mode);
+            }
+        }
+    }
+    None
+}
+
+fn sort_warp_scan_items(mut items: Vec<WarpScanItem>) -> Vec<WarpScanItem> {
+    items.sort_by(|a, b| {
+        b.ok_count
+            .cmp(&a.ok_count)
+            .then_with(|| a.rtt_ms.cmp(&b.rtt_ms))
+    });
+    items
+}
+
 async fn scan_warp_endpoints_protected(
     profile: &WarpProfile,
     use_reserved: bool,
+    noise_mode_raw: &str,
     max_results: usize,
     protect: Option<ProtectFd>,
-) -> Result<Vec<WarpScanResult>> {
+) -> Result<(WarpNoiseMode, Vec<WarpScanItem>)> {
     let private_bytes: [u8; 32] = STANDARD
         .decode(profile.private_key.trim())
         .context("decode private_key")?
@@ -312,14 +697,27 @@ async fn scan_warp_endpoints_protected(
         .context("decode peer_public_key")?
         .try_into()
         .map_err(|_| anyhow!("peer_public_key must be 32 bytes"))?;
-    let reserved = profile.reserved;
+    let keys = WarpProbeKeys {
+        private_bytes,
+        peer_bytes,
+        reserved: profile.reserved,
+        use_reserved,
+    };
+    let requested = WarpNoiseMode::parse(noise_mode_raw);
+
+    let mut pool = build_scan_endpoint_pool(&[], 6);
+    pool.truncate(SCAN_MAX_POOL);
+
+    let Some(effective_mode) = detect_scan_noise_mode(&pool, requested, keys, &protect).await
+    else {
+        return Ok((WarpNoiseMode::Auto, Vec::new()));
+    };
 
     let semaphore = Arc::new(Semaphore::new(SCAN_SEMAPHORE_PERMITS));
-    let mut handles = Vec::with_capacity(SCAN_WARP_ENDPOINTS.len());
+    let mut handles = Vec::with_capacity(pool.len());
 
-    for &endpoint in SCAN_WARP_ENDPOINTS {
+    for ep in pool {
         let permit = semaphore.clone().acquire_owned().await?;
-        let ep = endpoint.to_string();
         let prot = protect.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit;
@@ -330,43 +728,28 @@ async fn scan_warp_endpoints_protected(
                 return None;
             };
             let target = SocketAddr::new(IpAddr::V4(ip), port);
-
-            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
-            sock.set_nonblocking(true).ok()?;
-            sock.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())
-                .ok()?;
-            if let Some(ref p) = prot {
-                if !p(sock.as_raw_fd()) {
-                    return None;
-                }
-            }
-            let udp = UdpSocket::from_std(sock.into()).ok()?;
+            let udp = bind_protected_udp(&prot)?;
 
             let mut ok_count = 0u8;
             let mut rtt_total = 0u64;
-            let mut buf = [0u8; 1500];
             for _ in 0..SCAN_PROBES_PER_ENDPOINT {
-                let pkt = build_handshake_packet(private_bytes, peer_bytes, reserved, use_reserved)
-                    .ok()?;
-                let started = Instant::now();
-                if udp.send_to(&pkt, target).await.is_err() {
-                    continue;
-                }
-                if let Ok(Ok((n, _))) = timeout(SCAN_PROBE_TIMEOUT, udp.recv_from(&mut buf)).await {
-                    if n >= 92 && buf[0] == 2 {
-                        ok_count = ok_count.saturating_add(1);
-                        rtt_total = rtt_total.saturating_add(started.elapsed().as_millis() as u64);
-                    }
+                if let Some(rtt) =
+                    probe_endpoint_once(&udp, target, keys, effective_mode, SCAN_PROBE_TIMEOUT)
+                        .await
+                {
+                    ok_count = ok_count.saturating_add(1);
+                    rtt_total = rtt_total.saturating_add(rtt);
                 }
             }
             if ok_count == 0 {
                 return None;
             }
-            Some(WarpScanResult {
+            Some(WarpScanItem {
                 endpoint: ep,
                 rtt_ms: rtt_total / u64::from(ok_count),
                 ok_count,
                 total_probes: SCAN_PROBES_PER_ENDPOINT,
+                noise_mode: effective_mode.as_str().to_string(),
             })
         }));
     }
@@ -377,9 +760,9 @@ async fn scan_warp_endpoints_protected(
             results.push(item);
         }
     }
-    let mut sorted = sort_scan_results(results);
+    let mut sorted = sort_warp_scan_items(results);
     sorted.truncate(max_results.max(1));
-    Ok(sorted)
+    Ok((effective_mode, sorted))
 }
 
 fn start_warp_inner(
@@ -433,8 +816,10 @@ fn start_warp_inner(
     let full_smart_only = routing_mode == RoutingMode::Full && !smart_target_str.is_empty();
     let auto_probe = autohostlist_enabled && routing_mode == RoutingMode::Split;
 
-    let client_secret = StaticSecret::from(decode_key(&profile.private_key)?);
-    let server_pub = PublicKey::from(decode_key(&profile.peer_public_key)?);
+    let private_bytes = decode_key(&profile.private_key)?;
+    let peer_bytes = decode_key(&profile.peer_public_key)?;
+    let client_secret = StaticSecret::from(private_bytes);
+    let server_pub = PublicKey::from(peer_bytes);
 
     let attempt_gen = opts.attempt_gen;
     if is_attempt_cancelled(attempt_gen) {
@@ -445,31 +830,18 @@ fn start_warp_inner(
         let trimmed = opts.endpoint_override.trim();
         (!trimmed.is_empty()).then_some(trimmed)
     };
-    let mut all_candidates: Vec<String> = candidate_endpoints(&profile, override_ep);
-    // Keep same-prefix endpoints (e.g. 188.114.*) right after a user-chosen override so
-    // ISP blocks on 162.159.* do not crowd out working 188.114.* fallbacks.
-    if let Some(ov) = override_ep {
-        if let Some(prefix) = ov.split_once('.').and_then(|(a, rest)| {
-            let (b, _) = rest.split_once('.')?;
-            (a.parse::<u8>().is_ok() && b.parse::<u8>().is_ok()).then(|| format!("{a}.{b}."))
-        }) {
-            let mut preferred = Vec::new();
-            let mut others = Vec::new();
-            for ep in all_candidates {
-                if ep == ov || ep.starts_with(&prefix) {
-                    preferred.push(ep);
-                } else {
-                    others.push(ep);
-                }
-            }
-            preferred.extend(others);
-            all_candidates = preferred;
-        }
-    }
-    let candidates: Vec<String> = all_candidates
-        .into_iter()
-        .take(MAX_WARP_FAILOVER_ATTEMPTS)
-        .collect();
+    let requested_noise = WarpNoiseMode::parse(&opts.noise_mode);
+    let preferred_noise = {
+        let p = opts.preferred_noise.trim();
+        (!p.is_empty()).then(|| WarpNoiseMode::parse(p))
+    };
+    let noise_order = requested_noise.probe_order(preferred_noise);
+    let candidates = build_warp_connect_candidates(
+        &profile,
+        override_ep,
+        &opts.saved_endpoints,
+        &opts.exclude_endpoints,
+    );
     let primary_ep = candidates.first().cloned().unwrap_or_default();
     let resolved_hosts = opts.resolved_hosts;
 
@@ -490,6 +862,8 @@ fn start_warp_inner(
     let smart_dns_target = Arc::new(smart_target_str);
     let smart_resolver = SmartResolver::new().ok().map(Arc::new);
     let synced_subnets = Arc::new(RwLock::new(Vec::new()));
+    let active_endpoint = Arc::new(RwLock::new(String::new()));
+    let active_noise = Arc::new(RwLock::new(String::new()));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -499,13 +873,14 @@ fn start_warp_inner(
 
     let logs = Arc::new(LogBuffer::new(300));
     logs.log(format!(
-        "[WARP] старт • режим={} • mtu={} • reserved={} • smart={}",
+        "[WARP] старт • режим={} • mtu={} • noise={} • reserved={} • smart={}",
         if routing_mode == RoutingMode::Full {
             "Весь трафик"
         } else {
             "Умная"
         },
         tun_mtu,
+        requested_noise.as_str(),
         opts.use_reserved,
         if smart_dns_target.is_empty() {
             "off"
@@ -513,6 +888,12 @@ fn start_warp_inner(
             smart_dns_target.as_str()
         }
     ));
+    if !opts.exclude_endpoints.is_empty() {
+        logs.log(format!(
+            "[WARP] ротация (исключены: {})",
+            opts.exclude_endpoints.join(", ")
+        ));
+    }
 
     let (stop, stop_rx_r) = watch::channel(false);
     let stop_rx_w = stop.subscribe();
@@ -532,14 +913,59 @@ fn start_warp_inner(
     let logs_c = logs.clone();
     let lists_l = lists.clone();
     let nat_l = nat.clone();
+    let active_ep_c = active_endpoint.clone();
+    let active_noise_c = active_noise.clone();
     let reserved = profile.reserved;
     let use_reserved = opts.use_reserved;
 
     let mut cancel_rx = subscribe_lifecycle_gen();
     let device = runtime.block_on(async move {
+        let pre_hit = pre_probe_best_warp(
+            PreProbeArgs {
+                candidates: &candidates,
+                noise_order: &noise_order,
+                keys: WarpProbeKeys {
+                    private_bytes,
+                    peer_bytes,
+                    reserved,
+                    use_reserved,
+                },
+                resolved_hosts: &resolved_hosts,
+                protect: &protect,
+                attempt_gen,
+                logs: &logs_c,
+            },
+            &mut cancel_rx,
+        )
+        .await?;
+
+        let selected_noise = pre_hit
+            .as_ref()
+            .map(|h| h.noise_mode)
+            .unwrap_or_else(|| noise_order.first().copied().unwrap_or(WarpNoiseMode::Quic));
+
+        let mut connect_plan: Vec<String> = Vec::with_capacity(WARP_MAX_DEVICE_ATTEMPTS);
+        if let Some(ref hit) = pre_hit {
+            logs_c.log(format!(
+                "[WARP] pre-probe OK {} ({} мс) • noise={}",
+                hit.endpoint,
+                hit.rtt_ms,
+                hit.noise_mode.as_str()
+            ));
+            connect_plan.push(hit.endpoint.clone());
+        }
+        for ep in &candidates {
+            if connect_plan.len() >= WARP_MAX_DEVICE_ATTEMPTS {
+                break;
+            }
+            if !connect_plan.contains(ep) {
+                connect_plan.push(ep.clone());
+            }
+        }
+
         let mut active = None;
         let mut first_err: Option<anyhow::Error> = None;
-        for ep in &candidates {
+        for (attempt_idx, ep) in connect_plan.iter().enumerate() {
             if is_attempt_cancelled(attempt_gen) {
                 logs_c.log("[WARP] подключение отменено");
                 return Err(anyhow!("подключение отменено"));
@@ -585,9 +1011,13 @@ fn start_warp_inner(
                 return Err(anyhow!("подключение отменено"));
             }
             let peer_addr = SocketAddr::new(IpAddr::V4(peer_ip), port);
-            logs_c.log(format!("[WARP] trying {host}:{port} ({peer_addr})"));
+            logs_c.log(format!(
+                "[WARP] trying {host}:{port} ({peer_addr}) • noise={}",
+                selected_noise.as_str()
+            ));
 
-            let factory = ProtectedWarpFactory::new(reserved, use_reserved, protect.clone());
+            let factory =
+                ProtectedWarpFactory::new(reserved, use_reserved, selected_noise, protect.clone());
             let (tun_tx, tun_rx, to_dev_tx, from_dev_rx) = new_tun_pair(tun_mtu);
             let mut peer = Peer::new(server_pub)
                 .with_endpoint(peer_addr)
@@ -612,6 +1042,11 @@ fn start_warp_inner(
                 }
             };
 
+            let hs_timeout = if attempt_idx == 0 {
+                WARP_HANDSHAKE_TIMEOUT
+            } else {
+                WARP_FALLBACK_HS_TIMEOUT
+            };
             let started = Instant::now();
             let hs = tokio::select! {
                 biased;
@@ -620,13 +1055,22 @@ fn start_warp_inner(
                     logs_c.log("[WARP] подключение отменено");
                     return Err(anyhow!("подключение отменено"));
                 }
-                r = timeout(WARP_HANDSHAKE_TIMEOUT, d.force_handshake(&server_pub)) => r,
+                r = timeout(hs_timeout, d.force_handshake(&server_pub)) => r,
             };
             match hs {
                 Ok(Ok(())) => {
                     let rtt = started.elapsed().as_millis() as i64;
                     ping_c.store(rtt, Ordering::Relaxed);
-                    logs_c.log(format!("[WARP] handshake OK {ep} ({rtt} мс)"));
+                    if let Ok(mut w) = active_ep_c.write() {
+                        *w = ep.clone();
+                    }
+                    if let Ok(mut w) = active_noise_c.write() {
+                        *w = selected_noise.as_str().to_string();
+                    }
+                    logs_c.log(format!(
+                        "[WARP] handshake OK {ep} ({rtt} мс) • noise={}",
+                        selected_noise.as_str()
+                    ));
                     active = Some((d, to_dev_tx, from_dev_rx));
                     break;
                 }
@@ -710,6 +1154,8 @@ fn start_warp_inner(
         lists,
         nat,
         synced_subnets,
+        active_endpoint,
+        active_noise,
     })
 }
 
@@ -762,12 +1208,17 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_warpScan(
     vpn_service: JObject,
     profile_json: JString,
     use_reserved: jboolean,
+    noise_mode: JString,
 ) -> jstring {
     jni_catch(std::ptr::null_mut(), move || {
         let raw: String = match env.get_string(&profile_json) {
             Ok(s) => s.into(),
             Err(e) => return json_string(env, err_json(e.to_string())),
         };
+        let noise_raw: String = env
+            .get_string(&noise_mode)
+            .map(Into::into)
+            .unwrap_or_else(|_| "auto".to_string());
         let protect = match make_protect_cb(&mut env, &vpn_service) {
             Ok(p) => p,
             Err(e) => return json_string(env, err_json(format!("{e:#}"))),
@@ -780,10 +1231,16 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_warpScan(
             Ok(rt) => match rt.block_on(scan_warp_endpoints_protected(
                 &profile,
                 use_reserved != 0,
+                &noise_raw,
                 8,
                 protect,
             )) {
-                Ok(results) => serde_json::json!({ "ok": true, "results": results }).to_string(),
+                Ok((best_noise, results)) => serde_json::json!({
+                    "ok": true,
+                    "best_noise": best_noise.as_str(),
+                    "results": results,
+                })
+                .to_string(),
                 Err(e) => err_json(format!("{e:#}")),
             },
             Err(e) => err_json(format!("{e:#}")),
@@ -900,4 +1357,51 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_startWarpTunnel(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_profile() -> WarpProfile {
+        WarpProfile {
+            device_id: "d".into(),
+            access_token: "t".into(),
+            private_key: "k".into(),
+            peer_public_key: "p".into(),
+            endpoint: "162.159.192.1:2408".into(),
+            address_v4: "172.16.0.2/32".into(),
+            address_v6: "::1/128".into(),
+            reserved: [1, 2, 3],
+            created_at: "now".into(),
+        }
+    }
+
+    #[test]
+    fn connect_candidates_interleave_and_exclude_dead_endpoint() {
+        let profile = sample_profile();
+        let saved = vec!["162.159.192.1:2408".to_string()];
+        let excluded = vec!["162.159.192.1:2408".to_string()];
+        let cands = build_warp_connect_candidates(&profile, None, &saved, &excluded);
+        assert!(cands.len() >= 20);
+        // Dead endpoint is pushed to the tail as last resort.
+        assert_ne!(cands[0], "162.159.192.1:2408");
+        assert_eq!(cands.last().map(String::as_str), Some("162.159.192.1:2408"));
+        // Front batch spans both 188.114.* and 162.159.*.
+        let front = &cands[..WARP_PREPROBE_BATCH];
+        assert!(front.iter().any(|e| e.starts_with("188.114.")));
+        assert!(front.iter().any(|e| e.starts_with("162.159.")));
+    }
+
+    #[test]
+    fn connect_candidates_prioritize_override_with_diversity() {
+        let profile = sample_profile();
+        let cands = build_warp_connect_candidates(&profile, Some("162.159.193.1:500"), &[], &[]);
+        assert_eq!(cands[0], "162.159.193.1:500");
+        assert!(cands[..WARP_PREPROBE_BATCH]
+            .iter()
+            .any(|e| e.starts_with("188.114.")));
+        let unique: HashSet<_> = cands.iter().collect();
+        assert_eq!(unique.len(), cands.len());
+    }
 }

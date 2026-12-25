@@ -39,6 +39,7 @@ object TunnelState {
     @Volatile var logs: String = ""
     @Volatile var endpointInfo: String = ""
     @Volatile var activeMode: String = "vps"
+    @Volatile var activeNoise: String = ""
     @Volatile var effectiveTransport: String = ""
     @Volatile var effectiveRouting: String = ""
     @Volatile var listener: (() -> Unit)? = null
@@ -56,8 +57,16 @@ class ZGuardVpnService : VpnService() {
         const val ACTION_RESTART = "ru.zguard.app.RESTART"
         const val ACTION_STOP = "ru.zguard.app.STOP"
         const val EXTRA_LINK = "link"
+        const val EXTRA_EXCLUDE_ENDPOINTS = "exclude_endpoints"
+        const val EXTRA_FAILOVER_ATTEMPT = "failover_attempt"
         private const val CHANNEL_ID = "zguard_vpn"
         private const val NOTIF_ID = 1001
+        private const val MAX_WARP_AUTO_FAILOVERS = 5
+        private const val WARP_DEAD_SECONDS_THRESHOLD = 18
+        private const val WARP_STABLE_SECONDS_RESET = 30
+
+        @Volatile private var activeServiceRef: java.lang.ref.WeakReference<ZGuardVpnService>? = null
+        fun currentInstance(): ZGuardVpnService? = activeServiceRef?.get()
 
         // Process-wide lifecycle coordination prevents destroyed/new VpnService instances
         // from racing on TUN fd, TUNNEL_STORE, or TunnelState during rapid mode switches.
@@ -117,6 +126,7 @@ class ZGuardVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        activeServiceRef = java.lang.ref.WeakReference(this)
         if (intent == null) {
             stopSelfResult(startId)
             return START_NOT_STICKY
@@ -135,7 +145,16 @@ class ZGuardVpnService : VpnService() {
             (intent.action == ACTION_RESTART && prefs.warpMode)
         ensureChannel()
         if (useWarp) {
-            lastNotifText = "Подключение к WARP…"
+            val excludeEndpoints = intent.getStringArrayListExtra(EXTRA_EXCLUDE_ENDPOINTS)
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                .orEmpty()
+            val failoverAttempt = intent.getIntExtra(EXTRA_FAILOVER_ATTEMPT, 0).coerceAtLeast(0)
+            lastNotifText = if (failoverAttempt > 0) {
+                "Смена порта/endpoint WARP ($failoverAttempt/$MAX_WARP_AUTO_FAILOVERS)…"
+            } else {
+                "Подключение к WARP…"
+            }
             startForeground(NOTIF_ID, buildNotification(lastNotifText))
 
             val runToken = nextLifecycleSeq()
@@ -144,6 +163,7 @@ class ZGuardVpnService : VpnService() {
 
             TunnelState.state = "connecting"
             TunnelState.activeMode = "warp"
+            TunnelState.activeNoise = ""
             TunnelState.error = ""
             TunnelState.pingMs = -1
             TunnelState.rxBytes = 0
@@ -159,7 +179,7 @@ class ZGuardVpnService : VpnService() {
                 running.set(true)
                 activeWorkerThread = Thread.currentThread()
                 try {
-                    runWarpTunnel(prefs, runToken)
+                    runWarpTunnel(prefs, runToken, excludeEndpoints, failoverAttempt)
                 } finally {
                     if (activeWorkerThread === Thread.currentThread()) {
                         activeWorkerThread = null
@@ -199,6 +219,7 @@ class ZGuardVpnService : VpnService() {
 
         TunnelState.state = "connecting"
         TunnelState.activeMode = "vps"
+        TunnelState.activeNoise = ""
         TunnelState.error = ""
         TunnelState.pingMs = -1
         TunnelState.rxBytes = 0
@@ -225,7 +246,50 @@ class ZGuardVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
-    private fun runWarpTunnel(prefs: ZGuardPrefs, runToken: Long) {
+    private fun hasActiveInternet(): Boolean = try {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        val net = cm?.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    } catch (_: Throwable) {
+        true
+    }
+
+    private fun scheduleWarpFailover(
+        runToken: Long,
+        excludeEndpoints: List<String>,
+        nextAttempt: Int,
+        backoffMs: Long
+    ): Boolean {
+        if (!running.get() || globalLifecycleSeq.get() != runToken) return false
+        if (nextAttempt > MAX_WARP_AUTO_FAILOVERS || !hasActiveInternet()) return false
+        if (backoffMs > 0L) {
+            try {
+                Thread.sleep(backoffMs)
+            } catch (_: InterruptedException) {
+                return false
+            }
+        }
+        if (!running.get() || globalLifecycleSeq.get() != runToken) return false
+        return try {
+            startForegroundService(Intent(this, ZGuardVpnService::class.java).apply {
+                action = ACTION_START_WARP
+                putStringArrayListExtra(EXTRA_EXCLUDE_ENDPOINTS, ArrayList(excludeEndpoints))
+                putExtra(EXTRA_FAILOVER_ATTEMPT, nextAttempt)
+            })
+            true
+        } catch (e: Exception) {
+            Log.w("ZGuard", "failed to trigger WARP failover: ${e.message}")
+            false
+        }
+    }
+
+    private fun runWarpTunnel(
+        prefs: ZGuardPrefs,
+        runToken: Long,
+        excludeEndpoints: List<String>,
+        failoverAttempt: Int
+    ) {
         try {
             var profileJson = prefs.warpProfileJson
             if (profileJson.isBlank()) {
@@ -247,18 +311,21 @@ class ZGuardVpnService : VpnService() {
             val addrV4 = profObj.optString("address_v4", "172.16.0.2")
                 .substringBefore('/')
                 .ifBlank { "172.16.0.2" }
-            val epOverride = prefs.warpEndpointOverride
+            val rawOverride = prefs.warpEndpointOverride
+            // Temporarily bypass a dead override during automatic watchdog rotation without erasing user preference.
+            val epOverride = if (excludeEndpoints.contains(rawOverride)) "" else rawOverride
             val profEndpoint = profObj.optString("endpoint", "engage.cloudflareclient.com:2408")
             val displayEp = epOverride.ifBlank { profEndpoint }
             val routingMode = prefs.routingMode
             val mtu = prefs.warpMtu.coerceIn(1280, 1420)
             val smartOn = prefs.warpSmartDnsEnabled && prefs.warpSmartDns.isNotBlank()
             val cleanVpnDns = "1.1.1.1"
+            val savedEps = prefs.savedWarpEndpointList()
 
             // Resolve non-IP hostnames BEFORE builder.establish() so full-mode catch-all routes
             // cannot blackhole DNS queries during startup.
             val resolvedHosts = JSONObject()
-            for (epCandidate in listOf(epOverride, profEndpoint, "engage.cloudflareclient.com:2408")) {
+            for (epCandidate in (listOf(epOverride, profEndpoint, "engage.cloudflareclient.com:2408") + savedEps)) {
                 val host = epCandidate.trim().substringBeforeLast(':').trim()
                 if (host.isEmpty() || isIpv4(host) || resolvedHosts.has(host)) continue
                 if (globalLifecycleSeq.get() != runToken) return
@@ -324,11 +391,17 @@ class ZGuardVpnService : VpnService() {
                 ?: throw IllegalStateException("Android отклонил создание VPN-интерфейса")
             val fd = pfd.detachFd()
             val handle = try {
+                val savedArr = org.json.JSONArray().apply { savedEps.forEach { put(it) } }
+                val excludeArr = org.json.JSONArray().apply { excludeEndpoints.forEach { put(it) } }
                 val optionsJson = JSONObject().apply {
                     put("routing_mode", routingMode)
                     put("endpoint_override", epOverride)
                     put("mtu", mtu)
                     put("use_reserved", prefs.warpUseReserved)
+                    put("noise_mode", prefs.warpNoiseMode)
+                    put("preferred_noise", prefs.warpLastWorkingNoise)
+                    put("saved_endpoints", savedArr)
+                    put("exclude_endpoints", excludeArr)
                     put("vpn_dns", cleanVpnDns)
                     put("smart_dns_enabled", smartOn)
                     put("smart_dns", prefs.warpSmartDns)
@@ -368,10 +441,31 @@ class ZGuardVpnService : VpnService() {
             }
             if (discarded) return
 
-            pollNativeLoop(handle, runToken, routingMode, isWarp = true, appliedSubnets = emptySet(), restartLink = "")
+            pollNativeLoop(
+                handle,
+                runToken,
+                routingMode,
+                isWarp = true,
+                appliedSubnets = emptySet(),
+                restartLink = "",
+                prefs = prefs,
+                excludeEndpoints = excludeEndpoints,
+                failoverAttempt = failoverAttempt
+            )
         } catch (_: InterruptedException) {
         } catch (e: Exception) {
             if (running.get() && globalLifecycleSeq.get() == runToken) {
+                if (failoverAttempt in 1 until MAX_WARP_AUTO_FAILOVERS) {
+                    val backoffMs = when (failoverAttempt) {
+                        1 -> 6_000L
+                        2 -> 14_000L
+                        else -> 25_000L
+                    }
+                    updateNotification("Повтор WARP (${failoverAttempt + 1}/$MAX_WARP_AUTO_FAILOVERS)…")
+                    if (scheduleWarpFailover(runToken, excludeEndpoints, failoverAttempt + 1, backoffMs)) {
+                        return
+                    }
+                }
                 TunnelState.state = "error"
                 TunnelState.error = e.message ?: e.toString()
                 TunnelState.notifyChanged()
@@ -416,10 +510,18 @@ class ZGuardVpnService : VpnService() {
         routingMode: String,
         isWarp: Boolean,
         appliedSubnets: Set<String>,
-        restartLink: String
+        restartLink: String,
+        prefs: ZGuardPrefs? = null,
+        excludeEndpoints: List<String> = emptyList(),
+        failoverAttempt: Int = 0
     ) {
         var prevRx = 0L
         var prevTx = 0L
+        var deadSeconds = 0
+        var healthySeconds = 0
+        var currentFailoverAttempt = failoverAttempt
+        var savedActiveEp = ""
+        var savedActiveNoise = ""
         while (running.get() && globalLifecycleSeq.get() == runToken) {
             val raw = synchronized(globalNativeLock) {
                 if (running.get() && globalLifecycleSeq.get() == runToken) {
@@ -441,15 +543,17 @@ class ZGuardVpnService : VpnService() {
                 }
                 val rx = st.optLong("rx_bytes", 0)
                 val tx = st.optLong("tx_bytes", 0)
+                val pingVal = st.optLong("ping_ms", -1)
                 val prevState = TunnelState.state
                 TunnelState.state = "connected"
                 if (prevState != "connected") {
                     TunnelState.connectedSinceMs = android.os.SystemClock.elapsedRealtime()
                     ZGuardTileService.requestUpdate(this)
                 }
-                TunnelState.pingMs = st.optLong("ping_ms", -1)
+                TunnelState.pingMs = pingVal
                 TunnelState.rxSpeedBps = (rx - prevRx).coerceAtLeast(0L)
                 TunnelState.txSpeedBps = (tx - prevTx).coerceAtLeast(0L)
+                val rxAdvanced = rx > prevRx
                 prevRx = rx
                 prevTx = tx
                 TunnelState.rxBytes = rx
@@ -461,7 +565,58 @@ class ZGuardVpnService : VpnService() {
                 TunnelState.autoDomains = st.optInt("auto_domains", TunnelState.autoDomains)
                 TunnelState.logs = st.optString("logs", "")
 
-                if (!isWarp) {
+                if (isWarp) {
+                    val epNow = st.optString("endpoint", "").trim()
+                    val noiseNow = st.optString("noise_mode", "").trim()
+                    if (epNow.isNotEmpty()) {
+                        TunnelState.endpointInfo = epNow
+                        if (epNow != savedActiveEp) {
+                            savedActiveEp = epNow
+                            prefs?.rememberWorkingWarpEndpoint(epNow)
+                        }
+                    }
+                    if (noiseNow.isNotEmpty()) {
+                        TunnelState.activeNoise = noiseNow
+                        if (noiseNow != savedActiveNoise) {
+                            savedActiveNoise = noiseNow
+                            prefs?.warpLastWorkingNoise = noiseNow
+                        }
+                    }
+                    if (rxAdvanced || pingVal >= 0) {
+                        deadSeconds = 0
+                        healthySeconds++
+                        if (healthySeconds >= WARP_STABLE_SECONDS_RESET) {
+                            currentFailoverAttempt = 0
+                        }
+                    } else {
+                        healthySeconds = 0
+                        deadSeconds++
+                        if (deadSeconds >= WARP_DEAD_SECONDS_THRESHOLD &&
+                            currentFailoverAttempt < MAX_WARP_AUTO_FAILOVERS &&
+                            hasActiveInternet()
+                        ) {
+                            val nextExclude = (excludeEndpoints + listOfNotNull(savedActiveEp.takeIf { it.isNotBlank() }))
+                                .distinct()
+                                .takeLast(6)
+                            val nextAttempt = currentFailoverAttempt + 1
+                            val backoffMs = when (nextAttempt) {
+                                1 -> 0L
+                                2 -> 6_000L
+                                3 -> 14_000L
+                                else -> 25_000L
+                            }
+                            Log.w(
+                                "ZGuard",
+                                "WARP dead link (${deadSeconds}s, ep=$savedActiveEp), rotating attempt=$nextAttempt"
+                            )
+                            updateNotification("Смена порта/endpoint WARP ($nextAttempt/$MAX_WARP_AUTO_FAILOVERS)…")
+                            if (scheduleWarpFailover(runToken, nextExclude, nextAttempt, backoffMs)) {
+                                return
+                            }
+                            deadSeconds = 0
+                        }
+                    }
+                } else {
                     val sArr = st.optJSONArray("synced_subnets")
                     if (sArr != null) {
                         val list = mutableListOf<String>()
@@ -488,7 +643,12 @@ class ZGuardVpnService : VpnService() {
 
                 val pingText = if (TunnelState.pingMs >= 0) " • ${TunnelState.pingMs} мс" else ""
                 val modeTag = if (routingMode == "full") "Весь трафик" else "Умная"
-                val prefix = if (isWarp) "WARP • " else ""
+                val prefix = if (isWarp) {
+                    val nTag = if (savedActiveNoise.isNotBlank() && savedActiveNoise != "off") {
+                        "/${savedActiveNoise.uppercase()}"
+                    } else ""
+                    "WARP$nTag • "
+                } else ""
                 updateNotification("$prefix$modeTag$pingText")
             }
             Thread.sleep(1000)
@@ -680,6 +840,7 @@ class ZGuardVpnService : VpnService() {
         }
         TunnelState.pingMs = -1
         TunnelState.connectedSinceMs = 0L
+        TunnelState.activeNoise = ""
         TunnelState.rxSpeedBps = 0
         TunnelState.txSpeedBps = 0
         TunnelState.notifyChanged()
@@ -715,6 +876,9 @@ class ZGuardVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        if (activeServiceRef?.get() === this) {
+            activeServiceRef = null
+        }
         running.set(false)
         lastNotifText = ""
         // Only tear down the global tunnel if this destroyed instance still owns the active token;
@@ -724,6 +888,7 @@ class ZGuardVpnService : VpnService() {
             if (TunnelState.state == "connected" || TunnelState.state == "connecting") {
                 TunnelState.state = "disconnected"
                 TunnelState.connectedSinceMs = 0L
+                TunnelState.activeNoise = ""
                 TunnelState.pingMs = -1
                 TunnelState.rxSpeedBps = 0
                 TunnelState.txSpeedBps = 0

@@ -236,6 +236,8 @@ pub(crate) struct TunnelHandle {
     pub(crate) lists: Arc<ListStore>,
     pub(crate) nat: Arc<Mutex<FakeIpNat>>,
     pub(crate) synced_subnets: Arc<RwLock<Vec<String>>>,
+    pub(crate) active_endpoint: Arc<RwLock<String>>,
+    pub(crate) active_noise: Arc<RwLock<String>>,
 }
 
 pub(crate) struct TunnelStoreGuard {
@@ -602,6 +604,10 @@ pub(crate) struct StatusSnapshot {
     pub(crate) sync_gen: u64,
     pub(crate) synced_subnets: Vec<String>,
     pub(crate) logs: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) endpoint: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) noise_mode: String,
 }
 
 pub(crate) fn start_inner(
@@ -1001,6 +1007,8 @@ pub(crate) fn start_inner(
         lists,
         nat,
         synced_subnets,
+        active_endpoint: Arc::new(RwLock::new(String::new())),
+        active_noise: Arc::new(RwLock::new(String::new())),
     })
 }
 

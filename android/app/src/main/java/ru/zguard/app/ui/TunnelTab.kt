@@ -822,7 +822,31 @@ internal fun MainActivity.buildProfilesSheet(): ScrollView {
             if (idx > 0) leftMargin = dp(5)
         })
     }
-    optCard.addView(mtuRow, lpMatch(0, 6))
+    optCard.addView(mtuRow, lpMatch(0, 8))
+
+    optCard.addView(sectionTitle("АНТИ-DPI (WARP)"), lpMatch(0, 4))
+    warpNoiseButtons.clear()
+    val noiseRows = listOf(
+        listOf("auto" to "Авто", "quic" to "QUIC", "dns" to "DNS"),
+        listOf("stun" to "STUN", "junk" to "Junk", "off" to "Выкл")
+    )
+    noiseRows.forEachIndexed { rowIdx, items ->
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        items.forEachIndexed { idx, (key, label) ->
+            val b = smallPill(label, prefs.warpNoiseMode == key) {
+                prefs.warpNoiseMode = key
+                refreshWarpUi(animate = false)
+                if (TunnelState.activeMode == "warp" && TunnelState.state == "connected") {
+                    applyRestartIfRunning("Анти-DPI: $label")
+                }
+            }
+            warpNoiseButtons += key to b
+            row.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx > 0) leftMargin = dp(5)
+            })
+        }
+        optCard.addView(row, lpMatch(0, if (rowIdx == 0) 4 else 6))
+    }
 
     warpReservedCheck = CheckBox(this).apply {
         text = "Передавать reserved (client_id)"
@@ -939,6 +963,11 @@ internal fun MainActivity.refreshWarpUi(animate: Boolean = false) {
         btn.setTextColor(if (on) Color.WHITE else Color.parseColor("#333333"))
         btn.background = boxBg(if (on) ZColors.T1 else Color.WHITE, if (on) ZColors.T1 else ZColors.BORDER_STRONG, 1, 999)
     }
+    warpNoiseButtons.forEach { (mode, btn) ->
+        val on = prefs.warpNoiseMode == mode
+        btn.setTextColor(if (on) Color.WHITE else Color.parseColor("#333333"))
+        btn.background = boxBg(if (on) ZColors.T1 else Color.WHITE, if (on) ZColors.T1 else ZColors.BORDER_STRONG, 1, 999)
+    }
 }
 
 private fun MainActivity.regenerateWarpProfile() {
@@ -975,8 +1004,9 @@ private fun MainActivity.runWarpScanUi() {
     if (warpBusy) return
     warpBusy = true
     warpProbeOutput.visibility = View.VISIBLE
-    warpProbeOutput.text = "Подбор лучшего Cloudflare WARP endpoint (WG handshake)…"
+    warpProbeOutput.text = "Подбор Cloudflare WARP endpoint и маскировки…"
     warpScanResultsBox.removeAllViews()
+    val scanNoiseMode = prefs.warpNoiseMode
     runNetBg {
         var profRaw = prefs.warpProfileJson
         if (profRaw.isBlank()) {
@@ -995,7 +1025,14 @@ private fun MainActivity.runWarpScanUi() {
             prefs.warpProfileJson = profRaw
         }
         val res = try {
-            JSONObject(ZGuardNative.warpScan(null, profRaw, prefs.warpUseReserved).orEmpty())
+            JSONObject(
+                ZGuardNative.warpScan(
+                    ZGuardVpnService.currentInstance(),
+                    profRaw,
+                    prefs.warpUseReserved,
+                    scanNoiseMode
+                ).orEmpty()
+            )
         } catch (_: Exception) {
             null
         }
@@ -1011,15 +1048,28 @@ private fun MainActivity.runWarpScanUi() {
             }
             val arr = res.optJSONArray("results")
             if (arr == null || arr.length() == 0) {
-                warpProbeOutput.text = "Рабочих endpoints не найдено — попробуйте сменить сеть или reserved."
+                warpProbeOutput.text = "Рабочих endpoints не найдено — попробуйте другой режим Анти-DPI, сеть или reserved."
                 return@runOnUiThread
+            }
+            val bestNoise = res.optString("best_noise", "").trim().lowercase()
+            if (bestNoise.isNotEmpty() && bestNoise != "auto") {
+                prefs.warpLastWorkingNoise = bestNoise
+            }
+            val savedEps = mutableListOf<String>()
+            for (i in 0 until arr.length()) {
+                val ep = arr.getJSONObject(i).optString("endpoint").trim()
+                if (ep.isNotEmpty()) savedEps += ep
+            }
+            if (savedEps.isNotEmpty()) {
+                prefs.warpSavedEndpoints = savedEps.distinct().take(12).joinToString("\n")
             }
             val best = arr.getJSONObject(0)
             val bestEp = best.optString("endpoint")
             val bestRtt = best.optLong("rtt_ms")
+            val noiseSuffix = if (bestNoise.isNotEmpty() && bestNoise != "auto") " · ${bestNoise.uppercase()}" else ""
             prefs.warpEndpointOverride = bestEp
             warpEndpointInput.setText(bestEp)
-            warpProbeOutput.text = "Лучший: $bestEp (${bestRtt} мс) — выбран автоматически."
+            warpProbeOutput.text = "Лучший: $bestEp (${bestRtt} мс)$noiseSuffix — выбран автоматически."
             for (i in 0 until arr.length()) {
                 val item = arr.getJSONObject(i)
                 val ep = item.optString("endpoint")
@@ -1360,7 +1410,10 @@ internal fun MainActivity.renderState() {
     spaceTimerText.setTextColor(Color.parseColor(if (state == "connected") "#0F0F0F" else "#6F6F6F"))
 
     val trShort = when {
-        isWarpMode -> "WARP"
+        isWarpMode -> {
+            val n = TunnelState.activeNoise.trim()
+            if (state == "connected" && n.isNotEmpty() && n != "off") "WARP/${n.uppercase()}" else "WARP"
+        }
         prefs.transportOverride == "icmp_cgnat" -> "ICMP"
         prefs.transportOverride == "udp_wgobfs" -> "UDP"
         else -> "АВТО"
@@ -1368,7 +1421,10 @@ internal fun MainActivity.renderState() {
     val modeShort = if (prefs.routingMode == "full") "ВЕСЬ" else "УМНАЯ"
     val pingTxt = if (TunnelState.pingMs >= 0) "${TunnelState.pingMs} ms" else "—"
     val epTxt = when {
-        isWarpMode -> if (hide) "WARP" else prefs.warpEndpointOverride.ifBlank { "Cloudflare" }
+        isWarpMode -> {
+            if (hide) "WARP"
+            else TunnelState.endpointInfo.ifBlank { prefs.warpEndpointOverride.ifBlank { "Cloudflare" } }
+        }
         hide || !okProf -> "Скрыт"
         else -> "${dec.optString("endpoint")}:${dec.optInt("port")}"
     }

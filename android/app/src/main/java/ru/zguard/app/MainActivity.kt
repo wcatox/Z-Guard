@@ -179,6 +179,7 @@ class MainActivity : AppCompatActivity() {
     internal lateinit var warpSmartDnsInput: EditText
     internal lateinit var warpReservedCheck: CheckBox
     internal var warpMtuButtons = mutableListOf<Pair<Int, TextView>>()
+    internal var warpNoiseButtons = mutableListOf<Pair<String, TextView>>()
     internal lateinit var warpScanResultsBox: LinearLayout
     internal lateinit var warpProbeOutput: TextView
     internal lateinit var warpImportInput: EditText
@@ -458,9 +459,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     internal fun appVersion(): String = try {
-        packageManager.getPackageInfo(packageName, 0).versionName ?: "3.0.2"
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "3.0.3"
     } catch (_: Exception) {
-        "3.0.2"
+        "3.0.3"
     }
 
     internal fun openSheet(name: String, tab: String = "") {

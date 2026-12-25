@@ -39,7 +39,12 @@ object ZGuardNative {
     // Cloudflare WARP (Z-Guard Easy) JNI methods
     external fun warpRegister(): String?
     external fun validateWarpProfile(profileJson: String): String?
-    external fun warpScan(vpnService: VpnService?, profileJson: String, useReserved: Boolean): String?
+    external fun warpScan(
+        vpnService: VpnService?,
+        profileJson: String,
+        useReserved: Boolean,
+        noiseMode: String
+    ): String?
     external fun warpTrace(): String?
     external fun warpSpeed(): String?
     external fun startWarpTunnel(

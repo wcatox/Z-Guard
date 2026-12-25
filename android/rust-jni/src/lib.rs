@@ -6,6 +6,7 @@ mod probe;
 mod transport;
 mod tunnel;
 mod warp_jni;
+mod warp_noise;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -326,6 +327,8 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_pollState(
                     sync_gen: 0,
                     synced_subnets: Vec::new(),
                     logs: String::new(),
+                    endpoint: String::new(),
+                    noise_mode: String::new(),
                 }
             } else {
                 let h = unsafe { &*(handle as *const TunnelHandle) };
@@ -338,6 +341,12 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_pollState(
                     .read()
                     .map(|v| v.clone())
                     .unwrap_or_default();
+                let endpoint = h
+                    .active_endpoint
+                    .read()
+                    .map(|v| v.clone())
+                    .unwrap_or_default();
+                let noise_mode = h.active_noise.read().map(|v| v.clone()).unwrap_or_default();
                 StatusSnapshot {
                     connected: h.connected.load(Ordering::Relaxed),
                     ping_ms: h.ping_ms.load(Ordering::Relaxed),
@@ -351,6 +360,8 @@ pub extern "system" fn Java_ru_zguard_app_ZGuardNative_pollState(
                     sync_gen: h.lists.sync_generation(),
                     synced_subnets,
                     logs: lines[start..].join("\n"),
+                    endpoint,
+                    noise_mode,
                 }
             };
             serde_json::to_string(&snap).unwrap_or_default()
